@@ -201,6 +201,10 @@ public:
         }
 
         windowsImportLabels.emplace("MessageBoxA", enc.createLabel());
+        pe.addImport("user32.dll", "MessageBoxW");
+        pe.addImport("kernel32.dll", "MultiByteToWideChar");
+        windowsImportLabels.emplace("MessageBoxW", enc.createLabel());
+        windowsImportLabels.emplace("MultiByteToWideChar", enc.createLabel());
         pe.addImport("msvcrt.dll", "_putenv");
         pe.addImport("msvcrt.dll", "_strdup");
         offDirWildcard = pe.addStringLiteralOffset("\\*");

@@ -1087,14 +1087,12 @@ class Codegen {
         if (found == methods.end()) unsupported("OS method '" + node->method + "'");
         const auto& method = found->second;
         const bool defaultDirectory = method.operation == OS_LIST && node->args.empty();
-        if (node->args.size() != method.count && !defaultDirectory)
+        if (node->argumentCount() != method.count && !defaultDirectory)
             unsupported("Arguments to os." + node->method);
         beginOsCall(method.operation);
         if (defaultDirectory) {
-            stringValue(".");
-            enc.store(ESP, 4, EAX);
         }
-        for (size_t i = 0; i < node->args.size(); ++i) {
+        for (size_t i = 0; i < node->argumentCount(); ++i) {
             expectString(node->args[i].get());
             enc.store(ESP, static_cast<int32_t>(4 + 4 * i), EAX);
         }
@@ -1104,7 +1102,11 @@ class Codegen {
         }
         const char* library = method.crt ? "msvcrt.dll" :
                               method.operation == OS_MESSAGE ? "user32.dll" : "kernel32.dll";
-        finishOsCall(library, method.api);
+        const bool unicode = windows && method.operation == OS_MESSAGE && node->unicodeMessageBox();
+        if (unicode) {
+            loadOsImport("kernel32.dll", "MultiByteToWideChar", 24);
+        }
+        finishOsCall(library, unicode ? "MessageBoxW" : method.api);
         return node->getType(nullptr);
     }
 

@@ -270,6 +270,12 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
         assert result.returncode != 0 and "invalid_dependency.thv:2:10\n" in result.stderr, result.stderr
     print("Verified source file, line, columns, and carets in compiler diagnostics", flush=True)
 
+    invalid_dialog = Path(tmp, "invalid_dialog.thv")
+    invalid_dialog.write_text('os.messagebox("info", "Thava", "Text", "ok", "X")\n', encoding="utf-8")
+    result = subprocess.run([str(compiler), str(invalid_dialog), "-o", "invalid_dialog"],
+                            cwd=tmp, capture_output=True)
+    assert result.returncode and b"mode must be A or W" in result.stderr, result
+
     Path(tmp, "invalid_return.thv").write_text('<int> func f() { return 1, "two" }\n', encoding="utf-8")
     result = subprocess.run([str(compiler), "invalid_return.thv", "-o", "invalid_return"],
                             cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

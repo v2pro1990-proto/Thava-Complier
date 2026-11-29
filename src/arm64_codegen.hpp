@@ -2822,6 +2822,11 @@ public:
         // 20. os.* (Linux AArch64 syscalls)
         if (auto os = dynamic_cast<OsMethodNode*>(node)) {
             if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) return emitWindowsOs(os);
+            if (os->method == "showmessagebox") {
+                for (size_t i = 0; i < os->argumentCount(); ++i) compileExpression(os->args[i].get());
+                enc.movz(arm64::X0, 0, 0);
+                return ThavaType::INT;
+            }
             if (os->method == "name") {
                 uint32_t off = emitter.addStringLiteralOffset("linux");
                 enc.adr_data(arm64::X0, off);
@@ -3302,12 +3307,38 @@ public:
             return ThavaType::LIST;
         }
         if (name == "showmessagebox") {
-            enc.sub_rri(arm64::SP, arm64::SP, 32);
+            using namespace arm64;
+            const bool unicode = os->unicodeMessageBox();
+            enc.sub_rri(SP, SP, 48);
             for (int i = 0; i < 4; ++i) {
                 const auto type = compileExpression(os->args[i].get());
                 if ((i == 0 || i == 3) && type == ThavaType::STRING)
                     enc.bl(i == 0 ? runtime.lblMessageIcon : runtime.lblMessageButtons);
                 enc.str_imm(arm64::X0, arm64::SP, i * 8);
+            }
+            if (unicode) {
+                for (int slot : {8, 16}) {
+                    enc.ldr_imm(X0, SP, slot);
+                    enc.bl(runtime.lblStrLen);
+                    enc.add_rri(X0, X0, 1);
+                    enc.str_imm(X0, SP, 32);
+                    enc.lsl_ri(X0, X0, 1);
+                    enc.bl(runtime.lblMalloc);
+                    enc.mov_rr(X4, X0);
+                    enc.mov_ri64(X0, 65001); // CP_UTF8
+                    enc.movz(X1, 0, 0);
+                    enc.ldr_imm(X2, SP, slot);
+                    enc.mov_ri64(X3, -1);
+                    enc.ldr_imm(X5, SP, 32);
+                    enc.str_imm(X4, SP, slot);
+                    emitWindowsImport("MultiByteToWideChar");
+                    const auto converted = enc.createLabel();
+                    enc.cbnz(X0, converted);
+                    enc.ldr_imm(X0, SP, slot);
+                    emitWindowsImport("free");
+                    enc.str_imm(XZR, SP, slot);
+                    enc.bindLabel(converted);
+                }
             }
             enc.movz(arm64::X0, 0, 0);
             enc.ldr_imm(arm64::X1, arm64::SP, 16); // content
@@ -3317,8 +3348,16 @@ public:
             enc.orr_rrr(arm64::X3, arm64::X3, arm64::X9);
             enc.mov_ri64(arm64::X9, 0x40000); // MB_TOPMOST
             enc.orr_rrr(arm64::X3, arm64::X3, arm64::X9);
-            enc.add_rri(arm64::SP, arm64::SP, 32);
-            emitWindowsImport("MessageBoxA");
+            emitWindowsImport(unicode ? "MessageBoxW" : "MessageBoxA");
+            if (unicode) {
+                enc.str_imm(X0, SP, 32);
+                for (int slot : {8, 16}) {
+                    enc.ldr_imm(X0, SP, slot);
+                    emitWindowsImport("free");
+                }
+                enc.ldr_imm(X0, SP, 32);
+            }
+            enc.add_rri(SP, SP, 48);
             return ThavaType::INT;
         }
         if (name == "getsize") {

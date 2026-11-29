@@ -27,5 +27,7 @@ file.open("listing-arm64/beta.txt", "w") as f {
 <bl> indexOK = first == wantAlpha or first == wantBeta
 if false {
     os.showmessagebox("info", "Thava", "Windows ARM64", "ok")
+    os.messagebox("info", "Thava", "Xin chào Việt Nam!", "ok", W)
+    os.messagebox("info", "Thava", "ANSI", "ok", "A")
 }
 cons.out("@{shape} @{assigned} @{value} @{cleared} [@{empty}] @{invalid} @{names.len()} @{hasAlpha} @{hasBeta} @{missing.len()} @{indexOK}")

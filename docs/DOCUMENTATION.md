@@ -845,7 +845,11 @@ Provides high-performance platform utilities:
 * `os.getpid() -> <int>`: Returns the unique process ID of the current running process.
 * `os.cpu_count() -> <int>`: Returns the number of logical CPU cores available.
 * `os.sleep(<int> milliseconds)`: Suspends execution for the specified time interval.
-* `os.showmessagebox(<int> icon, <str> title, <str> content, <int> buttons)`: Displays a native operating system message dialog.
+* `os.messagebox(icon, title, content, buttons[, mode])`: Displays a native message dialog. `os.showmessagebox()` is an alias. Omit the mode or pass `A` for the Windows ANSI code page. Pass `W` for Unicode, including Vietnamese text. The mode can also be written as `"A"` or `"W"`. On Linux the mode does not change the platform's dialog behavior.
+
+  ```thava
+  os.messagebox("info", "Thava", "Xin chào Việt Nam!", "ok", W)
+  ```
 
 ### `time` (Clocks & Dates)
 * `time.timestamp() -> <int>`: Returns the current Unix epoch time in seconds.

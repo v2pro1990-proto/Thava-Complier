@@ -5602,6 +5602,7 @@ public:
         }
 
         if (osNode->method == "showmessagebox") {
+            const bool unicode = osNode->unicodeMessageBox() && std::is_same_v<TEmitter, PeEmitter>;
             if (osNode->args.size() >= 4) {
                 // Title (args[1])
                 emitExpr(osNode->args[1].get());
@@ -5616,6 +5617,43 @@ public:
                 if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
                 enc.mov_mr_rbp(currentFrameOffset, x86::RAX);
                 int32_t slotContent = currentFrameOffset;
+
+                if (unicode) {
+                    if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                        pe.addImport("kernel32.dll", "MultiByteToWideChar");
+                        pe.addImport("user32.dll", "MessageBoxW");
+                    }
+                    for (const auto slot : {slotTitle, slotContent}) {
+                        currentFrameOffset -= 8;
+                        maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+                        const auto length = currentFrameOffset;
+                        enc.mov_rm_rbp(x86::RCX, slot);
+                        enc.call_iat_func("strlen");
+                        enc.add_ri32(x86::RAX, 1);
+                        enc.mov_mr_rbp(length, x86::RAX);
+                        enc.shl_ri(x86::RAX, 1);
+                        enc.mov_rr(x86::RCX, x86::RAX);
+                        enc.call_iat_func("malloc");
+                        enc.mov_rr(x86::R10, x86::RAX);
+                        enc.mov_ri64(x86::RCX, 65001); // CP_UTF8
+                        enc.xor_r32(x86::RDX, x86::RDX);
+                        enc.mov_rm_rbp(x86::R8, slot);
+                        enc.mov_ri64(x86::R9, -1);
+                        enc.mov_mr_rbp(slot, x86::R10);
+                        enc.mov_mr_rsp(32, x86::R10);
+                        enc.mov_rm_rbp(x86::R11, length);
+                        enc.mov_mr_rsp(40, x86::R11);
+                        enc.call_iat_func("MultiByteToWideChar");
+                        const auto converted = enc.createLabel();
+                        enc.test_rr(x86::RAX, x86::RAX);
+                        enc.jne(converted);
+                        enc.mov_rm_rbp(x86::RCX, slot);
+                        enc.call_iat_func("free");
+                        enc.xor_r32(x86::RAX, x86::RAX);
+                        enc.mov_mr_rbp(slot, x86::RAX);
+                        enc.bindLabel(converted);
+                    }
+                }
 
                 auto parseIconFlag = [](ASTNode* n) -> int {
                     if (auto lit = dynamic_cast<LiteralNode*>(n)) {
@@ -5675,7 +5713,16 @@ public:
                 enc.xor_r32(x86::RCX, x86::RCX);
                 enc.mov_rm_rbp(x86::RDX, slotContent);
                 enc.mov_rm_rbp(x86::R8, slotTitle);
-                enc.call_iat_func("MessageBoxA");
+                enc.call_iat_func(unicode ? "MessageBoxW" : "MessageBoxA");
+                if (unicode) {
+                    const auto result = slotContent - 8; // reuse the first conversion length slot
+                    enc.mov_mr_rbp(result, x86::RAX);
+                    for (const auto slot : {slotTitle, slotContent}) {
+                        enc.mov_rm_rbp(x86::RCX, slot);
+                        enc.call_iat_func("free");
+                    }
+                    enc.mov_rm_rbp(x86::RAX, result);
+                }
             }
             return ThavaType::INT;
         }

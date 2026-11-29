@@ -3003,7 +3003,25 @@ public:
     int line = 0;
 
     OsMethodNode(std::string m, std::vector<ASTPtr> a, int l = 0)
-        : method(std::move(m)), args(std::move(a)), line(l) {}
+        : method(m == "messagebox" ? "showmessagebox" : std::move(m)), args(std::move(a)), line(l) {}
+
+    bool unicodeMessageBox() const {
+        if (args.size() == 4) return false;
+        if (args.size() == 5) {
+            const auto* literal = dynamic_cast<LiteralNode*>(args.back().get());
+            const auto* name = dynamic_cast<VarNode*>(args.back().get());
+            const auto mode = literal && literal->getLitType() == ThavaType::STRING ? literal->getVal() :
+                              name ? name->getName() : std::string{};
+            if (mode == "A") return false;
+            if (mode == "W") return true;
+            diag::fail("os.messagebox() mode must be A or W.", args.back()->span);
+        }
+        diag::fail("os.messagebox() expects icon, title, content, buttons, and an optional A or W.", span);
+    }
+
+    size_t argumentCount() const {
+        return method == "showmessagebox" && args.size() == 5 ? 4 : args.size();
+    }
 
     std::string generateCode() override {
         if (method == "name") {
@@ -3057,11 +3075,9 @@ public:
             if (args.empty()) { std::cerr << "Error: os.sleep() requires ms argument at line " << line << "\n"; exit(1); }
             return "_thava_os_sleep(" + args[0]->generateCode() + ")";
         } else if (method == "showmessagebox") {
-            if (args.size() < 4) {
-                std::cerr << "Error: os.showmessagebox requires 4 arguments: (icon, title, content, buttons) at line " << line << "\n";
-                exit(1);
-            }
-            return "_thava_os_showmessagebox(" + args[0]->generateCode() + ", " + args[1]->generateCode() + ", " + args[2]->generateCode() + ", " + args[3]->generateCode() + ")";
+            const bool wide = unicodeMessageBox();
+            return "_thava_os_showmessagebox(" + args[0]->generateCode() + ", " + args[1]->generateCode() +
+                   ", " + args[2]->generateCode() + ", " + args[3]->generateCode() + (wide ? ", true)" : ", false)");
         }
         std::cerr << "Error: os method os." << method << " is not supported at line " << line << "\n";
         exit(1);
@@ -4209,7 +4225,9 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                                   inferCollectionElemType(call->args[i].get(), env));
     }
     else if (auto osM = dynamic_cast<OsMethodNode*>(expr)) {
-        for (auto& a : osM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
+        if (osM->method == "showmessagebox") osM->unicodeMessageBox();
+        for (size_t i = 0; i < osM->argumentCount(); ++i)
+            checkExpr(osM->args[i].get(), env, currentClassName, currentBaseClassName);
     }
     else if (auto timeM = dynamic_cast<TimeMethodNode*>(expr)) {
         for (auto& a : timeM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
@@ -6801,7 +6819,7 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
     }
     else if (auto osM = dynamic_cast<OsMethodNode*>(node)) {
         osM->getType(env);
-        for (auto& a : osM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
+        checkExpr(osM, env, currentClassName, currentBaseClassName);
     }
     else if (auto timeM = dynamic_cast<TimeMethodNode*>(node)) {
         timeM->getType(env);
@@ -7902,7 +7920,7 @@ inline std::string _thava_decimal_negate(const std::string& text) {
               << "    std::this_thread::sleep_for(std::chrono::milliseconds(ms));\n"
               << "}\n\n"
               << "template<typename T1, typename T2>\n"
-              << "inline long long _thava_os_showmessagebox(const T1& icon, const std::string& title, const std::string& content, const T2& buttons) {\n"
+              << "inline long long _thava_os_showmessagebox(const T1& icon, const std::string& title, const std::string& content, const T2& buttons, bool unicode) {\n"
               << "    int iconFlag = 0;\n"
               << "    if constexpr (std::is_integral_v<std::decay_t<T1>>) {\n"
               << "        iconFlag = (int)icon;\n"
@@ -7929,8 +7947,17 @@ inline std::string _thava_decimal_negate(const std::string& text) {
               << "        else btnFlag = 0;\n"
               << "    }\n"
               << "#ifdef _WIN32\n"
-              << "    return (long long)MessageBoxA(NULL, content.c_str(), title.c_str(), (UINT)(iconFlag | btnFlag | 0x40000 /* MB_TOPMOST */));\n"
+              << "    const UINT flags = iconFlag | btnFlag | MB_TOPMOST;\n"
+              << "    if (!unicode) return MessageBoxA(nullptr, content.c_str(), title.c_str(), flags);\n"
+              << "    auto utf16 = [](const std::string& text) {\n"
+              << "        int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);\n"
+              << "        std::wstring result(length, L'\\0');\n"
+              << "        if (length) MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, result.data(), length);\n"
+              << "        return result;\n"
+              << "    };\n"
+              << "    return MessageBoxW(nullptr, utf16(content).c_str(), utf16(title).c_str(), flags);\n"
               << "#else\n"
+              << "    (void)unicode;\n"
               << "    if (std::system(\"which zenity >/dev/null 2>&1\") == 0 && (std::getenv(\"DISPLAY\") || std::getenv(\"WAYLAND_DISPLAY\"))) {\n"
               << "        std::string zenType = \"--info\";\n"
               << "        if (iconFlag == 0x30) zenType = \"--warning\";\n"

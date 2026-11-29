@@ -441,6 +441,20 @@ u64 rt_windows_os(u32 operation, u32 a, u32 b, u32 c, u32 d, u32 f1, u32 f2, u32
         else if (equals_ascii_folded(buttons, "yesnocancel")) flags |= 3;
         else if (equals_ascii_folded(buttons, "yesno")) flags |= 4;
         else if (equals_ascii_folded(buttons, "retrycancel")) flags |= 5;
+        if (f2) {
+            typedef int (STDCALL *Convert)(u32, u32, const char *, int, void *, int);
+            Convert convert = (Convert)f2;
+            const char *text = (const char *)c;
+            int text_len = convert(65001, 0, text, -1, 0, 0);
+            int title_len = convert(65001, 0, second, -1, 0, 0);
+            if (!text_len || !title_len) return 0;
+            void *wide_text = allocate((u32)text_len * 2, image);
+            void *wide_title = allocate((u32)title_len * 2, image);
+            if (!wide_text || !wide_title ||
+                !convert(65001, 0, text, -1, wide_text, text_len) ||
+                !convert(65001, 0, second, -1, wide_title, title_len)) return 0;
+            return ((int (STDCALL *)(void *, const void *, const void *, u32))f1)(0, wide_text, wide_title, flags);
+        }
         return ((int (STDCALL *)(void *, const char *, const char *, u32))f1)(0, (const char *)c, second, flags);
     }
     case TIME_STAMP: {
