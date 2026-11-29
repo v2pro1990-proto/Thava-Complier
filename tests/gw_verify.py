@@ -17,7 +17,7 @@ run_windows_arm64 = "--run-windows-arm64" in sys.argv[2:]
 targets = ("pe", "cpp", "pe-arm64") if windows else ("elf", "arm64")
 if run_windows_arm64:
     targets = ("pe-arm64",)
-expected = {"gw": "4 3 AB new 9", "gw_dict": "1 8", "strings_arm64": "[ABC-19][abc-19][Ab C][][][][][AbC-19]",
+expected = {"skip": "0\n1\ndone", "gw": "4 3 AB new 9", "gw_dict": "1 8", "strings_arm64": "[ABC-19][abc-19][Ab C][][][][][AbC-19]",
             "strings_search": "1 -1 3 0 [cXY-XY-XY][cab-ab-ab][c--][Alpha Beta][one||three|]",
             "membership_rand": "true false true false true false true -4 true only",
             "file_arm64": "[alpha][17]\n18\n4 [2.5][true]",
@@ -124,7 +124,7 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
                 levels.append("-O3")
             if case == "optimizer":
                 levels += ["-O1", "-O2", "-O3"]
-            if case in ("const_variables", "real_output", "multype_return", "multype_scalar", "multype_dynamic", "multype_mutation", "flr"):
+            if case in ("const_variables", "real_output", "multype_return", "multype_scalar", "multype_dynamic", "multype_mutation", "flr", "skip"):
                 levels.append("-O2")
             for opt in levels:
                 source = (Path(tmp) if case == "stack_arm64" else fixtures) / (case + ".thv")

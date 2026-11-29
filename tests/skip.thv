@@ -1,0 +1,17 @@
+<int> a = 10
+if a == 10 {
+    skip
+} else {
+    cons.out("non skip")
+}
+func placeholder() {
+    skip
+}
+placeholder()
+<int> i = 0
+while i < 2 {
+    skip
+    cons.out(i)
+    i = i + 1
+}
+cons.out("done")

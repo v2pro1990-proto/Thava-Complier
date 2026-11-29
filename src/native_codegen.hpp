@@ -6591,6 +6591,7 @@ public:
     }
 
     void emitStmt(ASTNode* node) {
+        if (dynamic_cast<SkipNode*>(node)) return;
         diag::Scope location(node ? node->span : SourceSpan{});
         if (!node) return;
 

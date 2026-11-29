@@ -131,6 +131,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 "Decimal precision overflow",
                 "Amount: 9007199254740992.99",
             ], "9007199254740993.99\n"),
+            ("skip.thv", ["0", "1", "done"], None),
             ("multype_dynamic.thv", [
                 "1", "1", "xin chào", "2.5", "true", "9007199254740993.123456789012345679",
                 "[1, ok, false]", "ok", "5", "2", "none", "7", "zero",

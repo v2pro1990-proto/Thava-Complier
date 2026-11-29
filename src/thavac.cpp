@@ -32,7 +32,7 @@ enum class TokenType {
     EQ, NOT_EQ, AND, OR, NOT, BAND, BOR, BXOR, BNOT, BSHL, BSHR,
     LBRACKET, RBRACKET, LBRACE, RBRACE, LPAREN, RPAREN, DOT,
     COMMA, COLON, LESS, LESS_EQ, GREATER, GREATER_EQ, ARROW,
-    IF, ELIF, ELSE, WHILE, FOR, IN, FUNC, FDFUNC, CFUNC, CLASS, ENUM, STRUCT, LOCVAR, PARVAR, RETURN, BREAK, CONTINUE, CONS_OUT, CONS_CLEAR, KEY_INPUT, KEY_PRESS, AS, FILE_OPEN, TRY, EXCEPT, THROW, RAISE_ERROR, INLINE, DEFER, PUBLIC, PRIVATE, PROTECTED, EOF_TOKEN
+    IF, ELIF, ELSE, WHILE, FOR, IN, FUNC, FDFUNC, CFUNC, CLASS, ENUM, STRUCT, LOCVAR, PARVAR, RETURN, BREAK, CONTINUE, SKIP, CONS_OUT, CONS_CLEAR, KEY_INPUT, KEY_PRESS, AS, FILE_OPEN, TRY, EXCEPT, THROW, RAISE_ERROR, INLINE, DEFER, PUBLIC, PRIVATE, PROTECTED, EOF_TOKEN
 };
 
 struct SourceSpan {
@@ -1011,6 +1011,7 @@ public:
                 else if (text == "return") tokens.push_back({TokenType::RETURN, text, line});
                 else if (text == "break") tokens.push_back({TokenType::BREAK, text, line});
                 else if (text == "continue") tokens.push_back({TokenType::CONTINUE, text, line});
+                else if (text == "skip") tokens.push_back({TokenType::SKIP, text, line});
                 else if (text == "public") tokens.push_back({TokenType::PUBLIC, text, line});
                 else if (text == "private") tokens.push_back({TokenType::PRIVATE, text, line});
                 else if (text == "protected") tokens.push_back({TokenType::PROTECTED, text, line});
@@ -2206,6 +2207,12 @@ public:
 class ContinueNode : public ASTNode {
 public:
     std::string generateCode() override { return "continue;"; }
+    ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::VOID; }
+};
+
+class SkipNode : public ASTNode {
+public:
+    std::string generateCode() override { return ";"; }
     ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::VOID; }
 };
 
@@ -5619,6 +5626,7 @@ class Parser {
         if (match(TokenType::FOR)) return forStatement();
         if (match(TokenType::BREAK)) return std::make_unique<BreakNode>();
         if (match(TokenType::CONTINUE)) return std::make_unique<ContinueNode>();
+        if (match(TokenType::SKIP)) return std::make_unique<SkipNode>();
         if (match(TokenType::CLASS)) return classDeclStatement();
         if (match(TokenType::STRUCT)) return structDeclStatement();
         if (match(TokenType::ENUM)) return enumDeclStatement();

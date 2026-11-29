@@ -251,6 +251,19 @@ Use `\@{` to write a literal `@{`, and escape quotes inside the enclosing string
 
 ## 5. Statements & Control Flow
 
+### Empty statement
+
+Use `skip` as a placeholder in a branch, loop, or function body. Execution
+continues with the next statement, including within the current loop iteration.
+
+```thava
+if a == 10 {
+    skip
+} else {
+    cons.out("non skip")
+}
+```
+
 ### Exiting the program
 
 Use `exit()` to end the process with status `0`. Use `exit(code)` with

@@ -2137,6 +2137,7 @@ class Codegen {
     }
 
     void statement(ASTNode* node) {
+        if (dynamic_cast<SkipNode*>(node)) return;
         diag::Scope location(node ? node->span : SourceSpan{});
         if (auto termination = dynamic_cast<ExitNode*>(node)) {
             if (termination->status) expression(termination->status.get());

@@ -3632,6 +3632,7 @@ public:
     // STATEMENT CODE GENERATION
     // ==========================================
     void compileStatement(ASTNode* node) {
+        if (dynamic_cast<SkipNode*>(node)) return;
         if (auto termination = dynamic_cast<ExitNode*>(node)) {
             diag::Scope location(node->span);
             if (termination->status) compileExpression(termination->status.get(), ThavaType::INT);
