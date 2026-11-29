@@ -1097,6 +1097,9 @@ class Codegen {
                 const auto type = expression(argument);
                 if (type == ThavaType::INT) {
                     messageOperandFlags |= i == 0 ? OS_MESSAGE_NUMERIC_ICON : OS_MESSAGE_NUMERIC_BUTTONS;
+                } else if (i == 0 && type == ThavaType::NONE) {
+                    integer(0);
+                    messageOperandFlags |= OS_MESSAGE_NUMERIC_ICON;
                 } else if (type == ThavaType::UNKNOWN) {
                     normalize(ThavaType::STRING, "", type);
                 } else if (type != ThavaType::STRING) {
