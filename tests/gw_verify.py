@@ -288,8 +288,21 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
         switches = ["--backend", target, "--cxx", "missing-compiler"]
         library = "mixed_library.thdl" if windows else "mixed_library.so"
         binary = Path(tmp) / ("mixed_consumer.exe" if windows else "mixed_consumer")
-        subprocess.run([str(compiler), "mixed_library.thv", *switches, "--lib", "-o", library],
+        subprocess.run([str(compiler), "mixed_library.thv", *switches, "--lib", "--secure", "-o", library],
                        cwd=tmp, check=True)
+        lib_path = Path(tmp, library)
+        sidecar = lib_path.with_suffix(".thdmeta")
+        assert b"__THAVA_METADATA_START__" not in lib_path.read_bytes()
+        assert b"_thava_get_metadata" not in lib_path.read_bytes()
+        metadata = sidecar.read_bytes()
+        assert b"func:export_mix|ret:multype" in metadata and b"__THAVA_METADATA_END__" in metadata
+        info = subprocess.check_output([str(compiler), "--info", library], cwd=tmp)
+        assert b"export_mix" in info, info
+        sidecar.unlink()
+        missing = subprocess.run([str(compiler), "mixed_consumer.thv", *switches, "-o", binary.name],
+                                 cwd=tmp, capture_output=True)
+        assert missing.returncode and b"mixed_library.thdmeta" in missing.stderr, missing
+        sidecar.write_bytes(metadata)
         subprocess.run([str(compiler), "mixed_consumer.thv", *switches, "-o", binary.name],
                        cwd=tmp, check=True)
         runner = ["qemu-aarch64"] if target == "arm64" else []

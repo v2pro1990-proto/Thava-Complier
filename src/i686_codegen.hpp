@@ -3493,7 +3493,9 @@ public:
             dataRva = pe.getRdataRva();
         }
         if (g_isLibraryMode) {
-            addString(metadata + "data:" + std::to_string(dataRva) + "\ninit:0\n__THAVA_METADATA_END__\n");
+            auto complete = metadata + "data:" + std::to_string(dataRva) + "\ninit:0\n__THAVA_METADATA_END__\n";
+            if (g_externalLibraryMetadata) g_libraryMetadata = std::move(complete);
+            else addString(complete);
         }
         if (windows) pe.layoutRdata();
         for (const auto& fixup : dataFixups) enc.patch(fixup.at, dataRva + fixup.offset);

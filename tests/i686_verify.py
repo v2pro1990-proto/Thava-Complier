@@ -253,12 +253,17 @@ with tempfile.TemporaryDirectory() as tmp:
                    ("thdl_arm64_dependency", "dependent_arm64.thdl", "from_dependency")]
         for fixture, name, exported in modules:
             library = module_build / name
+            secure = ["--secure"] if fixture == "thdl_arm64_dependency" else []
             subprocess.run([str(compiler), str(source.with_name(fixture + ".thv")),
-                            "--target", target, "--native", "--lib", "-O2", "-o", str(library)],
+                            "--target", target, "--native", "--lib", *secure, "-O2", "-o", str(library)],
                            cwd=module_build, env=env, check=True, timeout=30)
+            data = library.read_bytes()
+            if secure:
+                assert b"__THAVA_METADATA_START__" not in data
+                data = library.with_suffix(".thdmeta").read_bytes()
             info = subprocess.run([str(compiler), "--info", str(library)], cwd=module_build,
                                   env=env, check=True, stdout=subprocess.PIPE, encoding="utf-8", timeout=10)
-            assert (b"machine:i686-pe-v2\n" if windows else b"machine:i686-elf-v2\n") in library.read_bytes()
+            assert (b"machine:i686-pe-v2\n" if windows else b"machine:i686-elf-v2\n") in data
             assert exported in info.stdout, info.stdout
         consumer = module_run / ("consumer.exe" if windows else "consumer")
         subprocess.run([str(compiler), str(source.with_name("thdl_arm64_consumer.thv")),

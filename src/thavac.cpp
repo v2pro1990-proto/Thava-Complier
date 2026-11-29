@@ -365,6 +365,51 @@ inline uint64_t dlLoadBaseForPath(const std::string& path) {
 }
 inline bool g_hasCLib = false;
 inline bool g_isLibraryMode = false;
+inline bool g_externalLibraryMetadata = false;
+inline std::string g_libraryMetadata;
+
+static std::filesystem::path libraryMetadataPath(const std::string& library) {
+    auto path = std::filesystem::path(library);
+    return path.replace_extension(".thdmeta");
+}
+
+static bool writeLibraryMetadata(const std::string& library) {
+    if (!g_externalLibraryMetadata) return true;
+    const auto path = libraryMetadataPath(library);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << g_libraryMetadata;
+    out.close();
+    if (!out) {
+        std::cerr << "Error: Cannot write library metadata '" << path.string() << "'.\n";
+        return false;
+    }
+    std::cout << "[Thava Compiler] Library metadata: " << path.string() << "\n";
+    return true;
+}
+
+static std::string embeddedLibraryMetadata(const std::string& content) {
+    const std::string begin = "__THAVA_METADATA_START__";
+    const auto start = content.find(begin);
+    if (start == std::string::npos) return {};
+    const auto first = start + begin.size();
+    const auto end = content.find("__THAVA_METADATA_END__", first);
+    if (end == std::string::npos) return {};
+    return content.substr(first, end - first);
+}
+
+static std::string readLibraryMetadata(std::istream& binary, const std::string& library) {
+    const std::string contents((std::istreambuf_iterator<char>(binary)), std::istreambuf_iterator<char>());
+    auto metadata = embeddedLibraryMetadata(contents);
+    if (!metadata.empty()) return metadata;
+    const auto path = libraryMetadataPath(library);
+    if (std::filesystem::exists(path)) {
+        std::ifstream file(path, std::ios::binary);
+        const std::string external((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        return embeddedLibraryMetadata(external);
+    }
+    std::ifstream legacy(library + ".meta");
+    return {std::istreambuf_iterator<char>(legacy), std::istreambuf_iterator<char>()};
+}
 inline int g_optLevel = 0;
 inline std::string g_explicitCxx = "";
 
@@ -602,44 +647,19 @@ inline std::string resolveAndLoadDL(const std::string& rawPath, const std::strin
     g_dlLibraries.push_back(normPath);
     g_hasDLAttach = true;
 
-    // 1. Priority: Read embedded metadata directly inside binary file (.thdl / .so)
-    bool loadedMeta = false;
     std::ifstream binFile(foundPath, std::ios::binary);
-    if (binFile.is_open()) {
-        std::string binContent((std::istreambuf_iterator<char>(binFile)), std::istreambuf_iterator<char>());
-        const std::string startTag = "__THAVA_METADATA_START__\n";
-        const std::string startTagAlt = "__THAVA_METADATA_START__";
-        const std::string endTag = "__THAVA_METADATA_END__";
-        size_t pStart = binContent.find(startTag);
-        size_t tagLen = startTag.length();
-        if (pStart == std::string::npos) {
-            pStart = binContent.find(startTagAlt);
-            tagLen = startTagAlt.length();
-        }
-        size_t pEnd = (pStart != std::string::npos) ? binContent.find(endTag, pStart + tagLen) : std::string::npos;
-        if (pStart != std::string::npos && pEnd != std::string::npos) {
-            std::string metaContent = binContent.substr(pStart + tagLen, pEnd - (pStart + tagLen));
-            parseDLMetadata(metaContent, normPath);
-            loadedMeta = true;
-        }
+    if (!binFile) {
+        std::cerr << "@dlattach Error: Cannot open library '" << foundPath << "' at line " << line << "\n";
+        exit(1);
     }
-
-    // 2. Fallback: Check companion .meta file if present
-    if (!loadedMeta) {
-        std::string metaPath = foundPath + ".meta";
-        if (std::filesystem::exists(metaPath)) {
-            std::ifstream mf(metaPath);
-            if (mf.is_open()) {
-                std::string content((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
-                parseDLMetadata(content, normPath);
-                loadedMeta = true;
-            }
-        }
+    const auto metadata = readLibraryMetadata(binFile, foundPath);
+    if (metadata.empty()) {
+        std::cerr << "@dlattach Error: Missing or invalid Thava metadata for '" << foundPath
+                  << "'. Expected embedded metadata or '" << libraryMetadataPath(foundPath).string()
+                  << "' at line " << line << "\n";
+        exit(1);
     }
-
-    if (!loadedMeta) {
-        std::cerr << "@dlattach Warning: Dynamic library '" << foundPath << "' did not contain valid embedded metadata!\n";
-    }
+    parseDLMetadata(metadata, normPath);
 
     return normPath;
 }
@@ -668,28 +688,10 @@ inline void inspectLibrary(const std::string& rawPath) {
         exit(1);
     }
 
-    std::string binContent((std::istreambuf_iterator<char>(binFile)), std::istreambuf_iterator<char>());
-    const std::string startTag = "__THAVA_METADATA_START__\n";
-    const std::string startTagAlt = "__THAVA_METADATA_START__";
-    const std::string endTag = "__THAVA_METADATA_END__";
-    size_t pStart = binContent.find(startTag);
-    size_t tagLen = startTag.length();
-    if (pStart == std::string::npos) {
-        pStart = binContent.find(startTagAlt);
-        tagLen = startTagAlt.length();
-    }
-    size_t pEnd = (pStart != std::string::npos) ? binContent.find(endTag, pStart + tagLen) : std::string::npos;
-
-    std::string metaContent = "";
-    if (pStart != std::string::npos && pEnd != std::string::npos) {
-        metaContent = binContent.substr(pStart + tagLen, pEnd - (pStart + tagLen));
-    } else if (std::filesystem::exists(foundPath + ".meta")) {
-        std::ifstream mf(foundPath + ".meta");
-        metaContent.assign((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
-    }
-
+    const auto metaContent = readLibraryMetadata(binFile, foundPath);
     if (metaContent.empty()) {
-        std::cerr << "[Thava] File '" << foundPath << "' khong chua metadata Thava hop le!\n";
+        std::cerr << "Error: Missing or invalid Thava metadata for '" << foundPath
+                  << "'. Expected embedded metadata or '" << libraryMetadataPath(foundPath).string() << "'.\n";
         exit(1);
     }
 
@@ -7065,6 +7067,8 @@ int main(int argc, char* argv[]) {
             } else if (a == "x86_64" || a == "x64" || a == "amd64") {
                 isArm64Mode = false; isWinArm64Mode = false; isI686Mode = false;
             }
+        } else if (arg == "--secure") {
+            g_externalLibraryMetadata = true;
         } else if (arg == "--lib" || arg == "--shared" || arg == "--dll") {
             isLibFlag = true;
         } else if (arg == "-O0" || arg == "--O0") {
@@ -7081,7 +7085,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (inputFile.empty()) {
-        std::cout << "Usage: thavac <source.thv> [-o <output_binary>] [--backend native|elf|pe|arm64|cpp|cpp-i686|native-i686|elf-i686|pe-i686] [--arch x86_64|arm64|i686] [--lib] [-O0|-O1|-O2|-O3]\n"
+        std::cout << "Usage: thavac <source.thv> [-o <output_binary>] [--backend native|elf|pe|arm64|cpp|cpp-i686|native-i686|elf-i686|pe-i686] [--arch x86_64|arm64|i686] [--lib [--secure]] [-O0|-O1|-O2|-O3]\n"
                   << "       thavac <source.thv> --target win-i686|linux-i686 [--native|--cpp] [-o <output_binary>]\n"
                   << "       thavac --info <file.thdl|.so> (view metadata of dynamic library)\n";
         return 1;
@@ -7101,6 +7105,11 @@ int main(int argc, char* argv[]) {
             (outputFile.length() >= 4 && outputFile.substr(outputFile.length() - 4) == ".dll")) {
             g_isLibraryMode = true;
         }
+    }
+
+    if (g_externalLibraryMetadata && !g_isLibraryMode) {
+        std::cerr << "Error: --secure requires a library build (--lib).\n";
+        return 1;
     }
 
     // Handle output file extension
@@ -7123,6 +7132,11 @@ int main(int argc, char* argv[]) {
         } else if ((!isElfMode && !isArm64Mode) || isWinArm64Mode) {
             if (std::filesystem::path(outputFile).extension() != ".exe") outputFile += ".exe";
         }
+    }
+
+    if (g_externalLibraryMetadata && std::filesystem::path(outputFile).extension() == ".thdmeta") {
+        std::cerr << "Error: A library output cannot use the .thdmeta extension.\n";
+        return 1;
     }
 
     // 1. Initialize global tables & include guard for @attach, @cattach & @dlattach
@@ -7249,6 +7263,7 @@ int main(int argc, char* argv[]) {
         try {
             i686::Codegen codegen(!isElfMode);
             if (codegen.compile(ast, outputFile)) {
+                if (!writeLibraryMetadata(outputFile)) return 1;
                 std::cout << "[Thava Compiler] Success! Native i686 "
                           << (isElfMode ? "ELF32" : "PE32") << ": " << outputFile << "\n";
                 return 0;
@@ -7270,6 +7285,7 @@ int main(int argc, char* argv[]) {
                 Arm64PeCodegen arm64Gen(pe, enc, globalEnv);
                 arm64Gen.setOptLevel(g_optLevel);
                 if (arm64Gen.compileProgram(ast, outputFile)) {
+                    if (!writeLibraryMetadata(outputFile)) return 1;
                     std::cout << "[Thava Compiler] Success! [Experimental] Native Windows ARM64 executable: " << outputFile << "\n";
                     return 0;
                 } else {
@@ -7283,6 +7299,7 @@ int main(int argc, char* argv[]) {
                 Arm64ElfCodegen arm64Gen(elf, enc, globalEnv);
                 arm64Gen.setOptLevel(g_optLevel);
                 if (arm64Gen.compileProgram(ast, outputFile)) {
+                    if (!writeLibraryMetadata(outputFile)) return 1;
                     std::cout << "[Thava Compiler] Success! Native Linux AArch64 (ARM64) executable: " << outputFile << "\n";
                     return 0;
                 } else {
@@ -7302,6 +7319,7 @@ int main(int argc, char* argv[]) {
             NativeCodegen<ElfEmitter> nativeGen(elf, enc, globalEnv);
             nativeGen.setOptLevel(g_optLevel);
             if (nativeGen.compileProgram(ast, outputFile)) {
+                if (!writeLibraryMetadata(outputFile)) return 1;
                 if (g_isLibraryMode) {
                     std::cout << "[Thava Compiler] Success! Native ELF64 Linux dynamic library: " << outputFile << "\n";
                 } else {
@@ -7324,6 +7342,7 @@ int main(int argc, char* argv[]) {
             NativeCodegen<PeEmitter> nativeGen(pe, enc, globalEnv);
             nativeGen.setOptLevel(g_optLevel);
             if (nativeGen.compileProgram(ast, outputFile)) {
+                if (!writeLibraryMetadata(outputFile)) return 1;
                 if (g_isLibraryMode) {
                     std::cout << "[Thava Compiler] Success! Native PE dynamic library: " << outputFile << " (100% Embedded Metadata)\n";
                 } else {
@@ -8858,18 +8877,23 @@ static std::string _thava_key_press(const std::vector<ThavaValue>& keys) {
             }
         }
 
-        cppOutput << "// Embedded Metadata for Dynamic Library\n"
-                  << "extern \"C\" THAVA_EXPORT const char* _thava_get_metadata() {\n"
-                  << "    return \"__THAVA_METADATA_START__\\n\"\n";
-        std::stringstream metaLines(metaString);
-        std::string mline;
-        while (std::getline(metaLines, mline)) {
-            if (!mline.empty()) {
-                cppOutput << "           \"" << mline << "\\n\"\n";
+        if (g_externalLibraryMetadata) {
+            g_libraryMetadata = "__THAVA_METADATA_START__\n" + metaString + "__THAVA_METADATA_END__\n";
+        } else {
+            cppOutput << "// Embedded Metadata for Dynamic Library\n"
+                      << "extern \"C\" THAVA_EXPORT const char* _thava_get_metadata() {\n"
+                      << "    return \"__THAVA_METADATA_START__\\n\"\n";
+            std::stringstream metaLines(metaString);
+            std::string mline;
+            while (std::getline(metaLines, mline)) {
+                if (!mline.empty()) {
+                    cppOutput << "           \"" << mline << "\\n\"\n";
+                }
             }
+            cppOutput << "           \"__THAVA_METADATA_END__\\n\";\n"
+                      << "}\n\n";
+
         }
-        cppOutput << "           \"__THAVA_METADATA_END__\\n\";\n"
-                  << "}\n\n";
 
         cppOutput << "// Module initialization for dynamic library\n"
                   << "static void _thava_module_init() {\n"
@@ -8958,6 +8982,7 @@ static std::string _thava_key_press(const std::vector<ThavaValue>& keys) {
 #else
         compileCmd = "aarch64-linux-gnu-g++ " + optFlag + " -s \"" + tempCppFile + "\" -o \"" + outputFile + "\"";
 #endif
+        if (g_isLibraryMode) compileCmd += " -shared -fPIC";
         comp.displayName = "aarch64-linux-gnu-g++";
     } else {
         std::string compiler = g_explicitCxx;
@@ -9021,7 +9046,8 @@ static std::string _thava_key_press(const std::vector<ThavaValue>& keys) {
     if (res == 0) {
         std::remove(tempCppFile.c_str());
         if (g_isLibraryMode) {
-            std::cout << "[Thava Compiler] Success! Dynamic library: " << outputFile << " (100% Embedded Metadata, companion .meta not required)\n";
+            if (!writeLibraryMetadata(outputFile)) return 1;
+            std::cout << "[Thava Compiler] Success! Dynamic library: " << outputFile << "\n";
         } else {
             std::cout << "[Thava Compiler] Success! Executable: " << outputFile << "\n";
         }

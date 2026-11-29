@@ -4952,10 +4952,11 @@ public:
         // Dynamic library metadata and PE export registrations precede IAT layout.
         uint32_t metaSlot = 0;
         if (g_isLibraryMode) {
-            metaSlot = emitter.addDataSlot(8);
+            if (!g_externalLibraryMetadata) metaSlot = emitter.addDataSlot(8);
             if constexpr (peTarget) {
                 emitter.addExport(peInitializerName, static_cast<uint32_t>(enc.getLabelOffset(entryLabel)));
-                emitter.addExport(peMetadataName, static_cast<uint32_t>(enc.code.size()));
+                if (!g_externalLibraryMetadata)
+                    emitter.addExport(peMetadataName, static_cast<uint32_t>(enc.code.size()));
                 for (const auto& node : ast) {
                     if (auto fn = dynamic_cast<FunctionDeclNode*>(node.get())) {
                         if (fn->name == peInitializerName || fn->name == peMetadataName) {
@@ -4966,10 +4967,12 @@ public:
                     }
                 }
             }
-            enc.adr_data(arm64::X9, metaSlot);
-            enc.ldr_imm(arm64::X0, arm64::X9, 0);
-            if (peLibrary) enc.add_rrr(arm64::X0, arm64::X9, arm64::X0);
-            enc.ret();
+            if (!g_externalLibraryMetadata) {
+                enc.adr_data(arm64::X9, metaSlot);
+                enc.ldr_imm(arm64::X0, arm64::X9, 0);
+                if (peLibrary) enc.add_rrr(arm64::X0, arm64::X9, arm64::X0);
+                enc.ret();
+            }
         }
         emitMultypeHelpers();
         // The linked runtime uses ARM64 page-relative addressing.
@@ -5080,9 +5083,12 @@ public:
                 metaStr += "\n";
             }
             metaStr += "__THAVA_METADATA_END__\n";
-            uint32_t metaStrOffset = emitter.addStringLiteralOffset(metaStr);
-            emitter.setDataSlotValue(metaSlot, peLibrary ? metaStrOffset - metaSlot
-                                                        : 0x400000 + dataRva + metaStrOffset);
+            if (g_externalLibraryMetadata) g_libraryMetadata = std::move(metaStr);
+            else {
+                uint32_t metaStrOffset = emitter.addStringLiteralOffset(metaStr);
+                emitter.setDataSlotValue(metaSlot, peLibrary ? metaStrOffset - metaSlot
+                                                            : 0x400000 + dataRva + metaStrOffset);
+            }
         }
         enc.applyFixups(emitter.textRva, dataRva);
 

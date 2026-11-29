@@ -8349,17 +8349,17 @@ public:
         // slot that is patched together with the string itself.
         uint32_t metaSlot = 0;
         if (g_isLibraryMode) {
-            metaSlot = pe.addDataSlot(8);
-
-            // Emit _thava_get_metadata in .text
-            uint32_t metaFuncTextOffset = (uint32_t)enc.code.size();
-            enc.lea_rip_rdata(x86::R10, metaSlot);
-            enc.mov_rm(x86::RAX, x86::R10, 0);
-            enc.ret();
+            if (!g_externalLibraryMetadata) {
+                metaSlot = pe.addDataSlot(8);
+                const auto metaFuncTextOffset = static_cast<uint32_t>(enc.code.size());
+                enc.lea_rip_rdata(x86::R10, metaSlot);
+                enc.mov_rm(x86::RAX, x86::R10, 0);
+                enc.ret();
+                if constexpr (std::is_same_v<TEmitter, PeEmitter>)
+                    pe.addExport("_thava_get_metadata", metaFuncTextOffset);
+            }
 
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
-                pe.addExport("_thava_get_metadata", metaFuncTextOffset);
-
                 // Register all user functions as exports
                 for (const auto& node : ast) {
                     if (auto func = dynamic_cast<FunctionDeclNode*>(node.get())) {
@@ -8427,8 +8427,11 @@ public:
                 metaStr += "\n";
             }
             metaStr += "__THAVA_METADATA_END__\n";
-            uint32_t metaStrOffset = pe.addStringLiteralOffset(metaStr);
-            pe.setDataSlotValue(metaSlot, 0x400000 + dataRva + metaStrOffset);
+            if (g_externalLibraryMetadata) g_libraryMetadata = std::move(metaStr);
+            else {
+                uint32_t metaStrOffset = pe.addStringLiteralOffset(metaStr);
+                pe.setDataSlotValue(metaSlot, 0x400000 + dataRva + metaStrOffset);
+            }
         }
         pe.layoutRdata();
         enc.resolveFixups(pe.textRva, pe.getRdataRva(), pe.getFuncToIatMap());

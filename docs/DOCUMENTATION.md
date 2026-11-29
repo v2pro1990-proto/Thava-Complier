@@ -726,6 +726,18 @@ error: dynamic library 'thava_math.so' was built for 'x86-64-elf', but this targ
 ```
 The same mechanism handles `@attach <lib.thdl>` / `@attach <lib.so>` on those targets.
 
+#### External library metadata
+
+Use `--lib --secure` to write Thava's library metadata to a separate file. For example,
+`thavac greet.thv --lib --secure --target win-arm64 -o greet.thdl` produces
+`greet.thdl` and `greet.thdmeta`. A Linux build named `greet.so` also produces
+`greet.thdmeta`. Use separate directories if you keep different builds with the same base name.
+
+Keep the matching `.thdmeta` beside the library when compiling a consumer with
+`@dlattach` or inspecting it with `thavac --info`. Standard builds continue to embed
+metadata. The flag controls Thava metadata placement. Platform export tables and
+any symbols required by the loader are still present.
+
 ### C/C++ Interoperability (`@cattach`, `cfunc`, `c.`)
 To call external C libraries or C++ headers, attach the header and declare signatures with `cfunc`:
 ```thava
@@ -953,8 +965,9 @@ Usage: thavac <source.thv> [--target <target>] [--native|--cpp] [-o <output>] [-
 | `--cpp` / `--backend cpp` | Transpile to C++17 and build with a C++ toolchain for the target. |
 | `--cxx <compiler>` | Select the C++ compiler. `CXX` can also set this value. |
 | `--lib` | Build as a Dynamic Library (`.thdl` on Windows, `.so` on Linux). |
+| `--secure` | Write library metadata to a separate `.thdmeta` file. |
 | `-O0` to `-O3` | AST Optimization levels (Dead Code Elimination, Inlining, Constant Folding). |
-| `--info <file>` | Inspect embedded metadata of a Thava Dynamic Library (`.thdl` / `.so`). |
+| `--info <file>` | Inspect Thava metadata of a Thava Dynamic Library (`.thdl` / `.so`). |
 
 ### Optimization Levels (`-O0` to `-O3`)
 * **`-O0`** skips AST optimization.
@@ -1062,4 +1075,3 @@ flowchart TD
      # Execute inside WSL via user-space emulation
      wsl qemu-aarch64 ./my_program
      ```
-
