@@ -387,7 +387,7 @@ u64 rt_linux_os(u32 operation, u32 a, u32 b, u32 c, u32 d, u32 imports, u32 plat
 u64 rt_windows_os(u32 operation, u32 a, u32 b, u32 c, u32 d, u32 f1, u32 f2, u32 f3,
                     Allocate allocate, u32 image) {
     const char *first = (const char *)a, *second = (const char *)b;
-    switch (operation) {
+    switch (operation & ~(OS_MESSAGE_NUMERIC_ICON | OS_MESSAGE_NUMERIC_BUTTONS)) {
     case OS_PID: return ((u32 (STDCALL *)(void))f1)();
     case OS_CPU: {
         u32 cpus = ((u32 (STDCALL *)(unsigned short))f1)(0xffff);
@@ -431,13 +431,15 @@ u64 rt_windows_os(u32 operation, u32 a, u32 b, u32 c, u32 d, u32 f1, u32 f2, u32
     }
     case OS_MESSAGE: {
         unsigned flags = 0x40000; /* MB_TOPMOST */
-        if (equals_ascii_folded(first, "warning")) flags |= 0x30;
+        if (operation & OS_MESSAGE_NUMERIC_ICON) flags |= a;
+        else if (equals_ascii_folded(first, "warning")) flags |= 0x30;
         else if (equals_ascii_folded(first, "error")) flags |= 0x10;
         else if (equals_ascii_folded(first, "question")) flags |= 0x20;
         else if (equals_ascii_folded(first, "info") || equals_ascii_folded(first, "information") ||
                  equals_ascii_folded(first, "infomation")) flags |= 0x40;
         const char *buttons = (const char *)d;
-        if (equals_ascii_folded(buttons, "okcancel")) flags |= 1;
+        if (operation & OS_MESSAGE_NUMERIC_BUTTONS) flags |= d;
+        else if (equals_ascii_folded(buttons, "okcancel")) flags |= 1;
         else if (equals_ascii_folded(buttons, "yesnocancel")) flags |= 3;
         else if (equals_ascii_folded(buttons, "yesno")) flags |= 4;
         else if (equals_ascii_folded(buttons, "retrycancel")) flags |= 5;

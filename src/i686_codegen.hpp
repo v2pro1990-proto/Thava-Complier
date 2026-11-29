@@ -1090,11 +1090,26 @@ class Codegen {
         if (node->argumentCount() != method.count && !defaultDirectory)
             unsupported("Arguments to os." + node->method);
         beginOsCall(method.operation);
-        if (defaultDirectory) {
-        }
+        uint32_t messageOperandFlags = 0;
         for (size_t i = 0; i < node->argumentCount(); ++i) {
-            expectString(node->args[i].get());
+            auto* argument = node->args[i].get();
+            if (method.operation == OS_MESSAGE && (i == 0 || i == 3)) {
+                const auto type = expression(argument);
+                if (type == ThavaType::INT) {
+                    messageOperandFlags |= i == 0 ? OS_MESSAGE_NUMERIC_ICON : OS_MESSAGE_NUMERIC_BUTTONS;
+                } else if (type == ThavaType::UNKNOWN) {
+                    normalize(ThavaType::STRING, "", type);
+                } else if (type != ThavaType::STRING) {
+                    unsupported("Expected a string or integer flag for os." + node->method);
+                }
+            } else {
+                expectString(argument);
+            }
             enc.store(ESP, static_cast<int32_t>(4 + 4 * i), EAX);
+        }
+        if (windows && messageOperandFlags) {
+            enc.imm(EAX, method.operation | messageOperandFlags);
+            enc.store(ESP, 0, EAX);
         }
         if (windows && method.operation == OS_LIST) {
             loadOsImport("kernel32.dll", "FindNextFileA", 24);

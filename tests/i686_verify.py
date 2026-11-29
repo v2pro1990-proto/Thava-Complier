@@ -48,13 +48,21 @@ with tempfile.TemporaryDirectory() as tmp:
     if not arm64:
         verify_exit(compiler, tmp, "pe-i686" if windows else "elf-i686")
         dialog = Path(tmp, "messagebox.thv")
-        dialog.write_text('if false { os.messagebox("info", "Thava", "Tiếng Việt", "ok", "W") }\n',
-                          encoding="utf-8")
+        dialog.write_text(
+            'if false {\n'
+            '    os.messagebox(Warning, "Thava", "Tiếng Việt", YesNoCancel, W)\n'
+            '    os.messagebox(None, "Thava", "ANSI", "RetryCancel", A)\n'
+            '    os.messagebox("Information", "Thava", "ANSI", OKCancel)\n'
+            '    os.messagebox("info", "Thava", "Tiếng Việt", "ok", "W")\n'
+            '}\n',
+            encoding="utf-8",
+        )
         dialog_binary = Path(tmp, "messagebox.exe" if windows else "messagebox")
         subprocess.run([str(compiler), str(dialog), "--target", target, "--native", "-O0",
                         "-o", str(dialog_binary)], cwd=tmp, check=True)
         if windows:
-            assert b"MessageBoxW\x00" in dialog_binary.read_bytes()
+            image = dialog_binary.read_bytes()
+            assert b"MessageBoxA\x00" in image and b"MessageBoxW\x00" in image
 
         verify_key_press(compiler, tmp, "pe-i686" if windows else "elf-i686",
                          [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
