@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 
+from exit_verify import verify_exit
 from key_press_verify import verify_key_press
 
 
@@ -45,6 +46,7 @@ with tempfile.TemporaryDirectory() as tmp:
     print(target, "executable format and runtime output OK")
 
     if not arm64:
+        verify_exit(compiler, tmp, "pe-i686" if windows else "elf-i686")
         verify_key_press(compiler, tmp, "pe-i686" if windows else "elf-i686",
                          [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
 

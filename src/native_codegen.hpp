@@ -6594,6 +6594,20 @@ public:
         diag::Scope location(node ? node->span : SourceSpan{});
         if (!node) return;
 
+        if (auto termination = dynamic_cast<ExitNode*>(node)) {
+            if (termination->status) {
+                emitExpr(termination->status.get(), ThavaType::INT);
+                enc.mov_rr(x86::RCX, x86::RAX);
+            } else {
+                enc.xor_r32(x86::RCX, x86::RCX);
+            }
+            // No caller frame is needed after process termination.
+            enc.and_ri(x86::RSP, -16);
+            enc.sub_rsp(32);
+            enc.call_iat_func("exit");
+            return;
+        }
+
         // --- MemberAssignNode (Gan thuoc tinh struct: obj.field = val / += / -= ...) ---
         if (auto massign = dynamic_cast<MemberAssignNode*>(node)) {
             std::string structName = structNameOfTarget(massign->target.get());

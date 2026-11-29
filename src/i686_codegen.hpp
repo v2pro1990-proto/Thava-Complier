@@ -2138,7 +2138,11 @@ class Codegen {
 
     void statement(ASTNode* node) {
         diag::Scope location(node ? node->span : SourceSpan{});
-        if (auto decl = dynamic_cast<VarDeclNode*>(node)) {
+        if (auto termination = dynamic_cast<ExitNode*>(node)) {
+            if (termination->status) expression(termination->status.get());
+            else enc.alu(Xor, EAX, EAX);
+            exitProcessWithStatus();
+        } else if (auto decl = dynamic_cast<VarDeclNode*>(node)) {
             auto& slot = lookup(decl->varName);
             if (decl->initExpr) storeValue(slot, expression(decl->initExpr.get()));
             else if (slot.type == ThavaType::CUSTOM && structs.count(slot.width))
@@ -2532,11 +2536,16 @@ class Codegen {
     }
 
     void exitProcess(uint32_t status) {
+        enc.imm(EAX, status);
+        exitProcessWithStatus();
+    }
+
+    void exitProcessWithStatus() {
         if (windows) {
-            enc.pushImm(status);
+            enc.push(EAX);
             callWindows("ExitProcess");
         } else {
-            enc.imm(EBX, status);
+            enc.mov(EBX, EAX);
             enc.imm(EAX, 1); // sys_exit
             enc.syscall();
         }

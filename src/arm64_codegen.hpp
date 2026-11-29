@@ -3632,6 +3632,13 @@ public:
     // STATEMENT CODE GENERATION
     // ==========================================
     void compileStatement(ASTNode* node) {
+        if (auto termination = dynamic_cast<ExitNode*>(node)) {
+            diag::Scope location(node->span);
+            if (termination->status) compileExpression(termination->status.get(), ThavaType::INT);
+            else enc.movz(arm64::X0, 0, 0);
+            enc.bl(runtime.lblExit);
+            return;
+        }
         diag::Scope location(node ? node->span : SourceSpan{});
         if (!node) return;
         checkUnsupported(node);

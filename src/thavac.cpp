@@ -2342,6 +2342,19 @@ public:
     ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::BOOL; }
 };
 
+class ExitNode : public ASTNode {
+public:
+    ASTPtr status;
+
+    explicit ExitNode(ASTPtr value) : status(std::move(value)) {}
+
+    std::string generateCode() override {
+        return "std::exit(static_cast<int>(" + (status ? status->generateCode() : "0") + "));";
+    }
+
+    ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::VOID; }
+};
+
 class ConsClearNode : public ASTNode {
 public:
     std::string generateCode() override {
@@ -4455,6 +4468,8 @@ class Parser {
         // Parse built-in random calls (rand, randint, randres) and len
         if (check(TokenType::IDENTIFIER)) {
             std::string name = peek().lexeme;
+            if (name == "exit" && peekAt(1).type == TokenType::LPAREN)
+                diag::fail("Use exit() as a statement.", peek().span);
             if (name == "len") {
                 advance(); // Skip "len"
                 if (!match(TokenType::LPAREN)) {
@@ -5576,6 +5591,15 @@ class Parser {
     }
 
     ASTPtr statementImpl() {
+        if (check(TokenType::IDENTIFIER) && peek().lexeme == "exit" && peekAt(1).type == TokenType::LPAREN) {
+            advance();
+            advance();
+            ASTPtr status;
+            if (!check(TokenType::RPAREN)) status = expression();
+            if (!match(TokenType::RPAREN))
+                diag::fail("Expected ')' after the optional exit status.", peek().span);
+            return std::make_unique<ExitNode>(std::move(status));
+        }
         if (check(TokenType::IDENTIFIER) && peek().lexeme == "global" && isTypeToken(peekAt(1).type)) {
             advance();
             std::string customType;
@@ -6715,6 +6739,13 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         rejectConstWrite(*innerEnv, forEach->varName);
         innerEnv->variables[forEach->varName] = forEach->varType;
         checkTypes(forEach->body.get(), innerEnv, currentFuncRetType, currentFuncName, currentClassName, currentBaseClassName);
+    }
+    else if (auto termination = dynamic_cast<ExitNode*>(node)) {
+        if (termination->status) {
+            if (termination->status->getType(env) != ThavaType::INT)
+                diag::fail("exit() expects an integer status.", termination->status->span);
+            checkExpr(termination->status.get(), env, currentClassName, currentBaseClassName);
+        }
     }
     else if (auto consOut = dynamic_cast<ConsOutNode*>(node)) {
         consOut->getExpr()->getType(env);
