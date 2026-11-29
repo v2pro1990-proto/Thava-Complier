@@ -1452,6 +1452,7 @@ class Codegen {
         if (node.filter) expression(node.filter.get());
         else enc.alu(Xor, EAX, EAX);
         enc.store(ESP, 0, EAX);
+        if (node.prompt) print(expression(node.prompt.get()));
         enc.push(EBX);
         enc.pushImm(THAVA_KEY_BUFFER);
         enc.call(allocateLabel);

@@ -404,7 +404,7 @@ public:
     size_t lblThrow = 0;
     std::optional<size_t> decimalEntry;
     std::optional<size_t> keyPressEntry;
-    size_t keyConsoleHandle = 0, keyReadEvent = 0;
+    size_t keyConsoleHandle = 0, keyReadEvent = 0, keyFlush = 0;
     std::optional<size_t> mutationEntry;
     size_t mutationAllocator = 0;
     size_t lblBoxedToString = 0;
@@ -1225,6 +1225,15 @@ public:
             compileExpression(node.filter.get(), node.listFilter ? ThavaType::MULTYPE : ThavaType::STRING);
         else enc.movz(X0, 0, 0);
         enc.str_imm(X0, SP, 0);
+        if (node.prompt) {
+            compileExpression(node.prompt.get(), ThavaType::STRING);
+            enc.bl(runtime.lblPrintStr);
+            if constexpr (windows) {
+                if (!keyFlush) keyFlush = enc.createLabel();
+                enc.movz(X0, 0, 0);
+                enc.bl(keyFlush);
+            }
+        }
         enc.movz(X0, THAVA_KEY_BUFFER, 0);
         enc.bl(runtime.lblMalloc);
         enc.str_imm(X0, SP, 8);
@@ -5016,7 +5025,9 @@ public:
                 // The IAT offsets are known only after the Windows runtime lays out .rdata.
                 for (const auto& [label, name] : {
                          std::pair{keyConsoleHandle, "GetStdHandle"},
-                         std::pair{keyReadEvent, "ReadConsoleInputW"}}) {
+                         std::pair{keyReadEvent, "ReadConsoleInputW"},
+                         std::pair{keyFlush, "fflush"}}) {
+                    if (!label) continue;
                     enc.bindLabel(label);
                     enc.adr_data(arm64::X16, emitter.getFuncIatOffsetInRdata(name));
                     enc.ldr_imm(arm64::X16, arm64::X16, 0);

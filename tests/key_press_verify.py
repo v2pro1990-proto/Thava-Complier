@@ -34,7 +34,8 @@ def verify_key_press(compiler, work, backend, runner=()):
 
     lines = [line for line in output.splitlines() if line]
     expected = [
-        "ready", "KEY_A", "KEY_ENTER", "right branch", "left branch", "KEY_ầ", "KEY_ESCAPE",
+        "ready", "Press any key", "KEY_A", "Press Enter: KEY_ENTER", "right branch",
+        "Choose a direction: left branch", "KEY_ầ", "KEY_ESCAPE",
         "name: Trần Minh", "empty rejected", "unknown rejected",
     ]
     if backend != "pe-arm64":
@@ -68,6 +69,7 @@ def _verify_pty(command, work):
 
     try:
         expect("ready")
+        expect("Press any key")
         # No characters yet. A successful key.press call cannot return.
         try:
             premature = parsed.get(timeout=0.15)
@@ -78,9 +80,9 @@ def _verify_pty(command, work):
 
         for data, expected in [
             (b"a", "KEY_A"),
-            (b"q\r", "KEY_ENTER"),
+            (b"q\r", "Press Enter: KEY_ENTER"),
             (b"x\x1b[C", "right branch"),
-            (b"\x1b[D", "left branch"),
+            (b"\x1b[D", "Choose a direction: left branch"),
             ("ầ".encode(), "KEY_ầ"),
             (b"\x1b", "KEY_ESCAPE"),
         ]:

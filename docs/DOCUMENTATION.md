@@ -775,6 +775,14 @@ cons.out("Interpolated: @{name} has @{count * 2} items")
 ### `key` (Keyboard Input)
 * `key.press()` waits for the next recognized key in the console and returns a `<str>` key name immediately. The key does not need to be followed by Enter, and it is not echoed. Pass `"KEY_ENTER"` to wait for one key or `["KEY_LEFT", "KEY_RIGHT"]` to wait for one of several keys. Keys outside the filter are consumed while the call continues to wait. ASCII letters use uppercase names such as `KEY_A`. Other printable characters use `KEY_` followed by the character. Named keys include `KEY_ESCAPE`, `KEY_ENTER`, `KEY_SPACE`, `KEY_TAB`, `KEY_BACKSPACE`, the arrow keys, Home, End, Insert, Delete, Page Up/Down, and F1–F12 when the terminal sends them. The console reports only keys it delivers to the program. A standalone modifier or a system shortcut may not produce a key. Invalid or empty filters and redirected standard input raise `RuntimeError`. `key.input()` can read a line after the call returns.
 
+  The optional second argument is a `<str>` prompt. It is displayed as written before waiting, without an added newline. Use `ANY` as the first argument to show a prompt and accept any recognized key.
+
+  ```thava
+  key.press(ANY, "Press any key to continue")
+  key.press("KEY_A", "Press A to continue")
+  key.press(["KEY_LEFT", "KEY_RIGHT"], "Choose a direction: ")
+  ```
+
   Assign the returned key name to a `<str>` and compare it to choose an action. Each call waits for one press.
 
   ```thava

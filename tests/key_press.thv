@@ -1,8 +1,8 @@
 cons.out("ready")
-<str> any = key.press()
+<str> any = key.press(ANY, "Press any key\n")
 cons.out(any)
 <str> target = "KEY_ENTER"
-<str> single = key.press(target)
+<str> single = key.press(target, "Press Enter: ")
 cons.out(single)
 <lst> allowed = ["KEY_LEFT", "KEY_RIGHT"]
 <str> filtered = key.press(allowed)
@@ -13,7 +13,7 @@ if filtered == "KEY_LEFT" {
 } else {
     cons.out("unexpected key")
 }
-filtered = key.press(allowed)
+filtered = key.press(allowed, "Choose a direction: ")
 if filtered == "KEY_LEFT" {
     cons.out("left branch")
 } elif filtered == "KEY_RIGHT" {

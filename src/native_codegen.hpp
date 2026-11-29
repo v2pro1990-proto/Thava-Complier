@@ -2827,6 +2827,12 @@ public:
             emitExpr(node.filter.get(), node.listFilter ? ThavaType::MULTYPE : ThavaType::STRING);
         else enc.xor_rr(RAX, RAX);
         enc.mov_mr_rbp(request, RAX);
+        if (node.prompt) {
+            emitExpr(node.prompt.get(), ThavaType::STRING);
+            emitCallPrintf(offFmtStr, RAX, true);
+            enc.xor_r32(RCX, RCX);
+            enc.call_iat_func("fflush");
+        }
         enc.mov_ri64(RCX, THAVA_KEY_BUFFER);
         enc.call_iat_func("malloc");
         enc.mov_mr_rbp(request + 8, RAX);

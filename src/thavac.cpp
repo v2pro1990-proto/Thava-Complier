@@ -2385,17 +2385,21 @@ static constexpr const char* keyPressErrors[] = {
 
 class KeyPressNode : public ASTNode {
 public:
-    ASTPtr filter;
+    ASTPtr filter, prompt;
     bool listFilter = false;
 
-    explicit KeyPressNode(ASTPtr value) : filter(std::move(value)) { g_usesKeyPress = true; }
+    KeyPressNode(ASTPtr value, ASTPtr message)
+        : filter(std::move(value)), prompt(std::move(message)) { g_usesKeyPress = true; }
 
     int filterKind() const {
         return !filter ? THAVA_KEY_ANY : listFilter ? THAVA_KEY_LIST : THAVA_KEY_ONE;
     }
 
     std::string generateCode() override {
-        return "_thava_key_press(" + (filter ? filter->generateCode() : "") + ")";
+        if (!prompt) return "_thava_key_press(" + (filter ? filter->generateCode() : "") + ")";
+        const auto key = filter ? filter->generateCode() : "nullptr";
+        return "([&]() { const auto& _key_filter = " + key +
+               "; return _thava_key_press(_key_filter, " + prompt->generateCode() + "); }())";
     }
 
     ThavaType getType(std::shared_ptr<Environment> env) override {
@@ -2403,8 +2407,10 @@ public:
             const auto type = filter->getType(env);
             listFilter = type == ThavaType::LIST || type == ThavaType::TUPLE || type == ThavaType::MULTYPE;
             if (!listFilter && type != ThavaType::STRING)
-                diag::fail("key.press() expects a <str> key name or a list of key names.", filter->span);
+                diag::fail("key.press() expects ANY, a <str> key name or a list of key names.", filter->span);
         }
+        if (prompt && prompt->getType(env) != ThavaType::STRING)
+            diag::fail("The key.press() prompt must have type <str>.", prompt->span);
         return ThavaType::STRING;
     }
 };
@@ -4087,6 +4093,7 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     if (auto press = dynamic_cast<KeyPressNode*>(expr)) {
         press->getType(env);
         checkExpr(press->filter.get(), env, currentClassName, currentBaseClassName);
+        checkExpr(press->prompt.get(), env, currentClassName, currentBaseClassName);
         return;
     }
     if (auto input = dynamic_cast<InputNode*>(expr)) {
@@ -4621,11 +4628,18 @@ class Parser {
         
         if (match(TokenType::KEY_PRESS)) {
             if (!match(TokenType::LPAREN)) diag::fail("Missing '(' in key.press", peek().span);
-            ASTPtr filter;
-            if (!check(TokenType::RPAREN)) filter = expression();
+            ASTPtr filter, prompt;
+            if (check(TokenType::IDENTIFIER) && peek().lexeme == "ANY" &&
+                (peekAt(1).type == TokenType::COMMA || peekAt(1).type == TokenType::RPAREN)) {
+                advance();
+            } else if (!check(TokenType::RPAREN)) {
+                filter = expression();
+            }
+
+            if (match(TokenType::COMMA)) prompt = expression();
             if (!match(TokenType::RPAREN))
-                diag::fail("Expected ')' after the optional key.press filter", peek().span);
-            return std::make_unique<KeyPressNode>(std::move(filter));
+                diag::fail("Expected ')' after the key.press() arguments", peek().span);
+            return std::make_unique<KeyPressNode>(std::move(filter), std::move(prompt));
         }
         if (match(TokenType::KEY_INPUT)) {
             if (!match(TokenType::LPAREN)) { std::cerr << "Parser Error: Missing '(' after key.input at line " << peek().line << "\n"; exit(1); }
@@ -8746,14 +8760,14 @@ static int _thava_read_key_event(void* console, KeyRecord* record, unsigned int 
 }
 #endif
 
-static std::string _thava_wait_key(int kind, const void* filter) {
+static std::string _thava_wait_key(int kind, const void* filter, const std::string& prompt) {
     char output[THAVA_KEY_BUFFER];
     KeyRequest request{filter, output, nullptr, nullptr, static_cast<KeyWord>(kind)};
 #ifdef _WIN32
     request.console = GetStdHandle(STD_INPUT_HANDLE);
     request.read = _thava_read_key_event;
 #endif
-    std::cout.flush();
+    std::cout << prompt << std::flush;
     switch (thava_key_press(&request)) {
         case THAVA_KEY_OK: return output;
         case THAVA_KEY_FILTER:
@@ -8765,14 +8779,18 @@ static std::string _thava_wait_key(int kind, const void* filter) {
     }
 }
 
-static std::string _thava_key_press() { return _thava_wait_key(THAVA_KEY_ANY, nullptr); }
-static std::string _thava_key_press(const std::string& key) { return _thava_wait_key(THAVA_KEY_ONE, key.c_str()); }
-static std::string _thava_key_press(const std::vector<ThavaValue>& keys) {
+static std::string _thava_key_press(std::nullptr_t = nullptr, const std::string& prompt = {}) {
+    return _thava_wait_key(THAVA_KEY_ANY, nullptr, prompt);
+}
+static std::string _thava_key_press(const std::string& key, const std::string& prompt = {}) {
+    return _thava_wait_key(THAVA_KEY_ONE, key.c_str(), prompt);
+}
+static std::string _thava_key_press(const std::vector<ThavaValue>& keys, const std::string& prompt = {}) {
     std::vector<std::string> names;
     if (!_thava_scalar_box(keys)) {
         for (const auto& key : keys) names.push_back(key.type == 4 ? key.sVal : "");
     }
-    return _thava_wait_key(THAVA_KEY_LIST, &names);
+    return _thava_wait_key(THAVA_KEY_LIST, &names, prompt);
 }
 )key_wrapper";
     }
