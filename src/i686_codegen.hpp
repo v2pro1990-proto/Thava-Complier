@@ -1105,6 +1105,7 @@ class Codegen {
         const bool unicode = windows && method.operation == OS_MESSAGE && node->unicodeMessageBox();
         if (unicode) {
             loadOsImport("kernel32.dll", "MultiByteToWideChar", 24);
+            loadOsImport("msvcrt.dll", "realloc", 28);
         }
         finishOsCall(library, unicode ? "MessageBoxW" : method.api);
         return node->getType(nullptr);
