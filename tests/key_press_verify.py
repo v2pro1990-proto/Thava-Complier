@@ -24,7 +24,7 @@ def verify_key_press(compiler, work, backend, runner=()):
         import json
         # A key-up record and nonmatching keys must not stop the filtered calls.
         keys = [[0, "x", False], [0, "a"], [0, "q"], [13, "\r"], [0, "x"],
-                [39, ""], [0, "ầ"], [27, ""], *[[13 if ch == "\r" else 0, ch] for ch in "Trần Minh\r"]]
+                [39, ""], [37, ""], [0, "ầ"], [27, ""], *[[13 if ch == "\r" else 0, ch] for ch in "Trần Minh\r"]]
         output = subprocess.check_output(
             [sys.executable, str(fixtures / "windows_console.py"), "--key-records", *command],
             cwd=work, input=json.dumps(keys).encode(), timeout=20,
@@ -34,7 +34,7 @@ def verify_key_press(compiler, work, backend, runner=()):
 
     lines = [line for line in output.splitlines() if line]
     expected = [
-        "ready", "KEY_A", "KEY_ENTER", "KEY_RIGHT", "KEY_ầ", "KEY_ESCAPE",
+        "ready", "KEY_A", "KEY_ENTER", "right branch", "left branch", "KEY_ầ", "KEY_ESCAPE",
         "name: Trần Minh", "empty rejected", "unknown rejected",
     ]
     if backend != "pe-arm64":
@@ -79,7 +79,8 @@ def _verify_pty(command, work):
         for data, expected in [
             (b"a", "KEY_A"),
             (b"q\r", "KEY_ENTER"),
-            (b"x\x1b[C", "KEY_RIGHT"),
+            (b"x\x1b[C", "right branch"),
+            (b"\x1b[D", "left branch"),
             ("ầ".encode(), "KEY_ầ"),
             (b"\x1b", "KEY_ESCAPE"),
         ]:
