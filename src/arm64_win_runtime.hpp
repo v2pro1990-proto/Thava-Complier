@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+#include "windows_task_dialog_data.hpp"
+
 #include "pe_emitter.hpp"
 #include "arm64_encoder.hpp"
 #include "arm64_runtime_helpers.hpp"
@@ -174,6 +177,12 @@ public:
         lblFileReadLines = enc.createLabel();
     }
 
+    std::optional<size_t> taskDialogEntry;
+    size_t requireTaskDialog() {
+        if (!taskDialogEntry) taskDialogEntry = enc.createLabel();
+        return *taskDialogEntry;
+    }
+
     size_t importFunction(const char* dll, const std::string& name) {
         auto found = windowsImportLabels.find(name);
         if (found != windowsImportLabels.end()) return found->second;
@@ -200,11 +209,6 @@ public:
             windowsImportLabels.emplace(name, enc.createLabel());
         }
 
-        windowsImportLabels.emplace("MessageBoxA", enc.createLabel());
-        pe.addImport("user32.dll", "MessageBoxW");
-        pe.addImport("kernel32.dll", "MultiByteToWideChar");
-        windowsImportLabels.emplace("MessageBoxW", enc.createLabel());
-        windowsImportLabels.emplace("MultiByteToWideChar", enc.createLabel());
         pe.addImport("msvcrt.dll", "_putenv");
         pe.addImport("msvcrt.dll", "_strdup");
         offDirWildcard = pe.addStringLiteralOffset("\\*");
@@ -927,6 +931,11 @@ public:
         emitNamedModule();
         emitMessageFlag(lblMessageIcon, messageIcons);
         emitMessageFlag(lblMessageButtons, messageButtons);
+        if (taskDialogEntry) {
+            enc.bindLabel(*taskDialogEntry);
+            const auto& code = windows_task_dialog::arm64;
+            enc.code.insert(enc.code.end(), std::begin(code), std::end(code));
+        }
         for (const auto& entry : windowsImportLabels) {
             enc.bindLabel(entry.second);
             tailCallImport(entry.first.c_str());

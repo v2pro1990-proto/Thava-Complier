@@ -9,6 +9,7 @@
 #include <iostream>
 #include <algorithm>
 #include <filesystem>
+#include "windows_controls_manifest.hpp"
 
 class PeEmitter {
 public:
@@ -49,6 +50,7 @@ public:
 private:
     std::vector<uint8_t> textBytes;
     std::vector<uint8_t> rdataBytes;
+    bool commonControlsV6 = false;
 
     // String literals and constants pool in .rdata
     // Map string content -> offset in rdataBytes
@@ -439,8 +441,33 @@ private:
     std::vector<uint32_t> rdataRvaFields;
 
 public:
+    void requireCommonControlsV6() { commonControlsV6 = true; }
+
     bool buildAndWrite(const std::string& outputPath) {
         uint32_t rdataRva = getRdataRva();
+        uint32_t resourceRva = 0;
+        uint32_t resourceSize = 0;
+        if (commonControlsV6) {
+            const auto& manifest = windowsControlsManifest();
+            const size_t base = alignUp(rdataBytes.size(), 4);
+            // RT_MANIFEST directory, then executable or DLL ID, then neutral language.
+            const uint32_t dataEntry = 72;
+            const uint32_t payload = dataEntry + 16;
+            rdataBytes.resize(base + payload, 0);
+            for (uint32_t directory : {0u, 24u, 48u}) {
+                writeVal<uint16_t>(rdataBytes, base + directory + 14, 1);
+            }
+            writeVal<uint32_t>(rdataBytes, base + 16, 24); // RT_MANIFEST
+            writeVal<uint32_t>(rdataBytes, base + 20, 0x80000000u | 24);
+            writeVal<uint32_t>(rdataBytes, base + 40, isDll ? 2 : 1);
+            writeVal<uint32_t>(rdataBytes, base + 44, 0x80000000u | 48);
+            writeVal<uint32_t>(rdataBytes, base + 68, dataEntry);
+            resourceRva = rdataRva + static_cast<uint32_t>(base);
+            resourceSize = payload + static_cast<uint32_t>(manifest.size());
+            writeVal<uint32_t>(rdataBytes, base + dataEntry, resourceRva + payload);
+            writeVal<uint32_t>(rdataBytes, base + dataEntry + 4, static_cast<uint32_t>(manifest.size()));
+            appendBytes(rdataBytes, manifest.data(), manifest.size());
+        }
 
         uint32_t textVirtualSize  = (uint32_t)textBytes.size();
         uint32_t textRawSize      = (uint32_t)alignUp(textVirtualSize == 0 ? 1 : textVirtualSize, FILE_ALIGN);
@@ -559,6 +586,7 @@ public:
         };
         writeDirectory(0, exportRvaCached, exportSizeCached);
         writeDirectory(1, idtRvaCached, idtSizeCached);
+        if (resourceRva) writeDirectory(2, resourceRva, resourceSize);
         if (hasRelocations) writeDirectory(5, relocRva, relocVirtualSize);
         writeDirectory(12, iatRvaCached, iatSizeCached);
 

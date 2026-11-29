@@ -62,7 +62,9 @@ with tempfile.TemporaryDirectory() as tmp:
                         "-o", str(dialog_binary)], cwd=tmp, check=True)
         if windows:
             image = dialog_binary.read_bytes()
-            assert b"MessageBoxA\x00" in image and b"MessageBoxW\x00" in image
+            assert b"TaskDialogIndirect\x00" in image
+            assert b"Microsoft.Windows.Common-Controls" in image
+            subprocess.run([str(dialog_binary)], cwd=tmp, check=True, timeout=10)
 
         verify_key_press(compiler, tmp, "pe-i686" if windows else "elf-i686",
                          [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])

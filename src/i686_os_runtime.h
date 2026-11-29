@@ -1,3 +1,4 @@
+#include "windows_task_dialog.h"
 /* Platform operations for the embedded freestanding i686 runtime. */
 #include "i686_os_ops.h"
 
@@ -443,28 +444,7 @@ u64 rt_windows_os(u32 operation, u32 a, u32 b, u32 c, u32 d, u32 f1, u32 f2, u32
         else if (equals_ascii_folded(buttons, "yesnocancel")) flags |= 3;
         else if (equals_ascii_folded(buttons, "yesno")) flags |= 4;
         else if (equals_ascii_folded(buttons, "retrycancel")) flags |= 5;
-        if (f2) {
-            typedef int (STDCALL *Convert)(u32, u32, const char *, int, void *, int);
-            Convert convert = (Convert)f2;
-            void *(*resize)(void *, u32) = (void *(*)(void *, u32))f3;
-            const char *text = (const char *)c;
-            int text_len = convert(65001, 0, text, -1, 0, 0);
-            int title_len = convert(65001, 0, second, -1, 0, 0);
-            if (!text_len || !title_len) return 0;
-            void *wide_text = resize(0, (u32)text_len * 2);
-            void *wide_title = resize(0, (u32)title_len * 2);
-            int result = 0;
-            if (wide_text && wide_title &&
-                convert(65001, 0, text, -1, wide_text, text_len) &&
-                convert(65001, 0, second, -1, wide_title, title_len)) {
-                result = ((int (STDCALL *)(void *, const void *, const void *, u32))f1)(0, wide_text, wide_title, flags);
-            }
-            // Windows CRT realloc frees a non-null block when the size is zero.
-            if (wide_text) resize(wide_text, 0);
-            if (wide_title) resize(wide_title, 0);
-            return result;
-        }
-        return ((int (STDCALL *)(void *, const char *, const char *, u32))f1)(0, (const char *)c, second, flags);
+        return thava_task_dialog((const ThavaTaskDialogApi *)f1, second, (const char *)c, flags, f2);
     }
     case TIME_STAMP: {
         u32 raw[2], rem;

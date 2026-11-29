@@ -1081,7 +1081,7 @@ class Codegen {
             {"getenv", {OS_ENV, 1, "getenv", true}},
             {"setenv", {OS_SETENV, 2, "_putenv", true}},
             {"system", {OS_SYSTEM, 1, "system", true}},
-            {"showmessagebox", {OS_MESSAGE, 4, "MessageBoxA"}},
+            {"showmessagebox", {OS_MESSAGE, 4, nullptr}},
         };
         auto found = methods.find(node->method);
         if (found == methods.end()) unsupported("OS method '" + node->method + "'");
@@ -1089,6 +1089,9 @@ class Codegen {
         const bool defaultDirectory = method.operation == OS_LIST && node->args.empty();
         if (node->argumentCount() != method.count && !defaultDirectory)
             unsupported("Arguments to os." + node->method);
+        const bool dialog = windows && method.operation == OS_MESSAGE;
+        constexpr int32_t apiSize = 5 * 4;
+        if (dialog) enc.alu(Sub, ESP, apiSize);
         beginOsCall(method.operation);
         uint32_t messageOperandFlags = 0;
         for (size_t i = 0; i < node->argumentCount(); ++i) {
@@ -1118,14 +1121,23 @@ class Codegen {
             loadOsImport("kernel32.dll", "FindNextFileA", 24);
             loadOsImport("kernel32.dll", "FindClose", 28);
         }
-        const char* library = method.crt ? "msvcrt.dll" :
-                              method.operation == OS_MESSAGE ? "user32.dll" : "kernel32.dll";
-        const bool unicode = windows && method.operation == OS_MESSAGE && node->unicodeMessageBox();
-        if (unicode) {
-            loadOsImport("kernel32.dll", "MultiByteToWideChar", 24);
-            loadOsImport("msvcrt.dll", "realloc", 28);
+        if (dialog) {
+            pe.requireCommonControlsV6();
+            int32_t offset = 40;
+            for (const auto& [library, name] : std::initializer_list<std::pair<const char*, const char*>>{
+                    {"kernel32.dll", "MultiByteToWideChar"}, {"msvcrt.dll", "malloc"},
+                    {"msvcrt.dll", "free"}, {"user32.dll", "LoadIconW"},
+                    {"comctl32.dll", "TaskDialogIndirect"}}) {
+                loadOsImport(library, name, offset);
+                offset += 4;
+            }
+            enc.lea(EAX, ESP, 40);
+            enc.store(ESP, 20, EAX);
+            enc.imm(EAX, node->unicodeMessageBox() ? 65001 : 0);
+            enc.store(ESP, 24, EAX);
         }
-        finishOsCall(library, unicode ? "MessageBoxW" : method.api);
+        finishOsCall(method.crt ? "msvcrt.dll" : "kernel32.dll", method.api);
+        if (dialog) enc.alu(Add, ESP, apiSize);
         return node->getType(nullptr);
     }
 

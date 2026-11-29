@@ -746,6 +746,15 @@ public:
         importFixups.push_back(ImportFixup{ fixupPos, code.size(), funcName });
     }
 
+    void load_iat_func(Reg dst, const std::string& funcName) {
+        emit8(makeRex(true, dst >= 8, false, false));
+        emit8(0x8B);
+        emit8(makeModRm(0, dst & 7, 5));
+        size_t fixupPos = code.size();
+        emit32(0);
+        importFixups.push_back(ImportFixup{ fixupPos, code.size(), funcName });
+    }
+
     // call reg (indirect function call via register)
     void call_r(Reg r) {
         if (r >= 8) emit8(makeRex(false, false, false, true));

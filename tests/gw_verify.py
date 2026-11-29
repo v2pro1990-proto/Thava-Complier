@@ -106,6 +106,17 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
         if target != "pe-arm64" or run_windows_arm64:
             verify_exit(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
             verify_key_press(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
+        if windows:
+            dialog = Path(tmp, "task_dialog.thv")
+            executable = Path(tmp, "task_dialog.exe")
+            dialog.write_text('if os.getpid() == -1 { os.messagebox(Question, "Thava", "Tiếng Việt", RetryCancel, W) }\n',
+                              encoding="utf-8")
+            subprocess.run([str(compiler), str(dialog), "--backend", target, "-O0", "-o", executable.name],
+                           cwd=tmp, check=True)
+            image = executable.read_bytes()
+            assert b"TaskDialogIndirect\x00" in image and b"Microsoft.Windows.Common-Controls" in image
+            if target != "pe-arm64" or run_windows_arm64:
+                subprocess.run([str(executable)], cwd=tmp, check=True, timeout=10)
         cases = dict(expected)
         if target in ("arm64", "pe-arm64", "cpp"):
             cases["weighted_arm64"] = "pick 7 fallback"

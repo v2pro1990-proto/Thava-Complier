@@ -1,3 +1,5 @@
+#include "windows_controls_manifest.hpp"
+#include "windows_task_dialog_data.hpp"
 #include <iostream>
 #include "multype_mutation.h"
 #include "multype_mutation_data.hpp"
@@ -2995,6 +2997,8 @@ static ListMutation listMutation(const ListMethodNode& call) {
     diag::fail("Invalid arguments for <multype> list method '" + call.method + "'.", call.span);
 }
 
+static bool g_usesMessageBox = false;
+
 // AST node for standard os library (OS interaction: Windows / Linux / MessageBox)
 class OsMethodNode : public ASTNode {
 public:
@@ -3003,7 +3007,9 @@ public:
     int line = 0;
 
     OsMethodNode(std::string m, std::vector<ASTPtr> a, int l = 0)
-        : method(m == "messagebox" ? "showmessagebox" : std::move(m)), args(std::move(a)), line(l) {}
+        : method(m == "messagebox" ? "showmessagebox" : std::move(m)), args(std::move(a)), line(l) {
+        if (method == "showmessagebox") g_usesMessageBox = true;
+    }
 
     bool unicodeMessageBox() const {
         if (args.size() == 4) return false;
@@ -7919,10 +7925,37 @@ inline std::string _thava_decimal_negate(const std::string& text) {
               << "inline void _thava_os_sleep(long long ms) {\n"
               << "    std::this_thread::sleep_for(std::chrono::milliseconds(ms));\n"
               << "}\n\n"
+              ;
+
+    if (g_usesMessageBox) {
+        cppOutput << "#ifdef _WIN32\n"
+                  << "#include <commctrl.h>\n"
+                  << "#ifdef _MSC_VER\n"
+                  << "#pragma comment(linker, \"\\\"/manifestdependency:" << windowsControlsDependency << "\\\"\")\n"
+                  << "#else\n"
+                  << "asm(R\"THAVA_RSRC(\n"
+                  << ".section .rsrc,\"dr\"\n"
+                  << ".balign 4\n"
+                  << ".long 0,0,0\n.short 0,1\n.long 24,0x80000018\n"
+                  // Resource 2 coexists with the default manifest linked by MinGW.
+                  << ".long 0,0,0\n.short 0,1\n.long 2,0x80000030\n"
+                  << ".long 0,0,0\n.short 0,1\n.long 0,72\n"
+                  << ".rva thava_manifest_payload\n"
+                  << ".long thava_manifest_end-thava_manifest_payload,0,0\n"
+                  << "thava_manifest_payload:\n.ascii \"" << windowsControlsManifest() << "\"\n"
+                  << "thava_manifest_end:\n.text\n"
+                  << ")THAVA_RSRC\");\n"
+                  << "#endif\n"
+                  << windows_task_dialog::cppSource
+                  << "static_assert(sizeof(ThavaTaskDialogConfig) == sizeof(TASKDIALOGCONFIG));\n"
+                  << "#endif\n";
+        cppOutput
               << "template<typename T1, typename T2>\n"
               << "inline long long _thava_os_showmessagebox(const T1& icon, const std::string& title, const std::string& content, const T2& buttons, bool unicode) {\n"
               << "    int iconFlag = 0;\n"
-              << "    if constexpr (std::is_integral_v<std::decay_t<T1>>) {\n"
+              << "    if constexpr (std::is_same_v<std::decay_t<T1>, ThavaNoneType>) {\n"
+              << "        iconFlag = 0;\n"
+              << "    } else if constexpr (std::is_integral_v<std::decay_t<T1>>) {\n"
               << "        iconFlag = (int)icon;\n"
               << "    } else {\n"
               << "        std::string s = icon;\n"
@@ -7947,15 +7980,40 @@ inline std::string _thava_decimal_negate(const std::string& text) {
               << "        else btnFlag = 0;\n"
               << "    }\n"
               << "#ifdef _WIN32\n"
-              << "    const UINT flags = iconFlag | btnFlag | MB_TOPMOST;\n"
-              << "    if (!unicode) return MessageBoxA(nullptr, content.c_str(), title.c_str(), flags);\n"
-              << "    auto utf16 = [](const std::string& text) {\n"
-              << "        int length = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);\n"
-              << "        std::wstring result(length, L'\\0');\n"
-              << "        if (length) MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, result.data(), length);\n"
-              << "        return result;\n"
-              << "    };\n"
-              << "    return MessageBoxW(nullptr, utf16(content).c_str(), utf16(title).c_str(), flags);\n"
+              << R"THAVA_WIN_DIALOG(    ThavaTaskDialogApi api{
+        reinterpret_cast<decltype(api.convert)>(&MultiByteToWideChar),
+        &std::malloc, &std::free,
+        reinterpret_cast<decltype(api.load_icon)>(&LoadIconW), nullptr
+    };
+#ifdef _MSC_VER
+    api.show = reinterpret_cast<decltype(api.show)>(&TaskDialogIndirect);
+    return thava_task_dialog(&api, title.c_str(), content.c_str(), iconFlag | btnFlag, unicode ? CP_UTF8 : CP_ACP);
+#else
+    static int moduleMarker;
+    ACTCTXW settings{};
+    settings.cbSize = sizeof(settings);
+    settings.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID | ACTCTX_FLAG_HMODULE_VALID;
+    settings.lpResourceName = MAKEINTRESOURCEW(2);
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&moduleMarker), &settings.hModule)) return 0;
+    HANDLE context = CreateActCtxW(&settings);
+    if (context == INVALID_HANDLE_VALUE) return 0;
+    ULONG_PTR cookie;
+    int result = 0;
+    if (ActivateActCtx(context, &cookie)) {
+        if (HMODULE controls = LoadLibraryW(L"comctl32.dll")) {
+            api.show = reinterpret_cast<decltype(api.show)>(GetProcAddress(controls, "TaskDialogIndirect"));
+            if (api.show) {
+                result = thava_task_dialog(&api, title.c_str(), content.c_str(), iconFlag | btnFlag, unicode ? CP_UTF8 : CP_ACP);
+            }
+            FreeLibrary(controls);
+        }
+        DeactivateActCtx(0, cookie);
+    }
+    ReleaseActCtx(context);
+    return result;
+#endif
+)THAVA_WIN_DIALOG"
               << "#else\n"
               << "    (void)unicode;\n"
               << "    if (std::system(\"which zenity >/dev/null 2>&1\") == 0 && (std::getenv(\"DISPLAY\") || std::getenv(\"WAYLAND_DISPLAY\"))) {\n"
@@ -7987,7 +8045,10 @@ inline std::string _thava_decimal_negate(const std::string& text) {
               << "    std::string dummy; std::getline(std::cin, dummy);\n"
               << "    return 1LL;\n"
               << "#endif\n"
-              << "}\n\n"
+              << "}\n\n";
+    }
+    cppOutput
+
               << "inline std::tm _thava_get_localtime() {\n"
               << "    std::time_t t = std::time(nullptr);\n"
               << "    std::tm tm_buf;\n"
@@ -9101,6 +9162,7 @@ static std::string _thava_key_press(const std::vector<ThavaValue>& keys, const s
             for (const auto& libPath : g_dlLibraries) compileCmd += " \"" + libPath + "\"";
             compileCmd += " gdi32.lib user32.lib kernel32.lib comctl32.lib comdlg32.lib";
             compileCmd += " /Fe:\"" + outputFile + "\"";
+            if (g_usesMessageBox) compileCmd += " /link /MANIFEST:EMBED";
         } else {
             compileCmd = comp.command + " -std=c++17 " + optFlag;
             if (comp.type == HostCXXType::GCC)

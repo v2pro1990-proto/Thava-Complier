@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+#include "windows_task_dialog_data.hpp"
+
 #include "unicode_case.hpp"
 
 #include "pe_emitter.hpp"
@@ -154,6 +157,8 @@ public:
 
     // dst = address of a global slot: the program frame pointer plus the slot
     // offset (globals live in the frame of the program body).
+    std::optional<size_t> taskDialogEntry;
+
     void emitGlobalBase(x86::Reg dst, int32_t slotOffset = 0) {
         enc.lea_rip_rdata(dst, globalBaseCell);
         enc.mov_rm(dst, dst, 0);
@@ -5602,7 +5607,7 @@ public:
         }
 
         if (osNode->method == "showmessagebox") {
-            const bool unicode = osNode->unicodeMessageBox() && std::is_same_v<TEmitter, PeEmitter>;
+            const bool unicode = osNode->unicodeMessageBox();
             if (osNode->args.size() >= 4) {
                 // Title (args[1])
                 emitExpr(osNode->args[1].get());
@@ -5617,43 +5622,6 @@ public:
                 if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
                 enc.mov_mr_rbp(currentFrameOffset, x86::RAX);
                 int32_t slotContent = currentFrameOffset;
-
-                if (unicode) {
-                    if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
-                        pe.addImport("kernel32.dll", "MultiByteToWideChar");
-                        pe.addImport("user32.dll", "MessageBoxW");
-                    }
-                    for (const auto slot : {slotTitle, slotContent}) {
-                        currentFrameOffset -= 8;
-                        maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
-                        const auto length = currentFrameOffset;
-                        enc.mov_rm_rbp(x86::RCX, slot);
-                        enc.call_iat_func("strlen");
-                        enc.add_ri32(x86::RAX, 1);
-                        enc.mov_mr_rbp(length, x86::RAX);
-                        enc.shl_ri(x86::RAX, 1);
-                        enc.mov_rr(x86::RCX, x86::RAX);
-                        enc.call_iat_func("malloc");
-                        enc.mov_rr(x86::R10, x86::RAX);
-                        enc.mov_ri64(x86::RCX, 65001); // CP_UTF8
-                        enc.xor_r32(x86::RDX, x86::RDX);
-                        enc.mov_rm_rbp(x86::R8, slot);
-                        enc.mov_ri64(x86::R9, -1);
-                        enc.mov_mr_rbp(slot, x86::R10);
-                        enc.mov_mr_rsp(32, x86::R10);
-                        enc.mov_rm_rbp(x86::R11, length);
-                        enc.mov_mr_rsp(40, x86::R11);
-                        enc.call_iat_func("MultiByteToWideChar");
-                        const auto converted = enc.createLabel();
-                        enc.test_rr(x86::RAX, x86::RAX);
-                        enc.jne(converted);
-                        enc.mov_rm_rbp(x86::RCX, slot);
-                        enc.call_iat_func("free");
-                        enc.xor_r32(x86::RAX, x86::RAX);
-                        enc.mov_mr_rbp(slot, x86::RAX);
-                        enc.bindLabel(converted);
-                    }
-                }
 
                 auto parseIconFlag = [](ASTNode* n) -> int {
                     if (auto lit = dynamic_cast<LiteralNode*>(n)) {
@@ -5709,19 +5677,43 @@ public:
                     enc.or_rr(x86::R9, x86::R10);
                 }
 
-                // RCX = 0 (hWnd), RDX = content, R8 = title, R9 = uType
-                enc.xor_r32(x86::RCX, x86::RCX);
-                enc.mov_rm_rbp(x86::RDX, slotContent);
-                enc.mov_rm_rbp(x86::R8, slotTitle);
-                enc.call_iat_func(unicode ? "MessageBoxW" : "MessageBoxA");
-                if (unicode) {
-                    const auto result = slotContent - 8; // reuse the first conversion length slot
-                    enc.mov_mr_rbp(result, x86::RAX);
-                    for (const auto slot : {slotTitle, slotContent}) {
-                        enc.mov_rm_rbp(x86::RCX, slot);
-                        enc.call_iat_func("free");
+                if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                    pe.requireCommonControlsV6();
+                    const std::pair<const char*, const char*> imports[] = {
+                        {"kernel32.dll", "MultiByteToWideChar"}, {"msvcrt.dll", "malloc"},
+                        {"msvcrt.dll", "free"}, {"user32.dll", "LoadIconW"},
+                        {"comctl32.dll", "TaskDialogIndirect"},
+                    };
+                    currentFrameOffset -= static_cast<int32_t>(sizeof(imports) / sizeof(imports[0]) * 8);
+                    maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+                    int32_t slot = currentFrameOffset;
+                    for (const auto& [library, name] : imports) {
+                        pe.addImport(library, name);
+                        enc.load_iat_func(x86::RAX, name);
+                        enc.mov_mr_rbp(slot, x86::RAX);
+                        slot += 8;
                     }
-                    enc.mov_rm_rbp(x86::RAX, result);
+                    enc.lea_rm_rbp(x86::RCX, currentFrameOffset);
+                    enc.mov_rm_rbp(x86::RDX, slotTitle);
+                    enc.mov_rm_rbp(x86::R8, slotContent);
+                    enc.mov_ri64(x86::RAX, unicode ? 65001 : 0);
+                    enc.mov_mr_rsp(32, x86::RAX);
+
+                    if (!taskDialogEntry) {
+                        taskDialogEntry = enc.createLabel();
+                        const auto call = enc.createLabel();
+                        enc.jmp(call);
+                        enc.bindLabel(*taskDialogEntry);
+                        const auto& code = windows_task_dialog::x64;
+                        enc.code.insert(enc.code.end(), std::begin(code), std::end(code));
+                        enc.bindLabel(call);
+                    }
+                    enc.call_label(*taskDialogEntry);
+                } else {
+                    enc.xor_r32(x86::RCX, x86::RCX);
+                    enc.mov_rm_rbp(x86::RDX, slotContent);
+                    enc.mov_rm_rbp(x86::R8, slotTitle);
+                    enc.call_iat_func("MessageBoxA");
                 }
             }
             return ThavaType::INT;

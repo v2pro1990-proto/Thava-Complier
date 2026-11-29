@@ -3309,55 +3309,32 @@ public:
         if (name == "showmessagebox") {
             using namespace arm64;
             const bool unicode = os->unicodeMessageBox();
-            enc.sub_rri(SP, SP, 48);
+            runtime.pe.requireCommonControlsV6();
+            enc.sub_rri(SP, SP, 80);
             for (int i = 0; i < 4; ++i) {
                 const auto type = compileExpression(os->args[i].get());
                 if ((i == 0 || i == 3) && type == ThavaType::STRING)
                     enc.bl(i == 0 ? runtime.lblMessageIcon : runtime.lblMessageButtons);
-                enc.str_imm(arm64::X0, arm64::SP, i * 8);
+                enc.str_imm(X0, SP, i * 8);
             }
-            if (unicode) {
-                for (int slot : {8, 16}) {
-                    enc.ldr_imm(X0, SP, slot);
-                    enc.bl(runtime.lblStrLen);
-                    enc.add_rri(X0, X0, 1);
-                    enc.str_imm(X0, SP, 32);
-                    enc.lsl_ri(X0, X0, 1);
-                    enc.bl(runtime.lblMalloc);
-                    enc.mov_rr(X4, X0);
-                    enc.mov_ri64(X0, 65001); // CP_UTF8
-                    enc.movz(X1, 0, 0);
-                    enc.ldr_imm(X2, SP, slot);
-                    enc.mov_ri64(X3, -1);
-                    enc.ldr_imm(X5, SP, 32);
-                    enc.str_imm(X4, SP, slot);
-                    emitWindowsImport("MultiByteToWideChar");
-                    const auto converted = enc.createLabel();
-                    enc.cbnz(X0, converted);
-                    enc.ldr_imm(X0, SP, slot);
-                    emitWindowsImport("free");
-                    enc.str_imm(XZR, SP, slot);
-                    enc.bindLabel(converted);
-                }
+            int slot = 32;
+            for (const auto& [library, name] : std::initializer_list<std::pair<const char*, const char*>>{
+                    {"kernel32.dll", "MultiByteToWideChar"}, {"msvcrt.dll", "malloc"},
+                    {"msvcrt.dll", "free"}, {"user32.dll", "LoadIconW"},
+                    {"comctl32.dll", "TaskDialogIndirect"}}) {
+                enc.adr(X0, runtime.importFunction(library, name));
+                enc.str_imm(X0, SP, slot);
+                slot += 8;
             }
-            enc.movz(arm64::X0, 0, 0);
-            enc.ldr_imm(arm64::X1, arm64::SP, 16); // content
-            enc.ldr_imm(arm64::X2, arm64::SP, 8);  // title
-            enc.ldr_imm(arm64::X3, arm64::SP, 0);
-            enc.ldr_imm(arm64::X9, arm64::SP, 24);
-            enc.orr_rrr(arm64::X3, arm64::X3, arm64::X9);
-            enc.mov_ri64(arm64::X9, 0x40000); // MB_TOPMOST
-            enc.orr_rrr(arm64::X3, arm64::X3, arm64::X9);
-            emitWindowsImport(unicode ? "MessageBoxW" : "MessageBoxA");
-            if (unicode) {
-                enc.str_imm(X0, SP, 32);
-                for (int slot : {8, 16}) {
-                    enc.ldr_imm(X0, SP, slot);
-                    emitWindowsImport("free");
-                }
-                enc.ldr_imm(X0, SP, 32);
-            }
-            enc.add_rri(SP, SP, 48);
+            enc.add_rri(X0, SP, 32);
+            enc.ldr_imm(X1, SP, 8);
+            enc.ldr_imm(X2, SP, 16);
+            enc.ldr_imm(X3, SP, 0);
+            enc.ldr_imm(X4, SP, 24);
+            enc.orr_rrr(X3, X3, X4);
+            enc.movz(X4, unicode ? 65001 : 0, 0);
+            enc.bl(runtime.requireTaskDialog());
+            enc.add_rri(SP, SP, 80);
             return ThavaType::INT;
         }
         if (name == "getsize") {
