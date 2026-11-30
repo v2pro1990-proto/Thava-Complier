@@ -5037,6 +5037,17 @@ public:
             enc.bindLabel(*decimalEntry);
             enc.code.insert(enc.code.end(), entry, last);
         }
+        if (linuxMessageBoxEntry) {
+            // The linked blob addresses its strings relative to the load page.
+            constexpr size_t alignment = 4096;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(linux_message_box::arm64);
+            const auto entry = first + linux_message_box::arm64Entry;
+            enc.code.insert(enc.code.end(), first, entry);
+            enc.bindLabel(*linuxMessageBoxEntry);
+            enc.code.insert(enc.code.end(), entry, std::end(linux_message_box::arm64));
+            enc.code.resize((enc.code.size() + 3) & ~size_t{3});
+        }
         if (keyPressEntry) {
             constexpr size_t alignment = 4096;
             enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
@@ -5063,14 +5074,7 @@ public:
         }
         runtime.emitHelpers();
         if constexpr (peTarget) {
-            if (linuxMessageBoxEntry) {
-            using namespace linux_message_box;
-            enc.code.resize((enc.code.size() + 15) & ~size_t{15});
-            enc.code.insert(enc.code.end(), std::begin(linux_message_box::arm64), std::begin(linux_message_box::arm64) + arm64Entry);
-            enc.bindLabel(*linuxMessageBoxEntry);
-            enc.code.insert(enc.code.end(), std::begin(linux_message_box::arm64) + arm64Entry, std::end(linux_message_box::arm64));
-        }
-        if (keyPressEntry) {
+            if (keyPressEntry) {
                 // The IAT offsets are known only after the Windows runtime lays out .rdata.
                 for (const auto& [label, name] : {
                          std::pair{keyConsoleHandle, "GetStdHandle"},
