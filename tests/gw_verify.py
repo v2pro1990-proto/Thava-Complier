@@ -8,6 +8,7 @@ import tempfile
 
 from exit_verify import verify_exit
 from key_press_verify import verify_key_press
+from random_verify import verify_random
 from messagebox_verify import verify_messagebox
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -107,6 +108,10 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
 """], cwd=tmp, check=True)
         expected["thdl_arm64_consumer"] = "42 43 44 5.5 thdl\n45 4.5 2 9"
     for target in targets:
+        if target != "pe-arm64" or run_windows_arm64:
+            verify_random(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
+        if target == "elf":
+            verify_random(compiler, tmp, "cpp", [])
         if target != "pe-arm64" or run_windows_arm64:
             verify_exit(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
             verify_key_press(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])

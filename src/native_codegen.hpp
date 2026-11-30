@@ -1,5 +1,7 @@
 #pragma once
 
+#include "random_runtime_data.hpp"
+
 #include "linux_message_box_data.hpp"
 
 #include <optional>
@@ -157,12 +159,15 @@ public:
     // First free frame slot of the program body (after the globals).
     int32_t programFrameBase = -32;
 
-    // dst = address of a global slot: the program frame pointer plus the slot
-    // offset (globals live in the frame of the program body).
+    std::optional<uint32_t> randomState;
+    size_t randomIntEntry = 0;
+    size_t randomRealEntry = 0;
+
     std::optional<size_t> linuxMessageBoxEntry;
     std::optional<size_t> messageBoxEntry;
     std::optional<size_t> messageBoxHook;
 
+    // dst = address of a global slot in the program frame.
     void emitGlobalBase(x86::Reg dst, int32_t slotOffset = 0) {
         enc.lea_rip_rdata(dst, globalBaseCell);
         enc.mov_rm(dst, dst, 0);
@@ -4257,47 +4262,51 @@ public:
                 enc.mov_rr(x86::RCX, x86::RAX);
                 enc.call_label(lblRandChoice);
                 return ThavaType::STRING;
-            } else if (randCall->funcName == "randint") {
-                if (randCall->args.size() == 2) {
-                    emitExpr(randCall->args[0].get());
-                    currentFrameOffset -= 8;
-                    if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-                    int32_t aSlot = currentFrameOffset;
-                    enc.mov_mr_rbp(aSlot, x86::RAX);
-
-                    emitExpr(randCall->args[1].get());
-                    enc.mov_rm_rbp(x86::R10, aSlot);
-                    enc.sub_rr(x86::RAX, x86::R10);
-                    enc.mov_ri64(x86::R11, 1);
-                    enc.add_rr(x86::RAX, x86::R11);
-                    currentFrameOffset -= 8;
-                    if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-                    int32_t rangeSlot = currentFrameOffset;
-                    enc.mov_mr_rbp(rangeSlot, x86::RAX);
-
-                    enc.call_iat_func("rand");
-                    enc.mov_rm_rbp(x86::R10, rangeSlot);
-                    enc.cqo();
-                    enc.idiv_r(x86::R10);
-                    enc.mov_rm_rbp(x86::RAX, aSlot);
-                    enc.add_rr(x86::RAX, x86::RDX);
-                    return ThavaType::INT;
-                } else {
-                    enc.call_iat_func("rand");
-                    enc.mov_ri64(x86::R10, 11);
-                    enc.cqo();
-                    enc.idiv_r(x86::R10);
-                    enc.mov_rr(x86::RAX, x86::RDX);
-                    return ThavaType::INT;
-                }
-            } else { // rand()
-                enc.call_iat_func("rand");
-                enc.cvtsi2sd(x86::XMM0, x86::RAX);
-                uint32_t cOff = pe.addDoubleLiteralOffset(std::is_same_v<TEmitter, ElfEmitter> ? 2147483647.0 : 32767.0);
-                enc.movsd_rip_rdata(x86::XMM1, cOff);
-                enc.divsd_rr(x86::XMM0, x86::XMM1);
-                return ThavaType::DOUBLE;
             }
+
+            using namespace x86;
+            const bool real = randCall->funcName == "rand";
+            if (!randomState) {
+                randomState = pe.addDataSlot(16);
+                randomIntEntry = enc.createLabel();
+                randomRealEntry = enc.createLabel();
+            }
+
+            currentFrameOffset -= 16;
+            maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+            const int32_t first = currentFrameOffset;
+            const int32_t last = first + 8;
+            if (randCall->args.size() == 2) {
+                for (int i = 0; i < 2; ++i) {
+                    const auto type = emitExpr(randCall->args[i].get());
+                    const auto slot = first + i * 8;
+                    if (real) {
+                        if (type != ThavaType::FLOAT && type != ThavaType::DOUBLE)
+                            enc.cvtsi2sd(XMM0, RAX);
+                        enc.movsd_mr_rbp(slot, XMM0);
+                    } else {
+                        if (type == ThavaType::FLOAT || type == ThavaType::DOUBLE)
+                            enc.cvttsd2si(RAX, XMM0);
+                        enc.mov_mr_rbp(slot, RAX);
+                    }
+                }
+                enc.mov_rm_rbp(R8, first);
+                enc.mov_rm_rbp(R9, last);
+            } else {
+                enc.xor_r32(R8, R8);
+                enc.mov_ri64(R9, real ? 0x3ff0000000000000ULL : 10);
+            }
+            enc.lea_rip_rdata(RCX, *randomState);
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                pe.addImport("bcrypt.dll", "BCryptGenRandom");
+                enc.load_iat_func(RDX, "BCryptGenRandom");
+            } else enc.xor_r32(RDX, RDX);
+            enc.call_label(real ? randomRealEntry : randomIntEntry);
+            if (real) {
+                enc.mov_mr_rbp(first, RAX);
+                enc.movsd_rm_rbp(XMM0, first);
+            }
+            return real ? ThavaType::DOUBLE : ThavaType::INT;
         }
 
         if (auto call = dynamic_cast<CallNode*>(node)) {
@@ -8406,6 +8415,16 @@ public:
             enc.code.insert(enc.code.end(), entry, last);
         }
 
+        if (randomState) {
+            using namespace random_runtime;
+            static_assert(x64_int < x64_real);
+            const auto first = std::begin(x64);
+            enc.code.insert(enc.code.end(), first, first + x64_int);
+            enc.bindLabel(randomIntEntry);
+            enc.code.insert(enc.code.end(), first + x64_int, first + x64_real);
+            enc.bindLabel(randomRealEntry);
+            enc.code.insert(enc.code.end(), first + x64_real, std::end(x64));
+        }
         if (linuxMessageBoxEntry) {
             using namespace linux_message_box;
             enc.code.resize((enc.code.size() + 15) & ~size_t{15});

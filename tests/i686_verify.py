@@ -10,6 +10,7 @@ import tempfile
 
 from exit_verify import verify_exit
 from key_press_verify import verify_key_press
+from random_verify import verify_random
 from messagebox_verify import verify_messagebox
 
 
@@ -26,6 +27,9 @@ def assert_native_output(output, expected_lines):
 
 
 with tempfile.TemporaryDirectory() as tmp:
+    if not arm64:
+        verify_random(compiler, tmp, "pe-i686" if windows else "elf-i686",
+                      [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
     if not windows:
         verify_messagebox(compiler, tmp, "elf-i686", ["qemu-i386", "-r", "4.20.69-ish"])
     output = Path(tmp) / ("smoke.exe" if windows else "smoke")

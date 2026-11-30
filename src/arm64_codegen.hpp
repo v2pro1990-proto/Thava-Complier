@@ -1,5 +1,7 @@
 #pragma once
 
+#include "random_runtime_data.hpp"
+
 #include "linux_message_box_data.hpp"
 
 #include "elf_arm64_emitter.hpp"
@@ -405,6 +407,10 @@ public:
     std::string currentBaseClassName;
     size_t lblThrow = 0;
     std::optional<size_t> decimalEntry;
+    std::optional<uint32_t> randomState;
+    size_t randomIntEntry = 0;
+    size_t randomRealEntry = 0;
+
     std::optional<size_t> linuxMessageBoxEntry;
     std::optional<size_t> keyPressEntry;
     size_t keyConsoleHandle = 0, keyReadEvent = 0, keyFlush = 0;
@@ -2388,46 +2394,36 @@ public:
                 auto resultType = elemTypeOfIndexedList(list);
                 return resultType == ThavaType::UNKNOWN ? ThavaType::STRING : resultType;
             }
-            if (rc->funcName == "randint") {
-                if (rc->args.size() == 2) {
-                    compileExpression(rc->args[0].get());
-                    enc.sub_rri(arm64::SP, arm64::SP, 16);
-                    enc.str_imm(arm64::X0, arm64::SP, 0);
-                    compileExpression(rc->args[1].get());
-                    enc.ldr_imm(arm64::X1, arm64::SP, 0);
-                    enc.add_rri(arm64::SP, arm64::SP, 16);
-                    // range = b - a + 1
-                    enc.sub_rrr(arm64::X2, arm64::X0, arm64::X1);
-                    enc.add_rri(arm64::X2, arm64::X2, 1);
-                    enc.sub_rri(arm64::SP, arm64::SP, 16);
-                    enc.str_imm(arm64::X2, arm64::SP, 0);
-                    enc.str_imm(arm64::X1, arm64::SP, 8);
-                    enc.bl(runtime.lblRand);
-                    enc.ldr_imm(arm64::X2, arm64::SP, 0);
-                    enc.udiv_rrr(arm64::X3, arm64::X0, arm64::X2);
-                    enc.mul_rrr(arm64::X3, arm64::X3, arm64::X2);
-                    enc.sub_rrr(arm64::X0, arm64::X0, arm64::X3);
-                    enc.ldr_imm(arm64::X1, arm64::SP, 8);
-                    enc.add_rri(arm64::SP, arm64::SP, 16);
-                    enc.add_rrr(arm64::X0, arm64::X0, arm64::X1);
-                    return ThavaType::INT;
-                }
-                enc.bl(runtime.lblRand);
-                enc.movz(arm64::X1, 11, 0);
-                enc.udiv_rrr(arm64::X2, arm64::X0, arm64::X1);
-                enc.mul_rrr(arm64::X2, arm64::X2, arm64::X1);
-                enc.sub_rrr(arm64::X0, arm64::X0, arm64::X2);
-                return ThavaType::INT;
+            using namespace arm64;
+            const bool real = rc->funcName == "rand";
+            if (!randomState) {
+                randomState = emitter.addDataSlot(16);
+                randomIntEntry = enc.createLabel();
+                randomRealEntry = enc.createLabel();
             }
-            // rand() -> double in [0, 1)
-            enc.bl(runtime.lblRand);
-            intToDoubleBits();
-            x0BitsToD0();
-            enc.adr_data(arm64::X16, runtime.offDoubleMaxRand);
-            enc.fldr_imm(arm64::D1, arm64::X16, 0);
-            enc.fdiv_ddd(arm64::D0, arm64::D0, arm64::D1);
-            d0BitsToX0();
-            return ThavaType::DOUBLE;
+
+            if (rc->args.size() == 2) {
+                enc.sub_rri(SP, SP, 16);
+                for (int i = 0; i < 2; ++i) {
+                    const auto type = compileExpression(rc->args[i].get());
+                    const bool floating = type == ThavaType::FLOAT || type == ThavaType::DOUBLE;
+                    if (real && !floating) intToDoubleBits();
+                    if (!real && floating) doubleBitsToInt();
+                    enc.str_imm(X0, SP, i * 8);
+                }
+                enc.ldr_imm(X2, SP, 0);
+                enc.ldr_imm(X3, SP, 8);
+                enc.add_rri(SP, SP, 16);
+            } else {
+                enc.movz(X2, 0, 0);
+                enc.mov_ri64(X3, real ? 0x3ff0000000000000ULL : 10);
+            }
+            enc.adr_data(X0, *randomState);
+            if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>)
+                enc.adr(X1, runtime.importFunction("bcrypt.dll", "BCryptGenRandom"));
+            else enc.movz(X1, 0, 0);
+            enc.bl(real ? randomRealEntry : randomIntEntry);
+            return real ? ThavaType::DOUBLE : ThavaType::INT;
         }
 
         // 16. String methods: upper/lower/title/strip/trim
@@ -5034,6 +5030,19 @@ public:
             enc.code.insert(enc.code.end(), first, entry);
             enc.bindLabel(*decimalEntry);
             enc.code.insert(enc.code.end(), entry, last);
+        }
+        if (randomState) {
+            using namespace random_runtime;
+            static_assert(arm64_int < arm64_real);
+            constexpr size_t alignment = 4096;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(random_runtime::arm64);
+            enc.code.insert(enc.code.end(), first, first + arm64_int);
+            enc.bindLabel(randomIntEntry);
+            enc.code.insert(enc.code.end(), first + arm64_int, first + arm64_real);
+            enc.bindLabel(randomRealEntry);
+            enc.code.insert(enc.code.end(), first + arm64_real, std::end(random_runtime::arm64));
+            enc.code.resize((enc.code.size() + 3) & ~size_t{3});
         }
         if (linuxMessageBoxEntry) {
             // The linked blob addresses its strings relative to the load page.

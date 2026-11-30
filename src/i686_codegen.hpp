@@ -1,5 +1,7 @@
 #pragma once
 
+#include "random_runtime_data.hpp"
+
 #include "linux_message_box_data.hpp"
 
 #include "windows_message_box_codegen.hpp"
@@ -106,6 +108,9 @@ class Codegen {
     uint32_t caseTable = UINT32_MAX;
     uint32_t environmentSlot = 0;
     uint32_t linuxPlatformSlot = 0;
+    std::optional<uint32_t> scalarRandomState;
+    size_t randomIntEntry = 0;
+    size_t randomRealEntry = 0;
     uint32_t randomState = UINT32_MAX;
     size_t allocateLabel = enc.label();
     bool allocatorUsed = false;
@@ -1008,32 +1013,43 @@ class Codegen {
     }
 
     ThavaType randomCall(RandCallNode* node) {
-        if (randomState == UINT32_MAX) randomState = addSlot();
         if (node->funcName == "rand" || node->funcName == "randint") {
             const bool real = node->funcName == "rand";
             const auto type = real ? ThavaType::DOUBLE : ThavaType::INT;
             if (!node->args.empty() && node->args.size() != 2)
                 unsupported("Random bounds other than a pair");
-            enc.alu(Sub, ESP, 20);
+            if (!scalarRandomState) {
+                scalarRandomState = reserveData(16);
+                randomIntEntry = enc.label();
+                randomRealEntry = enc.label();
+            }
+            enc.alu(Sub, ESP, 24);
             if (node->args.empty()) {
                 integer(0);
-                storeArgument(0);
-                integer(real ? 0x3ff0000000000000ULL : 10ULL);
                 storeArgument(8);
+                integer(real ? 0x3ff0000000000000ULL : 10ULL);
+                storeArgument(16);
             } else {
                 for (size_t i = 0; i < 2; ++i) {
                     normalize(type, "int64", expression(node->args[i].get()));
-                    storeArgument(int32_t(8 * i));
+                    storeArgument(int32_t(8 + 8 * i));
                 }
             }
-            dataAddress(EAX, randomState);
-            enc.store(ESP, 16, EAX);
-            callRuntime(real ? runtime::rt_randfloat : runtime::rt_randint, 20);
+            dataAddress(EAX, *scalarRandomState);
+            enc.store(ESP, 0, EAX);
+            if (windows) loadOsImport("bcrypt.dll", "BCryptGenRandom", 4);
+            else {
+                enc.imm(EAX, 0);
+                enc.store(ESP, 4, EAX);
+            }
+            enc.call(real ? randomRealEntry : randomIntEntry);
+            enc.alu(Add, ESP, 24);
             return type;
         }
 
         if (node->funcName != "randres" || node->args.size() != 1)
             unsupported("This randres invocation");
+        if (randomState == UINT32_MAX) randomState = addSlot();
         pushAllocationContext();
         enc.alu(Sub, ESP, 24);
         const auto type = expression(node->args[0].get());
@@ -3594,6 +3610,13 @@ public:
             enc.code.resize((enc.code.size() + 15) & ~size_t{15});
             enc.bindAt(*linuxMessageBoxEntry, enc.code.size() + i686Entry);
             enc.code.insert(enc.code.end(), std::begin(linux_message_box::i686), std::end(linux_message_box::i686));
+        }
+        if (scalarRandomState) {
+            using namespace random_runtime;
+            const auto base = enc.code.size();
+            enc.bindAt(randomIntEntry, base + i686_int);
+            enc.bindAt(randomRealEntry, base + i686_real);
+            enc.code.insert(enc.code.end(), std::begin(random_runtime::i686), std::end(random_runtime::i686));
         }
         emitMessageBoxHook();
         for (const auto& fixup : textFixups)
