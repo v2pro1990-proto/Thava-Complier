@@ -286,12 +286,18 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
         assert result.returncode != 0 and "invalid_dependency.thv:2:10\n" in result.stderr, result.stderr
     print("Verified source file, line, columns, and carets in compiler diagnostics", flush=True)
 
+    removed_dialog = Path(tmp, "removed_dialog.thv")
+    removed_dialog.write_text('os.messagebox(None, "Thava", "Text", OK)\n', encoding="utf-8")
+    result = subprocess.run([str(compiler), str(removed_dialog), "-o", "removed_dialog"],
+                            cwd=tmp, capture_output=True)
+    assert result.returncode and b"Use os.showmessagebox()" in result.stderr, result
+
     invalid_dialog = Path(tmp, "invalid_dialog.thv")
-    invalid_dialog.write_text('os.messagebox("info", "Thava", "Text", "ok", "X")\n', encoding="utf-8")
+    invalid_dialog.write_text('os.showmessagebox("info", "Thava", "Text", "ok", "X")\n', encoding="utf-8")
     result = subprocess.run([str(compiler), str(invalid_dialog), "-o", "invalid_dialog"],
                             cwd=tmp, capture_output=True)
     assert result.returncode and b"mode must be A or W" in result.stderr, result
-    invalid_dialog.write_text('os.messagebox(None, "Thava", "Text", OK, W, "X")\n', encoding="utf-8")
+    invalid_dialog.write_text('os.showmessagebox(None, "Thava", "Text", OK, W, "X")\n', encoding="utf-8")
     result = subprocess.run([str(compiler), str(invalid_dialog), "-o", "invalid_dialog"],
                             cwd=tmp, capture_output=True)
     assert result.returncode and b"title icon must be E or D" in result.stderr, result

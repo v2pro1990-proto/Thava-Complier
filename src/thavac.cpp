@@ -3009,14 +3009,14 @@ public:
     const bool topmost;
 
     OsMethodNode(std::string m, std::vector<ASTPtr> a, int l = 0)
-        : method(m == "messagebox" || m == "showmessageboxtop" ? "showmessagebox" : m),
+        : method(m == "showmessageboxtop" ? "showmessagebox" : m),
           args(std::move(a)), line(l), topmost(m == "showmessageboxtop") {
         if (method == "showmessagebox") g_usesMessageBox = true;
     }
 
     unsigned messageBoxOptions() const {
         if (args.size() < 4 || args.size() > 6)
-            diag::fail("os.messagebox() expects icon, title, content, buttons, optional A or W, and optional E or D.", span);
+            diag::fail("os.showmessagebox() expects icon, title, content, buttons, optional A or W, and optional E or D.", span);
         auto option = [&](size_t i) {
             const auto* literal = dynamic_cast<LiteralNode*>(args[i].get());
             const auto* name = dynamic_cast<VarNode*>(args[i].get());
@@ -3027,12 +3027,12 @@ public:
         if (args.size() >= 5) {
             const auto mode = option(4);
             if (mode == "W") options |= 1;
-            else if (mode != "A") diag::fail("os.messagebox() mode must be A or W.", args[4]->span);
+            else if (mode != "A") diag::fail("os.showmessagebox() mode must be A or W.", args[4]->span);
         }
         if (args.size() == 6) {
             const auto icon = option(5);
             if (icon == "E") options |= 2;
-            else if (icon != "D") diag::fail("os.messagebox() title icon must be E or D.", args[5]->span);
+            else if (icon != "D") diag::fail("os.showmessagebox() title icon must be E or D.", args[5]->span);
         }
         return options;
     }
@@ -4808,6 +4808,8 @@ class Parser {
                 std::string memberName = advance().lexeme;
                 auto* osVarNode = dynamic_cast<VarNode*>(expr.get());
                 if (osVarNode && osVarNode->getName() == "os") {
+                    if (check(TokenType::LPAREN) && memberName == "messagebox")
+                        diag::fail("Unknown method os.messagebox(). Use os.showmessagebox().", previous().span);
                     if (match(TokenType::LPAREN)) {
                         std::vector<ASTPtr> args;
                         if (!check(TokenType::RPAREN)) {

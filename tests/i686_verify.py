@@ -54,9 +54,9 @@ with tempfile.TemporaryDirectory() as tmp:
         dialog.write_text(
             'if false {\n'
             '    os.showmessageboxtop(Warning, "Thava", "Tiếng Việt", YesNoCancel, W, E)\n'
-            '    os.messagebox(None, "Thava", "ANSI", "RetryCancel", A, "D")\n'
-            '    os.messagebox("Information", "Thava", "ANSI", OKCancel)\n'
-            '    os.messagebox("info", "Thava", "Tiếng Việt", "ok", "W")\n'
+            '    os.showmessagebox(None, "Thava", "ANSI", "RetryCancel", A, "D")\n'
+            '    os.showmessagebox("Information", "Thava", "ANSI", OKCancel)\n'
+            '    os.showmessagebox("info", "Thava", "Tiếng Việt", "ok", "W")\n'
             '}\n',
             encoding="utf-8",
         )

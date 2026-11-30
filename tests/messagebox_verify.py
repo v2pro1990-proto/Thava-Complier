@@ -7,15 +7,15 @@ import subprocess
 def verify_messagebox(compiler, tmp, backend, runner):
     source = Path(tmp, "linux_messagebox.thv")
     source.write_text(
-        'cons.out(os.messagebox(None, "Tiêu đề %s", "Lỗi 100%", OK))\n'
-        'cons.out(os.messagebox(Warning, "Thava", "Nội dung", OKCancel, W, E))\n'
-        'cons.out(os.messagebox(Question, "Thava", "Nội dung", YesNo, A, D))\n'
+        'cons.out(os.showmessagebox(None, "Tiêu đề %s", "Lỗi 100%", OK))\n'
+        'cons.out(os.showmessagebox(Warning, "Thava", "Nội dung", OKCancel, W, E))\n'
+        'cons.out(os.showmessagebox(Question, "Thava", "Nội dung", YesNo, A, D))\n'
         '<str> buttons = "Yes/No/Cancel"\n'
         'cons.out(os.showmessageboxtop(Question, "Thava", "Nội dung", buttons))\n'
-        'cons.out(os.messagebox(Error, "Thava", "Nội dung", "RetryCancel"))\n'
-        'cons.out(os.messagebox(Information, "Thava", "Nội dung", OKCancel))\n'
-        'cons.out(os.messagebox(Question, "Thava", "Nội dung", YesNoCancel))\n'
-        'cons.out(os.messagebox(Question, "Thava", "Nội dung", YesNoCancel))\n',
+        'cons.out(os.showmessagebox(Error, "Thava", "Nội dung", "RetryCancel"))\n'
+        'cons.out(os.showmessagebox(Information, "Thava", "Nội dung", OKCancel))\n'
+        'cons.out(os.showmessagebox(Question, "Thava", "Nội dung", YesNoCancel))\n'
+        'cons.out(os.showmessagebox(Question, "Thava", "Nội dung", YesNoCancel))\n',
         encoding="utf-8",
     )
     binary = Path(tmp, "linux_messagebox")
