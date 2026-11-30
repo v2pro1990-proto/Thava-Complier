@@ -1,5 +1,7 @@
 #pragma once
 
+#include "linux_message_box_data.hpp"
+
 #include "windows_message_box_codegen.hpp"
 
 #include "elf_i686_emitter.hpp"
@@ -109,6 +111,7 @@ class Codegen {
     bool allocatorUsed = false;
     std::optional<size_t> decimalEntry;
     std::optional<size_t> keyPressEntry;
+    std::optional<size_t> linuxMessageBoxEntry;
     size_t keyReadEvent = 0;
     std::vector<DataFixup> textFixups;
     std::map<uint32_t, size_t> runtimeCalls;
@@ -1125,6 +1128,26 @@ class Codegen {
         const bool defaultDirectory = method.operation == OS_LIST && node->args.empty();
         if (node->argumentCount() != method.count && !defaultDirectory)
             unsupported("Arguments to os." + node->method);
+        if (!windows && method.operation == OS_MESSAGE) {
+            expression(node->args[0].get());
+            enc.alu(Sub, ESP, 16);
+            expectString(node->args[1].get());
+            enc.store(ESP, 0, EAX);
+            expectString(node->args[2].get());
+            enc.store(ESP, 4, EAX);
+            const auto type = expression(node->args[3].get());
+            const bool string = type == ThavaType::STRING || type == ThavaType::UNKNOWN;
+            if (type == ThavaType::UNKNOWN) normalize(ThavaType::STRING, "", type);
+            else if (!string && type != ThavaType::INT) unsupported("Expected a string or integer button group");
+            enc.store(ESP, string ? 12 : 8, EAX);
+            enc.imm(EAX, 0);
+            enc.store(ESP, string ? 8 : 12, EAX);
+            if (!linuxMessageBoxEntry) linuxMessageBoxEntry = enc.label();
+            enc.call(*linuxMessageBoxEntry);
+            enc.alu(Add, ESP, 16);
+            enc.alu(Xor, EDX, EDX);
+            return ThavaType::INT;
+        }
         const bool dialog = windows && method.operation == OS_MESSAGE;
         constexpr int32_t apiSize = static_cast<int32_t>((std::size(windows_message_box::mainImports) + 1) * 4);
         if (dialog) enc.alu(Sub, ESP, apiSize);
@@ -3565,6 +3588,12 @@ public:
             const auto last = std::end(decimal_runtime::i686);
             enc.bindAt(*decimalEntry, enc.code.size() + decimal_runtime::i686Entry);
             enc.code.insert(enc.code.end(), first, last);
+        }
+        if (linuxMessageBoxEntry) {
+            using namespace linux_message_box;
+            enc.code.resize((enc.code.size() + 15) & ~size_t{15});
+            enc.bindAt(*linuxMessageBoxEntry, enc.code.size() + i686Entry);
+            enc.code.insert(enc.code.end(), std::begin(linux_message_box::i686), std::end(linux_message_box::i686));
         }
         emitMessageBoxHook();
         for (const auto& fixup : textFixups)

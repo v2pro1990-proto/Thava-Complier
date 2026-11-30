@@ -10,6 +10,7 @@ import tempfile
 
 from exit_verify import verify_exit
 from key_press_verify import verify_key_press
+from messagebox_verify import verify_messagebox
 
 
 compiler = Path(sys.argv[1]).resolve()
@@ -25,6 +26,8 @@ def assert_native_output(output, expected_lines):
 
 
 with tempfile.TemporaryDirectory() as tmp:
+    if not windows:
+        verify_messagebox(compiler, tmp, "elf-i686", ["qemu-i386", "-r", "4.20.69-ish"])
     output = Path(tmp) / ("smoke.exe" if windows else "smoke")
     build = subprocess.run([str(compiler), str(source), "--target", target, "--cpp",
                             "-O2", "-o", str(output)], cwd=tmp, check=True,

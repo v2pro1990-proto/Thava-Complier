@@ -1,3 +1,4 @@
+#include "linux_message_box_data.hpp"
 #include "windows_controls_manifest.hpp"
 #include "windows_message_box_data.hpp"
 #include <iostream>
@@ -7968,6 +7969,88 @@ static LRESULT CALLBACK _thava_message_box_hook(int code, WPARAM wp, LPARAM lp) 
     return thava_message_box_icon(code, wp, lp, &api);
 }
 )THAVA_HOOK"
+                  << "#else\n"
+                  << linux_message_box::cppSource
+                  << R"thava_zenity(
+#include <spawn.h>
+
+static int _thava_zenity_messagebox(int icon, const std::string& title, const std::string& text, unsigned buttons) {
+    const char* display = std::getenv("DISPLAY");
+    const char* wayland = std::getenv("WAYLAND_DISPLAY");
+    if ((!display || !*display) && (!wayland || !*wayland)) return 0;
+
+    std::vector<std::string> flags{"zenity", "--no-markup", "--title=" + title, "--text=" + text};
+    int accept = 1;
+    int cancel = 0;
+    switch (buttons) {
+    case 1:
+        flags.insert(flags.end(), {"--question", "--ok-label=OK", "--cancel-label=Cancel"});
+        cancel = 2;
+        break;
+    case 3:
+        flags.insert(flags.end(), {"--question", "--ok-label=Yes", "--cancel-label=Cancel", "--extra-button=No"});
+        accept = 6;
+        cancel = 2;
+        break;
+    case 4:
+        flags.insert(flags.end(), {"--question", "--ok-label=Yes", "--cancel-label=No"});
+        accept = 6;
+        cancel = 7;
+        break;
+    case 5:
+        flags.insert(flags.end(), {"--question", "--ok-label=Retry", "--cancel-label=Cancel"});
+        accept = 4;
+        cancel = 2;
+        break;
+    default:
+        flags.emplace_back(icon == 0x30 ? "--warning" : icon == 0x10 ? "--error" : "--info");
+        cancel = 1;
+        break;
+    }
+
+    std::vector<char*> argv;
+    for (auto& flag : flags) argv.push_back(flag.data());
+    argv.push_back(nullptr);
+    int output[2];
+    if (pipe(output) != 0) return 0;
+
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        close(output[0]);
+        close(output[1]);
+        return 0;
+    }
+    int status = posix_spawn_file_actions_addclose(&actions, output[0]);
+    if (!status) status = posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
+    if (!status && output[1] != STDOUT_FILENO)
+        status = posix_spawn_file_actions_addclose(&actions, output[1]);
+    pid_t child;
+    if (!status) status = posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(output[1]);
+    if (status) {
+        close(output[0]);
+        return 0;
+    }
+
+    std::string selection;
+    char buffer[32];
+    for (;;) {
+        const auto count = read(output[0], buffer, sizeof(buffer));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        if (selection.size() < sizeof(buffer)) selection.append(buffer, static_cast<size_t>(count));
+    }
+    close(output[0]);
+    pid_t waited;
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    if (waited < 0 || !WIFEXITED(status)) return 0;
+    int code = WEXITSTATUS(status);
+    if (buttons == 3 && (selection == "No" || selection == "No\n")) return 7;
+    if (code == 0) return accept;
+    return code == 1 ? cancel : 0;
+}
+)thava_zenity"
                   << "#endif\n";
         cppOutput
               << "template<typename T1, typename T2>\n"
@@ -7992,12 +8075,16 @@ static LRESULT CALLBACK _thava_message_box_hook(int code, WPARAM wp, LPARAM lp) 
               << "    } else {\n"
               << "        std::string s = buttons;\n"
               << "        for (char& c : s) c = (char)tolower((unsigned char)c);\n"
+              << "#if !defined(_WIN32)\n"
+              << "        btnFlag = messagebox_button_group(s.c_str());\n"
+              << "#else\n"
               << "        if (s == \"ok\") btnFlag = 0;\n"
               << "        else if (s == \"ok/cancel\" || s == \"okcancel\") btnFlag = 1;\n"
               << "        else if (s == \"yes/no/cancel\" || s == \"yesnocancel\") btnFlag = 3;\n"
               << "        else if (s == \"yes/no\" || s == \"yesno\") btnFlag = 4;\n"
               << "        else if (s == \"retry/cancel\" || s == \"retrycancel\") btnFlag = 5;\n"
               << "        else btnFlag = 0;\n"
+              << "#endif\n"
               << "    }\n"
               << "#ifdef _WIN32\n"
               << R"THAVA_WIN_DIALOG(    const ThavaMessageBoxApi api{
@@ -8032,34 +8119,8 @@ static LRESULT CALLBACK _thava_message_box_hook(int code, WPARAM wp, LPARAM lp) 
 )THAVA_WIN_DIALOG"
               << "#else\n"
               << "    (void)options;\n"
-              << "    if (std::system(\"which zenity >/dev/null 2>&1\") == 0 && (std::getenv(\"DISPLAY\") || std::getenv(\"WAYLAND_DISPLAY\"))) {\n"
-              << "        std::string zenType = \"--info\";\n"
-              << "        if (iconFlag == 0x30) zenType = \"--warning\";\n"
-              << "        else if (iconFlag == 0x10) zenType = \"--error\";\n"
-              << "        else if (iconFlag == 0x20 || btnFlag == 4 || btnFlag == 3) zenType = \"--question\";\n"
-              << "        std::string cmd = \"zenity \" + zenType + \" --title=\\\"\" + title + \"\\\" --text=\\\"\" + content + \"\\\"\";\n"
-              << "        if (btnFlag == 4) {\n"
-              << "            cmd += \" --ok-label=\\\"Yes\\\" --cancel-label=\\\"No\\\"\";\n"
-              << "            int ret = std::system(cmd.c_str());\n"
-              << "            return (WEXITSTATUS(ret) == 0) ? 6LL : 7LL;\n"
-              << "        } else if (btnFlag == 1) {\n"
-              << "            int ret = std::system(cmd.c_str());\n"
-              << "            return (WEXITSTATUS(ret) == 0) ? 1LL : 2LL;\n"
-              << "        } else {\n"
-              << "            std::system(cmd.c_str());\n"
-              << "            return 1LL;\n"
-              << "        }\n"
-              << "    }\n"
-              << "    std::cout << \"\\n[\" << title << \"] \" << content << \"\\n\";\n"
-              << "    if (btnFlag == 4) {\n"
-              << "        std::cout << \"[Yes/No] (y/n): \";\n"
-              << "        std::string ans; std::cin >> ans;\n"
-              << "        if (!ans.empty() && (ans[0] == 'y' || ans[0] == 'Y')) return 6LL;\n"
-              << "        return 7LL;\n"
-              << "    }\n"
-              << "    std::cout << \"[Press Enter to continue...]\";\n"
-              << "    std::string dummy; std::getline(std::cin, dummy);\n"
-              << "    return 1LL;\n"
+              << "    if (const int result = _thava_zenity_messagebox(iconFlag, title, content, btnFlag)) return result;\n"
+              << "    return thava_linux_messagebox(title.c_str(), content.c_str(), btnFlag, nullptr);\n"
               << "#endif\n"
               << "}\n\n";
     }

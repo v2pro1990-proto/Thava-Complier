@@ -1,5 +1,7 @@
 #pragma once
 
+#include "linux_message_box_data.hpp"
+
 #include <optional>
 #include "windows_message_box_codegen.hpp"
 
@@ -157,6 +159,7 @@ public:
 
     // dst = address of a global slot: the program frame pointer plus the slot
     // offset (globals live in the frame of the program body).
+    std::optional<size_t> linuxMessageBoxEntry;
     std::optional<size_t> messageBoxEntry;
     std::optional<size_t> messageBoxHook;
 
@@ -5608,6 +5611,28 @@ public:
         }
 
         if (osNode->method == "showmessagebox") {
+            if constexpr (std::is_same_v<TEmitter, ElfEmitter>) {
+                using namespace x86;
+                emitExpr(osNode->args[0].get());
+                emitExpr(osNode->args[1].get());
+                currentFrameOffset -= 8;
+                const auto title = currentFrameOffset;
+                enc.mov_mr_rbp(title, RAX);
+                emitExpr(osNode->args[2].get());
+                currentFrameOffset -= 8;
+                const auto text = currentFrameOffset;
+                maxFrameOffset = std::min(maxFrameOffset, text);
+                enc.mov_mr_rbp(text, RAX);
+                const auto type = emitExpr(osNode->args[3].get());
+                enc.xor_r32(R8, R8);
+                enc.xor_r32(R9, R9);
+                enc.mov_rr(type == ThavaType::STRING ? R9 : R8, RAX);
+                enc.mov_rm_rbp(RCX, title);
+                enc.mov_rm_rbp(RDX, text);
+                if (!linuxMessageBoxEntry) linuxMessageBoxEntry = enc.createLabel();
+                enc.call_label(*linuxMessageBoxEntry);
+                return ThavaType::INT;
+            }
             const auto options = osNode->messageBoxOptions();
             if (osNode->args.size() >= 4) {
                 // Title (args[1])
@@ -5736,11 +5761,6 @@ public:
                     enc.mov_ri64(x86::RAX, options);
                     enc.mov_mr_rsp(32, x86::RAX);
                     enc.call_label(*messageBoxEntry);
-                } else {
-                    enc.xor_r32(x86::RCX, x86::RCX);
-                    enc.mov_rm_rbp(x86::RDX, slotContent);
-                    enc.mov_rm_rbp(x86::R8, slotTitle);
-                    enc.call_iat_func("MessageBoxA");
                 }
             }
             return ThavaType::INT;
@@ -8386,6 +8406,14 @@ public:
             enc.code.insert(enc.code.end(), first, entry);
             enc.bindLabel(*decimalEntry);
             enc.code.insert(enc.code.end(), entry, last);
+        }
+
+        if (linuxMessageBoxEntry) {
+            using namespace linux_message_box;
+            enc.code.resize((enc.code.size() + 15) & ~size_t{15});
+            enc.code.insert(enc.code.end(), std::begin(x64), std::begin(x64) + x64Entry);
+            enc.bindLabel(*linuxMessageBoxEntry);
+            enc.code.insert(enc.code.end(), std::begin(x64) + x64Entry, std::end(x64));
         }
 
         if (keyPressEntry) {

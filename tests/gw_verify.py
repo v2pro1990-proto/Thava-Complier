@@ -8,6 +8,7 @@ import tempfile
 
 from exit_verify import verify_exit
 from key_press_verify import verify_key_press
+from messagebox_verify import verify_messagebox
 
 sys.stdout.reconfigure(encoding="utf-8")
 fixtures = Path(__file__).resolve().parent
@@ -75,6 +76,9 @@ if run_windows_arm64:
     expected["os_time_extended_arm64"] = "true true example true [] false 2 true true 0 true"
 
 with tempfile.TemporaryDirectory() as tmp:
+    if not windows:
+        for dialog_backend, dialog_runner in (("elf", []), ("arm64", ["qemu-aarch64"]), ("cpp", [])):
+            verify_messagebox(compiler, tmp, dialog_backend, dialog_runner)
     if run_windows_arm64:
         subprocess.run(["cl.exe", "/nologo", "/LD", str(fixtures / "ffi_arm64.c"),
                         "/Fe:arm64-ci-fixture.dll"], cwd=tmp, check=True)

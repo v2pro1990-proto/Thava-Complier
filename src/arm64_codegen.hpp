@@ -1,5 +1,7 @@
 #pragma once
 
+#include "linux_message_box_data.hpp"
+
 #include "elf_arm64_emitter.hpp"
 #include "pe_emitter.hpp"
 #include "arm64_encoder.hpp"
@@ -403,6 +405,7 @@ public:
     std::string currentBaseClassName;
     size_t lblThrow = 0;
     std::optional<size_t> decimalEntry;
+    std::optional<size_t> linuxMessageBoxEntry;
     std::optional<size_t> keyPressEntry;
     size_t keyConsoleHandle = 0, keyReadEvent = 0, keyFlush = 0;
     std::optional<size_t> mutationEntry;
@@ -2823,8 +2826,21 @@ public:
         if (auto os = dynamic_cast<OsMethodNode*>(node)) {
             if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) return emitWindowsOs(os);
             if (os->method == "showmessagebox") {
-                for (size_t i = 0; i < os->argumentCount(); ++i) compileExpression(os->args[i].get());
-                enc.movz(arm64::X0, 0, 0);
+                using namespace arm64;
+                compileExpression(os->args[0].get());
+                enc.sub_rri(SP, SP, 16);
+                compileExpression(os->args[1].get());
+                enc.str_imm(X0, SP, 0);
+                compileExpression(os->args[2].get());
+                enc.str_imm(X0, SP, 8);
+                const auto type = compileExpression(os->args[3].get());
+                enc.mov_rr(type == ThavaType::STRING ? X3 : X2, X0);
+                enc.movz(type == ThavaType::STRING ? X2 : X3, 0, 0);
+                enc.ldr_imm(X0, SP, 0);
+                enc.ldr_imm(X1, SP, 8);
+                if (!linuxMessageBoxEntry) linuxMessageBoxEntry = enc.createLabel();
+                enc.bl(*linuxMessageBoxEntry);
+                enc.add_rri(SP, SP, 16);
                 return ThavaType::INT;
             }
             if (os->method == "name") {
@@ -5047,7 +5063,14 @@ public:
         }
         runtime.emitHelpers();
         if constexpr (peTarget) {
-            if (keyPressEntry) {
+            if (linuxMessageBoxEntry) {
+            using namespace linux_message_box;
+            enc.code.resize((enc.code.size() + 15) & ~size_t{15});
+            enc.code.insert(enc.code.end(), std::begin(linux_message_box::arm64), std::begin(linux_message_box::arm64) + arm64Entry);
+            enc.bindLabel(*linuxMessageBoxEntry);
+            enc.code.insert(enc.code.end(), std::begin(linux_message_box::arm64) + arm64Entry, std::end(linux_message_box::arm64));
+        }
+        if (keyPressEntry) {
                 // The IAT offsets are known only after the Windows runtime lays out .rdata.
                 for (const auto& [label, name] : {
                          std::pair{keyConsoleHandle, "GetStdHandle"},
