@@ -113,7 +113,7 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
         if windows:
             dialog = Path(tmp, "messagebox.thv")
             executable = Path(tmp, "messagebox.exe")
-            dialog.write_text('if os.getpid() == -1 { os.messagebox(Question, "Thava", "Tiếng Việt", RetryCancel, W, E) }\n',
+            dialog.write_text('if os.getpid() == -1 { os.showmessageboxtop(Question, "Thava", "Tiếng Việt", RetryCancel, W, E) }\n',
                               encoding="utf-8")
             subprocess.run([str(compiler), str(dialog), "--backend", target, "-O0", "-o", executable.name],
                            cwd=tmp, check=True)

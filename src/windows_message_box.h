@@ -56,6 +56,7 @@ typedef struct {
 DIALOG_LINKAGE int DIALOG_CALL thava_message_box(const ThavaMessageBoxApi *api,
     const char *title, const char *text, unsigned flags, unsigned options) {
     const int unicode = options & 1;
+    if (options & 4) flags |= 0x40000; // MB_TOPMOST
     MessageBoxChar *wide_title = 0;
     MessageBoxChar *wide_text = 0;
     int result = 0;

@@ -431,7 +431,7 @@ u64 rt_windows_os(u32 operation, u32 a, u32 b, u32 c, u32 d, u32 f1, u32 f2, u32
         return 0;
     }
     case OS_MESSAGE: {
-        unsigned flags = 0x40000; /* MB_TOPMOST */
+        unsigned flags = 0;
         if (operation & OS_MESSAGE_NUMERIC_ICON) flags |= a;
         else if (equals_ascii_folded(first, "warning")) flags |= 0x30;
         else if (equals_ascii_folded(first, "error")) flags |= 0x10;

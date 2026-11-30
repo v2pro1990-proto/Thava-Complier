@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
         dialog = Path(tmp, "messagebox.thv")
         dialog.write_text(
             'if false {\n'
-            '    os.messagebox(Warning, "Thava", "Tiếng Việt", YesNoCancel, W, E)\n'
+            '    os.showmessageboxtop(Warning, "Thava", "Tiếng Việt", YesNoCancel, W, E)\n'
             '    os.messagebox(None, "Thava", "ANSI", "RetryCancel", A, "D")\n'
             '    os.messagebox("Information", "Thava", "ANSI", OKCancel)\n'
             '    os.messagebox("info", "Thava", "Tiếng Việt", "ok", "W")\n'

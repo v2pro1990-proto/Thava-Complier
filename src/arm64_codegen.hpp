@@ -3348,8 +3348,6 @@ public:
             enc.ldr_imm(X3, SP, 0);
             enc.ldr_imm(X4, SP, 24);
             enc.orr_rrr(X3, X3, X4);
-            enc.movz(X4, 4, 16); // MB_TOPMOST
-            enc.orr_rrr(X3, X3, X4);
             enc.movz(X4, options, 0);
             enc.bl(runtime.requireMessageBox());
             enc.add_rri(SP, SP, 112);

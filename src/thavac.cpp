@@ -3006,9 +3006,11 @@ public:
     std::string method;
     std::vector<ASTPtr> args;
     int line = 0;
+    const bool topmost;
 
     OsMethodNode(std::string m, std::vector<ASTPtr> a, int l = 0)
-        : method(m == "messagebox" ? "showmessagebox" : std::move(m)), args(std::move(a)), line(l) {
+        : method(m == "messagebox" || m == "showmessageboxtop" ? "showmessagebox" : m),
+          args(std::move(a)), line(l), topmost(m == "showmessageboxtop") {
         if (method == "showmessagebox") g_usesMessageBox = true;
     }
 
@@ -3021,7 +3023,7 @@ public:
             return literal && literal->getLitType() == ThavaType::STRING ? literal->getVal() :
                    name ? name->getName() : std::string{};
         };
-        unsigned options = 0;
+        unsigned options = topmost ? 4 : 0;
         if (args.size() >= 5) {
             const auto mode = option(4);
             if (mode == "W") options |= 1;
@@ -8098,7 +8100,7 @@ static int _thava_zenity_messagebox(int icon, const std::string& title, const st
         &_thava_message_box_hook
     };
 #ifdef _MSC_VER
-    return thava_message_box(&api, title.c_str(), content.c_str(), iconFlag | btnFlag | MB_TOPMOST, options);
+    return thava_message_box(&api, title.c_str(), content.c_str(), iconFlag | btnFlag, options);
 #else
     static int moduleMarker;
     ACTCTXW settings{};
@@ -8111,7 +8113,7 @@ static int _thava_zenity_messagebox(int icon, const std::string& title, const st
                            reinterpret_cast<LPCWSTR>(&moduleMarker), &settings.hModule))
         context = CreateActCtxW(&settings);
     const bool active = context != INVALID_HANDLE_VALUE && ActivateActCtx(context, &cookie);
-    auto result = thava_message_box(&api, title.c_str(), content.c_str(), iconFlag | btnFlag | MB_TOPMOST, options);
+    auto result = thava_message_box(&api, title.c_str(), content.c_str(), iconFlag | btnFlag, options);
     if (active) DeactivateActCtx(0, cookie);
     if (context != INVALID_HANDLE_VALUE) ReleaseActCtx(context);
     return result;

@@ -5687,7 +5687,7 @@ public:
                 int btnFlag = parseButtonFlag(osNode->args[3].get());
 
                 if (iconFlag >= 0 && btnFlag >= 0) {
-                    uint32_t uType = (uint32_t)(iconFlag | btnFlag | 0x40000 /* MB_TOPMOST */);
+                    uint32_t uType = (uint32_t)(iconFlag | btnFlag);
                     enc.mov_ri64(x86::R9, uType);
                 } else {
                     if (iconFlag < 0) emitExpr(osNode->args[0].get());
@@ -5702,8 +5702,6 @@ public:
                         enc.mov_rr(x86::R9, x86::RAX);
                     } else enc.mov_ri64(x86::R9, btnFlag);
                     enc.mov_rm_rbp(x86::R10, slotIcon);
-                    enc.or_rr(x86::R9, x86::R10);
-                    enc.mov_ri64(x86::R10, 0x40000);
                     enc.or_rr(x86::R9, x86::R10);
                 }
 
