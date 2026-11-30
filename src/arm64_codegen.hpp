@@ -3321,7 +3321,7 @@ public:
             for (const auto& [library, name] : std::initializer_list<std::pair<const char*, const char*>>{
                     {"kernel32.dll", "MultiByteToWideChar"}, {"msvcrt.dll", "malloc"},
                     {"msvcrt.dll", "free"}, {"user32.dll", "LoadIconW"},
-                    {"comctl32.dll", "TaskDialogIndirect"}}) {
+                    {"comctl32.dll", "TaskDialogIndirect"}, {"user32.dll", "SetWindowPos"}}) {
                 enc.adr(X0, runtime.importFunction(library, name));
                 enc.str_imm(X0, SP, slot);
                 slot += 8;
@@ -3331,6 +3331,8 @@ public:
             enc.ldr_imm(X2, SP, 16);
             enc.ldr_imm(X3, SP, 0);
             enc.ldr_imm(X4, SP, 24);
+            enc.orr_rrr(X3, X3, X4);
+            enc.movz(X4, 4, 16); // MB_TOPMOST
             enc.orr_rrr(X3, X3, X4);
             enc.movz(X4, unicode ? 65001 : 0, 0);
             enc.bl(runtime.requireTaskDialog());

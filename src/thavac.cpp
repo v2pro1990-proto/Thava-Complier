@@ -7983,11 +7983,12 @@ inline std::string _thava_decimal_negate(const std::string& text) {
               << R"THAVA_WIN_DIALOG(    ThavaTaskDialogApi api{
         reinterpret_cast<decltype(api.convert)>(&MultiByteToWideChar),
         &std::malloc, &std::free,
-        reinterpret_cast<decltype(api.load_icon)>(&LoadIconW), nullptr
+        reinterpret_cast<decltype(api.load_icon)>(&LoadIconW), nullptr,
+        reinterpret_cast<decltype(api.set_window_pos)>(&SetWindowPos)
     };
 #ifdef _MSC_VER
     api.show = reinterpret_cast<decltype(api.show)>(&TaskDialogIndirect);
-    return thava_task_dialog(&api, title.c_str(), content.c_str(), iconFlag | btnFlag, unicode ? CP_UTF8 : CP_ACP);
+    return thava_task_dialog(&api, title.c_str(), content.c_str(), iconFlag | btnFlag | MB_TOPMOST, unicode ? CP_UTF8 : CP_ACP);
 #else
     static int moduleMarker;
     ACTCTXW settings{};
@@ -8004,7 +8005,7 @@ inline std::string _thava_decimal_negate(const std::string& text) {
         if (HMODULE controls = LoadLibraryW(L"comctl32.dll")) {
             api.show = reinterpret_cast<decltype(api.show)>(GetProcAddress(controls, "TaskDialogIndirect"));
             if (api.show) {
-                result = thava_task_dialog(&api, title.c_str(), content.c_str(), iconFlag | btnFlag, unicode ? CP_UTF8 : CP_ACP);
+                result = thava_task_dialog(&api, title.c_str(), content.c_str(), iconFlag | btnFlag | MB_TOPMOST, unicode ? CP_UTF8 : CP_ACP);
             }
             FreeLibrary(controls);
         }

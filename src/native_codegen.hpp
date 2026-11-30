@@ -5682,7 +5682,7 @@ public:
                     const std::pair<const char*, const char*> imports[] = {
                         {"kernel32.dll", "MultiByteToWideChar"}, {"msvcrt.dll", "malloc"},
                         {"msvcrt.dll", "free"}, {"user32.dll", "LoadIconW"},
-                        {"comctl32.dll", "TaskDialogIndirect"},
+                        {"comctl32.dll", "TaskDialogIndirect"}, {"user32.dll", "SetWindowPos"},
                     };
                     currentFrameOffset -= static_cast<int32_t>(sizeof(imports) / sizeof(imports[0]) * 8);
                     maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);

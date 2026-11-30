@@ -1090,7 +1090,7 @@ class Codegen {
         if (node->argumentCount() != method.count && !defaultDirectory)
             unsupported("Arguments to os." + node->method);
         const bool dialog = windows && method.operation == OS_MESSAGE;
-        constexpr int32_t apiSize = 5 * 4;
+        constexpr int32_t apiSize = 6 * 4;
         if (dialog) enc.alu(Sub, ESP, apiSize);
         beginOsCall(method.operation);
         uint32_t messageOperandFlags = 0;
@@ -1127,7 +1127,7 @@ class Codegen {
             for (const auto& [library, name] : std::initializer_list<std::pair<const char*, const char*>>{
                     {"kernel32.dll", "MultiByteToWideChar"}, {"msvcrt.dll", "malloc"},
                     {"msvcrt.dll", "free"}, {"user32.dll", "LoadIconW"},
-                    {"comctl32.dll", "TaskDialogIndirect"}}) {
+                    {"comctl32.dll", "TaskDialogIndirect"}, {"user32.dll", "SetWindowPos"}}) {
                 loadOsImport(library, name, offset);
                 offset += 4;
             }
