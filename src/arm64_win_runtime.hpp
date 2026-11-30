@@ -1,7 +1,7 @@
 #pragma once
 
 #include <optional>
-#include "windows_task_dialog_data.hpp"
+#include "windows_message_box_codegen.hpp"
 
 #include "pe_emitter.hpp"
 #include "arm64_encoder.hpp"
@@ -177,10 +177,22 @@ public:
         lblFileReadLines = enc.createLabel();
     }
 
-    std::optional<size_t> taskDialogEntry;
-    size_t requireTaskDialog() {
-        if (!taskDialogEntry) taskDialogEntry = enc.createLabel();
-        return *taskDialogEntry;
+    std::optional<size_t> messageBoxEntry;
+    size_t requireMessageBox() {
+        if (!messageBoxEntry) messageBoxEntry = enc.createLabel();
+        return *messageBoxEntry;
+    }
+
+    std::optional<size_t> messageBoxHook;
+    std::vector<size_t> messageBoxHookImports;
+
+    size_t requireMessageBoxHook() {
+        if (!messageBoxHook) {
+            messageBoxHook = enc.createLabel();
+            for (const auto& [library, name] : windows_message_box::iconImports)
+                messageBoxHookImports.push_back(importFunction(library, name));
+        }
+        return *messageBoxHook;
     }
 
     size_t importFunction(const char* dll, const std::string& name) {
@@ -931,10 +943,29 @@ public:
         emitNamedModule();
         emitMessageFlag(lblMessageIcon, messageIcons);
         emitMessageFlag(lblMessageButtons, messageButtons);
-        if (taskDialogEntry) {
-            enc.bindLabel(*taskDialogEntry);
-            const auto& code = windows_task_dialog::arm64;
+        if (messageBoxEntry) {
+            enc.bindLabel(*messageBoxEntry);
+            const auto& code = windows_message_box::arm64;
             enc.code.insert(enc.code.end(), std::begin(code), std::end(code));
+        }
+        if (messageBoxHook) {
+            using namespace arm64;
+            enc.bindLabel(*messageBoxHook);
+            enc.stp_pre(X29, LR, SP, -80);
+            int slot = 16;
+            for (auto entry : messageBoxHookImports) {
+                enc.adr(X9, entry);
+                enc.str_imm(X9, SP, slot);
+                slot += 8;
+            }
+            enc.add_rri(X3, SP, 16);
+            const auto hookBody = enc.createLabel();
+            enc.bl(hookBody);
+            enc.ldp_post(X29, LR, SP, 80);
+            enc.ret();
+            enc.bindLabel(hookBody);
+            const auto& code = windows_message_box::arm64;
+            enc.code.insert(enc.code.end(), std::begin(code) + windows_message_box::arm64Icon, std::end(code));
         }
         for (const auto& entry : windowsImportLabels) {
             enc.bindLabel(entry.second);

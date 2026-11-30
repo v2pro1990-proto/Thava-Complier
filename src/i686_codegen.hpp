@@ -1,5 +1,7 @@
 #pragma once
 
+#include "windows_message_box_codegen.hpp"
+
 #include "elf_i686_emitter.hpp"
 #include "i686_encoder.hpp"
 #include "i686_runtime_data.hpp"
@@ -192,6 +194,40 @@ class Codegen {
     void codeAddress(Reg reg, size_t label) {
         enc.lea(reg, EBX, 0);
         textFixups.push_back({enc.code.size() - 4, static_cast<uint32_t>(label)});
+    }
+
+    std::optional<size_t> messageBoxHook;
+
+    void emitMessageBoxHook() {
+        if (!messageBoxHook) return;
+        using namespace windows_message_box;
+        enc.bind(*messageBoxHook);
+        enc.push(EBX);
+        const auto pc = enc.label();
+        enc.call(pc);
+        enc.bind(pc);
+        enc.pop(EBX);
+        enc.alu(Sub, EBX, 0x12345678);
+        textFixups.push_back({enc.code.size() - 4, static_cast<uint32_t>(pc)});
+        constexpr int32_t tableSize = static_cast<int32_t>(std::size(iconImports) * 4);
+        enc.alu(Sub, ESP, tableSize);
+        int32_t offset = 0;
+        for (const auto& [library, name] : iconImports) {
+            loadOsImport(library, name, offset);
+            offset += 4;
+        }
+        enc.push(ESP);
+        for (int i = 0; i < 3; ++i) {
+            enc.load(EAX, ESP, tableSize + 20);
+            enc.push(EAX);
+        }
+        const auto body = enc.label();
+        enc.call(body);
+        enc.alu(Add, ESP, tableSize + 16);
+        enc.pop(EBX);
+        enc.bytes({0xc2, 12, 0}); // stdcall: discard the three hook parameters.
+        enc.bind(body);
+        enc.code.insert(enc.code.end(), std::begin(windows_message_box::i686) + i686Icon, std::end(windows_message_box::i686));
     }
 
     void pushAllocationContext() {
@@ -1090,7 +1126,7 @@ class Codegen {
         if (node->argumentCount() != method.count && !defaultDirectory)
             unsupported("Arguments to os." + node->method);
         const bool dialog = windows && method.operation == OS_MESSAGE;
-        constexpr int32_t apiSize = 6 * 4;
+        constexpr int32_t apiSize = static_cast<int32_t>((std::size(windows_message_box::mainImports) + 1) * 4);
         if (dialog) enc.alu(Sub, ESP, apiSize);
         beginOsCall(method.operation);
         uint32_t messageOperandFlags = 0;
@@ -1124,16 +1160,19 @@ class Codegen {
         if (dialog) {
             pe.requireCommonControlsV6();
             int32_t offset = 40;
-            for (const auto& [library, name] : std::initializer_list<std::pair<const char*, const char*>>{
-                    {"kernel32.dll", "MultiByteToWideChar"}, {"msvcrt.dll", "malloc"},
-                    {"msvcrt.dll", "free"}, {"user32.dll", "LoadIconW"},
-                    {"comctl32.dll", "TaskDialogIndirect"}, {"user32.dll", "SetWindowPos"}}) {
+            const auto options = node->messageBoxOptions();
+            for (const auto& [library, name] : windows_message_box::mainImports) {
                 loadOsImport(library, name, offset);
                 offset += 4;
             }
+            if (options & 2) {
+                if (!messageBoxHook) messageBoxHook = enc.label();
+                codeAddress(EAX, *messageBoxHook);
+            } else enc.imm(EAX, 0);
+            enc.store(ESP, offset, EAX);
             enc.lea(EAX, ESP, 40);
             enc.store(ESP, 20, EAX);
-            enc.imm(EAX, node->unicodeMessageBox() ? 65001 : 0);
+            enc.imm(EAX, options);
             enc.store(ESP, 24, EAX);
         }
         finishOsCall(method.crt ? "msvcrt.dll" : "kernel32.dll", method.api);
@@ -3527,6 +3566,7 @@ public:
             enc.bindAt(*decimalEntry, enc.code.size() + decimal_runtime::i686Entry);
             enc.code.insert(enc.code.end(), first, last);
         }
+        emitMessageBoxHook();
         for (const auto& fixup : textFixups)
             enc.patch(fixup.at, ElfI686Emitter::textRva + static_cast<uint32_t>(enc.offset(fixup.offset)));
         if (!enc.resolveBranches()) throw std::runtime_error("Unresolved native i686 branch.");

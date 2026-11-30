@@ -3308,9 +3308,9 @@ public:
         }
         if (name == "showmessagebox") {
             using namespace arm64;
-            const bool unicode = os->unicodeMessageBox();
+            const auto options = os->messageBoxOptions();
             runtime.pe.requireCommonControlsV6();
-            enc.sub_rri(SP, SP, 80);
+            enc.sub_rri(SP, SP, 112);
             for (int i = 0; i < 4; ++i) {
                 const auto type = compileExpression(os->args[i].get());
                 if ((i == 0 || i == 3) && type == ThavaType::STRING)
@@ -3318,14 +3318,14 @@ public:
                 enc.str_imm(X0, SP, i * 8);
             }
             int slot = 32;
-            for (const auto& [library, name] : std::initializer_list<std::pair<const char*, const char*>>{
-                    {"kernel32.dll", "MultiByteToWideChar"}, {"msvcrt.dll", "malloc"},
-                    {"msvcrt.dll", "free"}, {"user32.dll", "LoadIconW"},
-                    {"comctl32.dll", "TaskDialogIndirect"}, {"user32.dll", "SetWindowPos"}}) {
+            for (const auto& [library, name] : windows_message_box::mainImports) {
                 enc.adr(X0, runtime.importFunction(library, name));
                 enc.str_imm(X0, SP, slot);
                 slot += 8;
             }
+            if (options & 2) enc.adr(X0, runtime.requireMessageBoxHook());
+            else enc.movz(X0, 0, 0);
+            enc.str_imm(X0, SP, slot);
             enc.add_rri(X0, SP, 32);
             enc.ldr_imm(X1, SP, 8);
             enc.ldr_imm(X2, SP, 16);
@@ -3334,9 +3334,9 @@ public:
             enc.orr_rrr(X3, X3, X4);
             enc.movz(X4, 4, 16); // MB_TOPMOST
             enc.orr_rrr(X3, X3, X4);
-            enc.movz(X4, unicode ? 65001 : 0, 0);
-            enc.bl(runtime.requireTaskDialog());
-            enc.add_rri(SP, SP, 80);
+            enc.movz(X4, options, 0);
+            enc.bl(runtime.requireMessageBox());
+            enc.add_rri(SP, SP, 112);
             return ThavaType::INT;
         }
         if (name == "getsize") {

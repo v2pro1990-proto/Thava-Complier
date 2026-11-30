@@ -50,8 +50,8 @@ with tempfile.TemporaryDirectory() as tmp:
         dialog = Path(tmp, "messagebox.thv")
         dialog.write_text(
             'if false {\n'
-            '    os.messagebox(Warning, "Thava", "Tiếng Việt", YesNoCancel, W)\n'
-            '    os.messagebox(None, "Thava", "ANSI", "RetryCancel", A)\n'
+            '    os.messagebox(Warning, "Thava", "Tiếng Việt", YesNoCancel, W, E)\n'
+            '    os.messagebox(None, "Thava", "ANSI", "RetryCancel", A, "D")\n'
             '    os.messagebox("Information", "Thava", "ANSI", OKCancel)\n'
             '    os.messagebox("info", "Thava", "Tiếng Việt", "ok", "W")\n'
             '}\n',
@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         "-o", str(dialog_binary)], cwd=tmp, check=True)
         if windows:
             image = dialog_binary.read_bytes()
-            assert b"TaskDialogIndirect\x00" in image
+            assert b"MessageBoxW\x00" in image
             assert b"Microsoft.Windows.Common-Controls" in image
             subprocess.run([str(dialog_binary)], cwd=tmp, check=True, timeout=10)
 

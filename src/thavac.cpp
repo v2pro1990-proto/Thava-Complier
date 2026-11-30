@@ -1,5 +1,5 @@
 #include "windows_controls_manifest.hpp"
-#include "windows_task_dialog_data.hpp"
+#include "windows_message_box_data.hpp"
 #include <iostream>
 #include "multype_mutation.h"
 #include "multype_mutation_data.hpp"
@@ -3011,22 +3011,31 @@ public:
         if (method == "showmessagebox") g_usesMessageBox = true;
     }
 
-    bool unicodeMessageBox() const {
-        if (args.size() == 4) return false;
-        if (args.size() == 5) {
-            const auto* literal = dynamic_cast<LiteralNode*>(args.back().get());
-            const auto* name = dynamic_cast<VarNode*>(args.back().get());
-            const auto mode = literal && literal->getLitType() == ThavaType::STRING ? literal->getVal() :
-                              name ? name->getName() : std::string{};
-            if (mode == "A") return false;
-            if (mode == "W") return true;
-            diag::fail("os.messagebox() mode must be A or W.", args.back()->span);
+    unsigned messageBoxOptions() const {
+        if (args.size() < 4 || args.size() > 6)
+            diag::fail("os.messagebox() expects icon, title, content, buttons, optional A or W, and optional E or D.", span);
+        auto option = [&](size_t i) {
+            const auto* literal = dynamic_cast<LiteralNode*>(args[i].get());
+            const auto* name = dynamic_cast<VarNode*>(args[i].get());
+            return literal && literal->getLitType() == ThavaType::STRING ? literal->getVal() :
+                   name ? name->getName() : std::string{};
+        };
+        unsigned options = 0;
+        if (args.size() >= 5) {
+            const auto mode = option(4);
+            if (mode == "W") options |= 1;
+            else if (mode != "A") diag::fail("os.messagebox() mode must be A or W.", args[4]->span);
         }
-        diag::fail("os.messagebox() expects icon, title, content, buttons, and an optional A or W.", span);
+        if (args.size() == 6) {
+            const auto icon = option(5);
+            if (icon == "E") options |= 2;
+            else if (icon != "D") diag::fail("os.messagebox() title icon must be E or D.", args[5]->span);
+        }
+        return options;
     }
 
     size_t argumentCount() const {
-        return method == "showmessagebox" && args.size() == 5 ? 4 : args.size();
+        return method == "showmessagebox" ? std::min<size_t>(4, args.size()) : args.size();
     }
 
     std::string generateCode() override {
@@ -3081,9 +3090,8 @@ public:
             if (args.empty()) { std::cerr << "Error: os.sleep() requires ms argument at line " << line << "\n"; exit(1); }
             return "_thava_os_sleep(" + args[0]->generateCode() + ")";
         } else if (method == "showmessagebox") {
-            const bool wide = unicodeMessageBox();
             return "_thava_os_showmessagebox(" + args[0]->generateCode() + ", " + args[1]->generateCode() +
-                   ", " + args[2]->generateCode() + ", " + args[3]->generateCode() + (wide ? ", true)" : ", false)");
+                   ", " + args[2]->generateCode() + ", " + args[3]->generateCode() + ", " + std::to_string(messageBoxOptions()) + ")";
         }
         std::cerr << "Error: os method os." << method << " is not supported at line " << line << "\n";
         exit(1);
@@ -4231,7 +4239,7 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                                   inferCollectionElemType(call->args[i].get(), env));
     }
     else if (auto osM = dynamic_cast<OsMethodNode*>(expr)) {
-        if (osM->method == "showmessagebox") osM->unicodeMessageBox();
+        if (osM->method == "showmessagebox") osM->messageBoxOptions();
         for (size_t i = 0; i < osM->argumentCount(); ++i)
             checkExpr(osM->args[i].get(), env, currentClassName, currentBaseClassName);
     }
@@ -7929,7 +7937,6 @@ inline std::string _thava_decimal_negate(const std::string& text) {
 
     if (g_usesMessageBox) {
         cppOutput << "#ifdef _WIN32\n"
-                  << "#include <commctrl.h>\n"
                   << "#ifdef _MSC_VER\n"
                   << "#pragma comment(linker, \"\\\"/manifestdependency:" << windowsControlsDependency << "\\\"\")\n"
                   << "#else\n"
@@ -7946,12 +7953,25 @@ inline std::string _thava_decimal_negate(const std::string& text) {
                   << "thava_manifest_end:\n.text\n"
                   << ")THAVA_RSRC\");\n"
                   << "#endif\n"
-                  << windows_task_dialog::cppSource
-                  << "static_assert(sizeof(ThavaTaskDialogConfig) == sizeof(TASKDIALOGCONFIG));\n"
+                  << windows_message_box::cppSource
+                  << R"THAVA_HOOK(
+static LRESULT CALLBACK _thava_message_box_hook(int code, WPARAM wp, LPARAM lp) {
+    const ThavaMessageBoxHookApi api{
+        reinterpret_cast<decltype(api.class_name)>(&GetClassNameW),
+        reinterpret_cast<decltype(api.load_icon)>(&LoadIconW),
+        reinterpret_cast<decltype(api.get_style)>(&GetWindowLongW),
+        reinterpret_cast<decltype(api.set_style)>(&SetWindowLongW),
+        reinterpret_cast<decltype(api.send)>(&SendMessageW),
+        reinterpret_cast<decltype(api.position)>(&SetWindowPos),
+        reinterpret_cast<decltype(api.next)>(&CallNextHookEx)
+    };
+    return thava_message_box_icon(code, wp, lp, &api);
+}
+)THAVA_HOOK"
                   << "#endif\n";
         cppOutput
               << "template<typename T1, typename T2>\n"
-              << "inline long long _thava_os_showmessagebox(const T1& icon, const std::string& title, const std::string& content, const T2& buttons, bool unicode) {\n"
+              << "inline long long _thava_os_showmessagebox(const T1& icon, const std::string& title, const std::string& content, const T2& buttons, unsigned options) {\n"
               << "    int iconFlag = 0;\n"
               << "    if constexpr (std::is_same_v<std::decay_t<T1>, ThavaNoneType>) {\n"
               << "        iconFlag = 0;\n"
@@ -7980,43 +8000,38 @@ inline std::string _thava_decimal_negate(const std::string& text) {
               << "        else btnFlag = 0;\n"
               << "    }\n"
               << "#ifdef _WIN32\n"
-              << R"THAVA_WIN_DIALOG(    ThavaTaskDialogApi api{
+              << R"THAVA_WIN_DIALOG(    const ThavaMessageBoxApi api{
+        reinterpret_cast<decltype(api.ansi)>(&MessageBoxA),
+        reinterpret_cast<decltype(api.wide)>(&MessageBoxW),
         reinterpret_cast<decltype(api.convert)>(&MultiByteToWideChar),
         &std::malloc, &std::free,
-        reinterpret_cast<decltype(api.load_icon)>(&LoadIconW), nullptr,
-        reinterpret_cast<decltype(api.set_window_pos)>(&SetWindowPos)
+        reinterpret_cast<decltype(api.set_hook)>(&SetWindowsHookExW),
+        reinterpret_cast<decltype(api.unhook)>(&UnhookWindowsHookEx),
+        reinterpret_cast<decltype(api.thread_id)>(&GetCurrentThreadId),
+        &_thava_message_box_hook
     };
 #ifdef _MSC_VER
-    api.show = reinterpret_cast<decltype(api.show)>(&TaskDialogIndirect);
-    return thava_task_dialog(&api, title.c_str(), content.c_str(), iconFlag | btnFlag | MB_TOPMOST, unicode ? CP_UTF8 : CP_ACP);
+    return thava_message_box(&api, title.c_str(), content.c_str(), iconFlag | btnFlag | MB_TOPMOST, options);
 #else
     static int moduleMarker;
     ACTCTXW settings{};
     settings.cbSize = sizeof(settings);
     settings.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID | ACTCTX_FLAG_HMODULE_VALID;
     settings.lpResourceName = MAKEINTRESOURCEW(2);
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&moduleMarker), &settings.hModule)) return 0;
-    HANDLE context = CreateActCtxW(&settings);
-    if (context == INVALID_HANDLE_VALUE) return 0;
     ULONG_PTR cookie;
-    int result = 0;
-    if (ActivateActCtx(context, &cookie)) {
-        if (HMODULE controls = LoadLibraryW(L"comctl32.dll")) {
-            api.show = reinterpret_cast<decltype(api.show)>(GetProcAddress(controls, "TaskDialogIndirect"));
-            if (api.show) {
-                result = thava_task_dialog(&api, title.c_str(), content.c_str(), iconFlag | btnFlag | MB_TOPMOST, unicode ? CP_UTF8 : CP_ACP);
-            }
-            FreeLibrary(controls);
-        }
-        DeactivateActCtx(0, cookie);
-    }
-    ReleaseActCtx(context);
+    HANDLE context = INVALID_HANDLE_VALUE;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&moduleMarker), &settings.hModule))
+        context = CreateActCtxW(&settings);
+    const bool active = context != INVALID_HANDLE_VALUE && ActivateActCtx(context, &cookie);
+    auto result = thava_message_box(&api, title.c_str(), content.c_str(), iconFlag | btnFlag | MB_TOPMOST, options);
+    if (active) DeactivateActCtx(0, cookie);
+    if (context != INVALID_HANDLE_VALUE) ReleaseActCtx(context);
     return result;
 #endif
 )THAVA_WIN_DIALOG"
               << "#else\n"
-              << "    (void)unicode;\n"
+              << "    (void)options;\n"
               << "    if (std::system(\"which zenity >/dev/null 2>&1\") == 0 && (std::getenv(\"DISPLAY\") || std::getenv(\"WAYLAND_DISPLAY\"))) {\n"
               << "        std::string zenType = \"--info\";\n"
               << "        if (iconFlag == 0x30) zenType = \"--warning\";\n"

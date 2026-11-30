@@ -107,14 +107,15 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
             verify_exit(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
             verify_key_press(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
         if windows:
-            dialog = Path(tmp, "task_dialog.thv")
-            executable = Path(tmp, "task_dialog.exe")
-            dialog.write_text('if os.getpid() == -1 { os.messagebox(Question, "Thava", "Tiếng Việt", RetryCancel, W) }\n',
+            dialog = Path(tmp, "messagebox.thv")
+            executable = Path(tmp, "messagebox.exe")
+            dialog.write_text('if os.getpid() == -1 { os.messagebox(Question, "Thava", "Tiếng Việt", RetryCancel, W, E) }\n',
                               encoding="utf-8")
             subprocess.run([str(compiler), str(dialog), "--backend", target, "-O0", "-o", executable.name],
                            cwd=tmp, check=True)
             image = executable.read_bytes()
-            assert b"TaskDialogIndirect\x00" in image and b"Microsoft.Windows.Common-Controls" in image
+            assert b"MessageBoxW\x00" in image and b"SetWindowsHookExW\x00" in image
+            assert b"Microsoft.Windows.Common-Controls" in image
             if target != "pe-arm64" or run_windows_arm64:
                 subprocess.run([str(executable)], cwd=tmp, check=True, timeout=10)
         cases = dict(expected)
@@ -286,6 +287,10 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
     result = subprocess.run([str(compiler), str(invalid_dialog), "-o", "invalid_dialog"],
                             cwd=tmp, capture_output=True)
     assert result.returncode and b"mode must be A or W" in result.stderr, result
+    invalid_dialog.write_text('os.messagebox(None, "Thava", "Text", OK, W, "X")\n', encoding="utf-8")
+    result = subprocess.run([str(compiler), str(invalid_dialog), "-o", "invalid_dialog"],
+                            cwd=tmp, capture_output=True)
+    assert result.returncode and b"title icon must be E or D" in result.stderr, result
 
     Path(tmp, "invalid_return.thv").write_text('<int> func f() { return 1, "two" }\n', encoding="utf-8")
     result = subprocess.run([str(compiler), "invalid_return.thv", "-o", "invalid_return"],

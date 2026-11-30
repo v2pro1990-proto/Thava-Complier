@@ -1,7 +1,7 @@
 #pragma once
 
 #include <optional>
-#include "windows_task_dialog_data.hpp"
+#include "windows_message_box_codegen.hpp"
 
 #include "unicode_case.hpp"
 
@@ -157,7 +157,8 @@ public:
 
     // dst = address of a global slot: the program frame pointer plus the slot
     // offset (globals live in the frame of the program body).
-    std::optional<size_t> taskDialogEntry;
+    std::optional<size_t> messageBoxEntry;
+    std::optional<size_t> messageBoxHook;
 
     void emitGlobalBase(x86::Reg dst, int32_t slotOffset = 0) {
         enc.lea_rip_rdata(dst, globalBaseCell);
@@ -5607,7 +5608,7 @@ public:
         }
 
         if (osNode->method == "showmessagebox") {
-            const bool unicode = osNode->unicodeMessageBox();
+            const auto options = osNode->messageBoxOptions();
             if (osNode->args.size() >= 4) {
                 // Title (args[1])
                 emitExpr(osNode->args[1].get());
@@ -5625,6 +5626,7 @@ public:
 
                 auto parseIconFlag = [](ASTNode* n) -> int {
                     if (auto lit = dynamic_cast<LiteralNode*>(n)) {
+                        if (lit->getLitType() == ThavaType::NONE) return 0;
                         if (lit->getLitType() == ThavaType::INT) return std::stoi(lit->getVal());
                         if (lit->getLitType() == ThavaType::STRING) {
                             std::string s = lit->getVal();
@@ -5663,14 +5665,17 @@ public:
                     uint32_t uType = (uint32_t)(iconFlag | btnFlag | 0x40000 /* MB_TOPMOST */);
                     enc.mov_ri64(x86::R9, uType);
                 } else {
-                    emitExpr(osNode->args[0].get());
+                    if (iconFlag < 0) emitExpr(osNode->args[0].get());
+                    else enc.mov_ri64(x86::RAX, iconFlag);
                     currentFrameOffset -= 8;
                     if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
                     enc.mov_mr_rbp(currentFrameOffset, x86::RAX);
                     int32_t slotIcon = currentFrameOffset;
 
-                    emitExpr(osNode->args[3].get());
-                    enc.mov_rr(x86::R9, x86::RAX);
+                    if (btnFlag < 0) {
+                        emitExpr(osNode->args[3].get());
+                        enc.mov_rr(x86::R9, x86::RAX);
+                    } else enc.mov_ri64(x86::R9, btnFlag);
                     enc.mov_rm_rbp(x86::R10, slotIcon);
                     enc.or_rr(x86::R9, x86::R10);
                     enc.mov_ri64(x86::R10, 0x40000);
@@ -5679,36 +5684,58 @@ public:
 
                 if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
                     pe.requireCommonControlsV6();
-                    const std::pair<const char*, const char*> imports[] = {
-                        {"kernel32.dll", "MultiByteToWideChar"}, {"msvcrt.dll", "malloc"},
-                        {"msvcrt.dll", "free"}, {"user32.dll", "LoadIconW"},
-                        {"comctl32.dll", "TaskDialogIndirect"}, {"user32.dll", "SetWindowPos"},
-                    };
-                    currentFrameOffset -= static_cast<int32_t>(sizeof(imports) / sizeof(imports[0]) * 8);
+                    using namespace windows_message_box;
+                    if (!messageBoxEntry) {
+                        messageBoxEntry = enc.createLabel();
+                        const auto resume = enc.createLabel();
+                        enc.jmp(resume);
+                        enc.bindLabel(*messageBoxEntry);
+                        enc.code.insert(enc.code.end(), std::begin(x64), std::end(x64));
+                        enc.bindLabel(resume);
+                    }
+                    if ((options & 2) && !messageBoxHook) {
+                        messageBoxHook = enc.createLabel();
+                        const auto resume = enc.createLabel();
+                        const auto hookBody = enc.createLabel();
+                        enc.jmp(resume);
+                        enc.bindLabel(hookBody);
+                        enc.code.insert(enc.code.end(), std::begin(x64) + x64Icon, std::end(x64));
+                        enc.bindLabel(*messageBoxHook);
+                        // Win64 shadow space plus the hook API table and stack alignment.
+                        constexpr int32_t frame = 104;
+                        enc.sub_ri32(x86::RSP, frame);
+                        int32_t slot = 32;
+                        for (const auto& [library, name] : iconImports) {
+                            pe.addImport(library, name);
+                            enc.load_iat_func(x86::RAX, name);
+                            enc.mov_mr_rsp(slot, x86::RAX);
+                            slot += 8;
+                        }
+                        enc.mov_rr(x86::R9, x86::RSP);
+                        enc.add_ri32(x86::R9, 32);
+                        enc.call_label(hookBody);
+                        enc.add_ri32(x86::RSP, frame);
+                        enc.ret();
+                        enc.bindLabel(resume);
+                    }
+                    currentFrameOffset -= static_cast<int32_t>((std::size(mainImports) + 1) * 8);
                     maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
                     int32_t slot = currentFrameOffset;
-                    for (const auto& [library, name] : imports) {
+                    for (const auto& [library, name] : mainImports) {
                         pe.addImport(library, name);
                         enc.load_iat_func(x86::RAX, name);
                         enc.mov_mr_rbp(slot, x86::RAX);
                         slot += 8;
                     }
+                    if (options & 2) enc.lea_rip_label(x86::RAX, *messageBoxHook);
+                    else enc.xor_r32(x86::RAX, x86::RAX);
+                    enc.mov_mr_rbp(slot, x86::RAX);
                     enc.lea_rm_rbp(x86::RCX, currentFrameOffset);
                     enc.mov_rm_rbp(x86::RDX, slotTitle);
                     enc.mov_rm_rbp(x86::R8, slotContent);
-                    enc.mov_ri64(x86::RAX, unicode ? 65001 : 0);
+                    enc.mov_ri64(x86::RAX, options);
                     enc.mov_mr_rsp(32, x86::RAX);
-
-                    if (!taskDialogEntry) {
-                        taskDialogEntry = enc.createLabel();
-                        const auto call = enc.createLabel();
-                        enc.jmp(call);
-                        enc.bindLabel(*taskDialogEntry);
-                        const auto& code = windows_task_dialog::x64;
-                        enc.code.insert(enc.code.end(), std::begin(code), std::end(code));
-                        enc.bindLabel(call);
-                    }
-                    enc.call_label(*taskDialogEntry);
+                    enc.call_label(*messageBoxEntry);
                 } else {
                     enc.xor_r32(x86::RCX, x86::RCX);
                     enc.mov_rm_rbp(x86::RDX, slotContent);

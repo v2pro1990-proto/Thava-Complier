@@ -1,4 +1,4 @@
-#include "windows_task_dialog.h"
+#include "windows_message_box.h"
 /* Platform operations for the embedded freestanding i686 runtime. */
 #include "i686_os_ops.h"
 
@@ -444,7 +444,7 @@ u64 rt_windows_os(u32 operation, u32 a, u32 b, u32 c, u32 d, u32 f1, u32 f2, u32
         else if (equals_ascii_folded(buttons, "yesnocancel")) flags |= 3;
         else if (equals_ascii_folded(buttons, "yesno")) flags |= 4;
         else if (equals_ascii_folded(buttons, "retrycancel")) flags |= 5;
-        return thava_task_dialog((const ThavaTaskDialogApi *)f1, second, (const char *)c, flags, f2);
+        return thava_message_box((const ThavaMessageBoxApi *)f1, second, (const char *)c, flags, f2);
     }
     case TIME_STAMP: {
         u32 raw[2], rem;

@@ -845,10 +845,10 @@ Provides high-performance platform utilities:
 * `os.getpid() -> <int>`: Returns the unique process ID of the current running process.
 * `os.cpu_count() -> <int>`: Returns the number of logical CPU cores available.
 * `os.sleep(<int> milliseconds)`: Suspends execution for the specified time interval.
-* `os.messagebox(icon, title, content, buttons[, mode])`: Displays a Windows Task Dialog using the system appearance. `os.showmessagebox()` is an alias. Omit the mode or pass `A` for the Windows ANSI code page. Pass `W` for Unicode, including Vietnamese text. The mode can also be written as `"A"` or `"W"`. On Linux the mode does not change the platform's dialog behavior.
+* `os.messagebox(icon, title, content, buttons[, mode[, titleIcon]])`: Displays a standard Windows message box. `os.showmessagebox()` is an alias. Omit the mode or pass `A` for the Windows ANSI code page. Pass `W` for Unicode, including Vietnamese text. The mode can also be written as `"A"` or `"W"`. The Windows title bar icon defaults to `D` (hidden). Pass `E` to show the Windows application icon, independently of the icon in the message body. Both options are also accepted as strings. On Linux these options leave the platform dialog behavior as before.
 
   ```thava
-  os.messagebox("info", "Thava", "Xin chào Việt Nam!", "ok", W)
+  os.messagebox(None, "Thava", "Xin chào Việt Nam!", OK, W, E)
   ```
 
 ### `time` (Clocks & Dates)
