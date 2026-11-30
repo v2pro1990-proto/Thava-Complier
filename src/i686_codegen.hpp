@@ -1657,7 +1657,45 @@ class Codegen {
         return comparison ? ThavaType::BOOL : ThavaType::DECIMAL;
     }
 
+    ThavaType emitUnionAccess(ASTNode* value, ThavaType member, bool test) {
+        expression(value);
+        const auto invalid = enc.label();
+        const auto done = enc.label();
+        enc.alu(Cmp, EAX, 0);
+        enc.jump(Equal, invalid);
+        enc.load(ECX, EAX, 0);
+        enc.alu(Cmp, ECX, 2);
+        enc.jump(NotEqual, invalid);
+        enc.load(EAX, EAX, 8); // Collection::entries
+        enc.load(ECX, EAX, 12); // first Entry::value.bits
+        enc.alu(Cmp, ECX, static_cast<unsigned>(member));
+        enc.jump(NotEqual, invalid);
+        if (!test) {
+            enc.alu(Add, EAX, 36); // second Entry::value
+            enc.jump(done);
+            enc.bind(invalid);
+            LiteralNode error("Union member changed before use", ThavaType::STRING);
+            raiseException(&error);
+            enc.bind(done);
+            normalize(member, "int64", ThavaType::UNKNOWN);
+            return member;
+        }
+        integer(1);
+        enc.jump(done);
+        enc.bind(invalid);
+        integer(0);
+        enc.bind(done);
+        return ThavaType::BOOL;
+    }
+
     ThavaType expression(ASTNode* node) {
+        if (auto* test = dynamic_cast<UnionTypeTestNode*>(node))
+            return emitUnionAccess(test->base.get(), test->tested, true);
+        if (auto* var = dynamic_cast<VarNode*>(node); var && var->narrowedType != ThavaType::UNKNOWN) {
+            VarNode storage(var->getName());
+            return emitUnionAccess(&storage, var->narrowedType, false);
+        }
+
         diag::Scope location(node ? node->span : SourceSpan{});
         if (auto literal = dynamic_cast<DecimalParseNode*>(node))
             return emitDecimalOperation(THAVA_DECIMAL_PARSE, literal->text.get());

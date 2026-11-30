@@ -1,0 +1,38 @@
+{<dbl>; <str>} func division(<dbl> a, <dbl> b) {
+    if b == 0 {
+        return "Division by zero !"
+    } else {
+        return a / b
+    }
+}
+
+{<dbl>; <str>} result = division(21, 3)
+if type(result) is <dbl> {
+    cons.out(result * 2.0)
+} else {
+    cons.out(result)
+}
+
+result = division(21, 0)
+if type(result) is <dbl> {
+    cons.out(result * 2.0)
+} else {
+    cons.out(result)
+}
+
+{<int>; <fl>} a = 10
+if type(a) is <int> { cons.out(a + 1) }
+a = 2.3
+if type(a) is <fl> { cons.out(a + 1.0) }
+{<fl>; <dbl>; <str>} precision = <fl> 2.5
+if type(precision) is <dbl> { exit(10) }
+if type(precision) is <fl> { cons.out(precision) }
+precision = 5.5
+if type(precision) is <fl> { exit(11) }
+if type(precision) is <dbl> { cons.out(precision) }
+
+{<dbl>; <str>} other = result
+if type(other) is <str> {
+    other = 5.0
+    cons.out(other + 1.0)
+}

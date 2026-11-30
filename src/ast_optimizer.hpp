@@ -39,7 +39,8 @@ public:
     bool isPure(const ASTNode* node) {
         if (!node) return true;
         if (dynamic_cast<const LiteralNode*>(node)) return true;
-        if (dynamic_cast<const VarNode*>(node)) return true;
+        if (auto var = dynamic_cast<const VarNode*>(node))
+            return var->narrowedType == ThavaType::UNKNOWN;
         if (auto u = dynamic_cast<const UnaryMinusNode*>(node)) return !u->decimalArithmetic && isPure(u->expr.get());
         if (auto u = dynamic_cast<const UnaryNotNode*>(node)) return isPure(u->expr.get());
         if (auto u = dynamic_cast<const UnaryBNotNode*>(node)) return isPure(u->expr.get());
@@ -436,6 +437,7 @@ public:
             return nullptr;
         }
         if (const auto* var = dynamic_cast<const VarNode*>(expr)) {
+            if (var->narrowedType != ThavaType::UNKNOWN) return nullptr;
             auto found = constants.find(var->getName());
             if (found != constants.end()) return std::make_unique<LiteralNode>(found->second);
             return nullptr;
@@ -631,6 +633,7 @@ public:
         // Step 1: Detect leaf inlinable functions (explicit inline functions or -O3)
         for (const auto& stmt : ast) {
             if (auto func = dynamic_cast<FunctionDeclNode*>(stmt.get())) {
+                if (g_unionReturns.count(func->name)) continue;
                 if (func->isInline || optLevel >= 3) {
                     if (func->body.size() == 1) {
                         if (auto ret = dynamic_cast<ReturnNode*>(func->body[0].get())) {

@@ -68,6 +68,28 @@ Welcome to the official language specification and technical documentation for *
 
 ---
 
+### Union types
+
+Declare a variable or function return with a fixed set of scalar types, separated by semicolons. The supported members are `<int>`, `<fl>`, `<dbl>`, `<flr>`, `<bl>`, and `<str>`.
+
+```thava
+{<dbl>; <str>} func division(<dbl> a, <dbl> b) {
+    if b == 0 {
+        return "Division by zero!"
+    }
+    return a / b
+}
+
+{<dbl>; <str>} result = division(21, 3)
+if type(result) is <dbl> {
+    cons.out(result * 2.0)
+} else {
+    cons.out(result)
+}
+```
+
+The type test examines the stored member. Within the matching branch, expressions may use the variable as that scalar type. In the other branch of a two-member union, expressions may use it as the remaining type. After the conditional, use another type test to access the value. An assignment is checked against the declared members. Exact matches win. A fractional value can convert to `<fl>` when the union omits `<dbl>` but includes `<fl>`. An assignment from another union requires all of its possible members to fit. This syntax is available for variables and ordinary function returns.
+
 ## 1. Language Overview & Design Principles
 
 **Thava** is a statically typed, compiled systems and application programming language designed to unite the performance and raw memory capabilities of C with the syntactic clarity and rapid development velocity of modern high-level languages.

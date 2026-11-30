@@ -2807,7 +2807,45 @@ public:
         currentFrameOffset = saved;
     }
 
+    ThavaType emitUnionAccess(ASTNode* value, ThavaType member, bool test) {
+        using namespace x86;
+        using namespace native_multype;
+        emitExpr(value);
+        loadMultypeBlock(RAX);
+        const auto invalid = enc.createLabel();
+        const auto done = enc.createLabel();
+        enc.test_rr(RAX, RAX);
+        enc.je(invalid);
+        enc.mov_rm(R10, RAX, 0);
+        enc.cmp_ri32(R10, 2);
+        enc.jne(invalid);
+        enc.mov_rm(R10, RAX, countSize);
+        enc.cmp_ri32(R10, static_cast<int>(member));
+        enc.jne(invalid);
+        if (!test) {
+            enc.add_ri32(RAX, countSize + entrySize);
+            enc.jmp(done);
+            enc.bindLabel(invalid);
+            emitMultypeError("Union member changed before use");
+            enc.bindLabel(done);
+            return emitUnbox(member, true);
+        }
+        enc.mov_ri64(RAX, 1);
+        enc.jmp(done);
+        enc.bindLabel(invalid);
+        enc.xor_r32(RAX, RAX);
+        enc.bindLabel(done);
+        return ThavaType::BOOL;
+    }
+
     ThavaType emitExpr(ASTNode* node, ThavaType expected = ThavaType::UNKNOWN) {
+        if (auto* test = dynamic_cast<UnionTypeTestNode*>(node))
+            return emitUnionAccess(test->base.get(), test->tested, true);
+        if (auto* var = dynamic_cast<VarNode*>(node); var && var->narrowedType != ThavaType::UNKNOWN) {
+            VarNode storage(var->getName());
+            return emitUnionAccess(&storage, var->narrowedType, false);
+        }
+
         diag::Scope location(node ? node->span : SourceSpan{});
         const auto actual = emitExprRaw(node, expected);
         if (actual == ThavaType::BOXED && expected != ThavaType::UNKNOWN) return emitUnbox(expected);
