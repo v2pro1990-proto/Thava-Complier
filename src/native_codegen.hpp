@@ -4300,8 +4300,19 @@ public:
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
                 pe.addImport("bcrypt.dll", "BCryptGenRandom");
                 enc.load_iat_func(RDX, "BCryptGenRandom");
-            } else enc.xor_r32(RDX, RDX);
-            enc.call_label(real ? randomRealEntry : randomIntEntry);
+                enc.call_label(real ? randomRealEntry : randomIntEntry);
+            } else {
+                // The ELF entry stack may differ from Win64's call alignment.
+                enc.xor_r32(RDX, RDX);
+                currentFrameOffset -= 8;
+                maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+                enc.mov_mr_rbp(currentFrameOffset, RSP);
+                enc.mov_ri64(R11, -16);
+                enc.and_rr(RSP, R11);
+                enc.sub_rsp(32); // Win64 shadow space for the embedded helper.
+                enc.call_label(real ? randomRealEntry : randomIntEntry);
+                enc.mov_rm_rbp(RSP, currentFrameOffset);
+            }
             if (real) {
                 enc.mov_mr_rbp(first, RAX);
                 enc.movsd_rm_rbp(XMM0, first);
