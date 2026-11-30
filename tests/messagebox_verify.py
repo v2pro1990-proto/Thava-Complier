@@ -49,4 +49,5 @@ def verify_messagebox(compiler, tmp, backend, runner):
         env.update(DISPLAY=":thava-test", PATH=str(tmp) + os.pathsep + env.get("PATH", ""))
         result = subprocess.run([str(binary)], cwd=tmp, check=True, env=env,
                                 capture_output=True, encoding="utf-8", timeout=15)
-        assert result.stdout.splitlines() == ["1", "2", "6", "7", "4", "2", "7", "7"], result.stdout
+        lines = [line for line in result.stdout.splitlines() if line and not line.startswith("[Thava Native]")]
+        assert lines == ["1", "2", "6", "7", "4", "2", "7", "7"], result.stdout
