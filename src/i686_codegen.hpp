@@ -2373,6 +2373,7 @@ class Codegen {
             enc.jump(dynamic_cast<BreakNode*>(node) ? loops.back().end : loops.back().next);
         } else if (dynamic_cast<ConsClearNode*>(node)) {
             if (windows) {
+                pe.addImport("kernel32.dll", "GetConsoleMode");
                 pe.addImport("kernel32.dll", "SetConsoleMode");
                 const auto write = enc.label();
                 enc.alu(Sub, ESP, 8);
