@@ -6997,8 +6997,18 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
             checkExpr(ret->expr.get(), env, currentClassName, currentBaseClassName, true);
             return;
         }
-        if (ret->multipleValues && currentFuncRetType == ThavaType::TUPLE)
-            static_cast<CollectionNode*>(ret->expr.get())->markTuple();
+        if (ret->multipleValues && currentFuncRetType == ThavaType::TUPLE) {
+            auto* tuple = static_cast<CollectionNode*>(ret->expr.get());
+            const auto& elements = tuple->getElements();
+            const auto elementType = elements.front()->getType(env);
+            const bool supported = elementType == ThavaType::INT || elementType == ThavaType::STRING ||
+                                   elementType == ThavaType::FLOAT || elementType == ThavaType::DOUBLE;
+            if (!supported || std::any_of(elements.begin(), elements.end(), [&](const ASTPtr& value) {
+                    return value->getType(env) != elementType;
+                }))
+                diag::fail("Use <multype> for comma-separated returns outside a single numeric or string tuple type.", ret->expr->span);
+            tuple->markTuple();
+        }
         if (ret->multipleValues && currentFuncRetType != ThavaType::MULTYPE && currentFuncRetType != ThavaType::TUPLE) {
             std::cerr << "[Static Type Error]: A comma-separated return requires <tple>, <multype>, or a union containing <tple>.\n";
             exit(1);

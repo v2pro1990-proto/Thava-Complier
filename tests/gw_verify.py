@@ -313,7 +313,7 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
     Path(tmp, "invalid_return.thv").write_text('<int> func f() { return 1, "two" }\n', encoding="utf-8")
     result = subprocess.run([str(compiler), "invalid_return.thv", "-o", "invalid_return"],
                             cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    assert result.returncode != 0 and "requires a <multype> function" in result.stdout, result.stdout
+    assert result.returncode != 0 and "A comma-separated return requires <tple>, <multype>, or a union containing <tple>" in result.stdout, result.stdout
 
     # Check that a consumer decodes the same tags across a native module boundary.
     Path(tmp, "mixed_library.thv").write_text(

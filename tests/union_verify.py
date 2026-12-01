@@ -29,6 +29,7 @@ def verify_union(compiler, tmp, backend, runner):
         ('{<dbl>; <str>} x = 1.0\n{<int>; <dbl>} y = x', b"outside the destination union"),
         ('{<dbl> <str>} x = 1.0', b"Expected ';' between union members"),
         ('{<dbl>; <str>} func missing() { skip }', b"needs a return value"),
+        ('<tple> func pair() { return 1, "two" }', b"Use <multype> for comma-separated returns"),
     ):
         source.write_text(code + "\n", encoding="utf-8")
         result = subprocess.run([str(compiler), str(source), "--backend", backend, "-o", str(output)],

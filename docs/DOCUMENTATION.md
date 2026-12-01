@@ -220,7 +220,7 @@ The type test examines the stored member. Within the matching branch, expression
 
 String interpolation such as `"Kết quả: @{result}"` formats the stored member using its actual type.
 
-A comma-separated `return a, b` produces a tuple in a `<tple>` function or in a union-returning function whose union includes `<tple>`. A `<multype>` function can also return multiple values. Functions declared with a scalar return type return a single value.
+A comma-separated `return a, b` produces a tuple in a `<tple>` function or in a union-returning function whose union includes `<tple>`. For a plain `<tple>` return, all entries must share one of `<int>`, `<fl>`, `<dbl>`, or `<str>`. Use `<multype>` or a union with `<tple>` to return mixed entries. Functions declared with a scalar return type return a single value.
 
 `type(value)` returns the type name as a string, such as `"<int>"`. As a standalone statement it prints the name. For a union it reports the current member. The expression `type(value) is <type>` compares the exact type. For example, `type(0.2) is <dbl>` is true, and `type(<fl> 0.2) is <fl>` is true after the explicit cast.
 
