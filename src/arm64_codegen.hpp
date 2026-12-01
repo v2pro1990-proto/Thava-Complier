@@ -3702,6 +3702,12 @@ public:
             diag::Scope location(node->span);
             if (termination->status) compileExpression(termination->status.get(), ThavaType::INT);
             else enc.movz(arm64::X0, 0, 0);
+            const auto finish = enc.createLabel();
+            enc.cbnz(arm64::X0, finish);
+            enc.adr_data(arm64::X0, emitter.addStringLiteralOffset("\n[Thava Native] Build and run successful!\n"));
+            enc.bl(runtime.lblPrintStr);
+            enc.movz(arm64::X0, 0, 0);
+            enc.bindLabel(finish);
             enc.bl(runtime.lblExit);
             return;
         }
@@ -4166,9 +4172,33 @@ public:
 
         // 2b. ConsClearNode (cons.clear())
         if (dynamic_cast<ConsClearNode*>(node)) {
+            if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) {
+                using namespace arm64;
+                const auto write = enc.createLabel();
+                enc.sub_rri(SP, SP, 16);
+                enc.mov_ri64(X0, -11);
+                enc.bl(runtime.importFunction("kernel32.dll", "GetStdHandle"));
+                enc.str_imm(X0, SP, 0);
+                enc.movz(X1, 0, 0);
+                enc.str_imm(X1, SP, 8);
+                enc.add_rri(X1, SP, 8);
+                enc.bl(runtime.importFunction("kernel32.dll", "GetConsoleMode"));
+                enc.cbz(X0, write);
+                enc.ldr_imm(X1, SP, 8);
+                enc.movz(X2, 5, 0); // Processed output and virtual terminal processing.
+                enc.orr_rrr(X1, X1, X2);
+                enc.ldr_imm(X0, SP, 0);
+                enc.bl(runtime.importFunction("kernel32.dll", "SetConsoleMode"));
+                enc.bindLabel(write);
+                enc.add_rri(SP, SP, 16);
+            }
             uint32_t offClear = emitter.addStringLiteralOffset("\x1b[2J\x1b[H");
             enc.adr_data(arm64::X0, offClear);
             enc.bl(runtime.lblPrintStr);
+            if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) {
+                enc.movz(arm64::X0, 0, 0);
+                enc.bl(runtime.importFunction("msvcrt.dll", "fflush"));
+            }
             return;
         }
 

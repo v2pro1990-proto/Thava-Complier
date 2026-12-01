@@ -218,6 +218,8 @@ if type(result) is <dbl> {
 
 The type test examines the stored member. Within the matching branch, expressions may use the variable as that scalar type. In the other branch of a two-member union, expressions may use it as the remaining type. After the conditional, use another type test to access the value. An assignment is checked against the declared members. Exact matches win. A fractional value can convert to `<fl>` when the union omits `<dbl>` but includes `<fl>`. An assignment from another union requires all of its possible members to fit. This syntax is available for variables and ordinary function returns.
 
+String interpolation such as `"Kết quả: @{result}"` formats the stored member using its actual type.
+
 ## 4. Expressions & Operators
 
 ### Arithmetic Operators
@@ -292,7 +294,7 @@ Use `exit()` to end the process with status `0`. Use `exit(code)` with
 an integer to return a different status to the caller or shell, including from
 inside a function. Exit immediately terminates the process and skips pending
 Thava `defer` actions. Status codes from 0 to 255 are portable between
-Windows and Linux.
+Windows and Linux. A zero status prints the success banner before exiting.
 
 
 ### Variable Declarations & Assignments

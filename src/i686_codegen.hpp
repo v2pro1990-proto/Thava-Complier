@@ -2291,6 +2291,12 @@ class Codegen {
         if (auto termination = dynamic_cast<ExitNode*>(node)) {
             if (termination->status) expression(termination->status.get());
             else enc.alu(Xor, EAX, EAX);
+            const auto finish = enc.label();
+            enc.alu(Cmp, EAX, 0);
+            enc.jump(NotEqual, finish);
+            printText("\n[Thava Native] Build and run successful!\n");
+            enc.alu(Xor, EAX, EAX);
+            enc.bind(finish);
             exitProcessWithStatus();
         } else if (auto decl = dynamic_cast<VarDeclNode*>(node)) {
             auto& slot = lookup(decl->varName);
@@ -2365,6 +2371,30 @@ class Codegen {
             if (loops.empty()) unsupported("Loop control outside a loop");
             leaveScopes(loops.back().scopes);
             enc.jump(dynamic_cast<BreakNode*>(node) ? loops.back().end : loops.back().next);
+        } else if (dynamic_cast<ConsClearNode*>(node)) {
+            if (windows) {
+                pe.addImport("kernel32.dll", "SetConsoleMode");
+                const auto write = enc.label();
+                enc.alu(Sub, ESP, 8);
+                enc.pushImm(-11);
+                callWindows("GetStdHandle");
+                enc.store(ESP, 0, EAX);
+                enc.lea(ECX, ESP, 4);
+                enc.push(ECX);
+                enc.push(EAX);
+                callWindows("GetConsoleMode");
+                enc.alu(Cmp, EAX, 0);
+                enc.jump(Equal, write);
+                enc.load(ECX, ESP, 4);
+                enc.alu(Or, ECX, 5); // Processed output and virtual terminal processing.
+                enc.load(EAX, ESP, 0);
+                enc.push(ECX);
+                enc.push(EAX);
+                callWindows("SetConsoleMode");
+                enc.bind(write);
+                enc.alu(Add, ESP, 8);
+            }
+            printText("\x1b[2J\x1b[H");
         } else if (auto out = dynamic_cast<ConsOutNode*>(node)) {
             printLine(out->getExpr());
         } else if (auto ret = dynamic_cast<ReturnNode*>(node)) {

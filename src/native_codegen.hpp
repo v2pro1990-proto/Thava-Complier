@@ -6747,6 +6747,13 @@ public:
             // No caller frame is needed after process termination.
             enc.and_ri(x86::RSP, -16);
             enc.sub_rsp(32);
+            const auto finish = enc.createLabel();
+            enc.test_rr(x86::RCX, x86::RCX);
+            enc.jne(finish);
+            enc.lea_rip_rdata(x86::RDX, offSuccessMsg);
+            emitCallPrintf(offFmtStr, x86::RDX, true);
+            enc.xor_r32(x86::RCX, x86::RCX);
+            enc.bindLabel(finish);
             enc.call_iat_func("exit");
             return;
         }
@@ -7531,16 +7538,37 @@ public:
         }
 
         if (dynamic_cast<ConsClearNode*>(node)) {
-            if constexpr (std::is_same_v<TEmitter, ElfEmitter>) {
-                // ANSI clear + home: works in every Linux terminal
-                uint32_t offClear = pe.addStringLiteralOffset("\x1b[2J\x1b[H");
-                enc.lea_rip_rdata(x86::RDX, offClear);
-                emitCallPrintf(offFmtStr, x86::RDX, true);
-            } else {
-                uint32_t offCls = pe.addStringLiteralOffset("cls");
-                enc.lea_rip_rdata(x86::RCX, offCls);
-                enc.call_iat_func("system");
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                using namespace x86;
+                pe.addImport("kernel32.dll", "SetConsoleMode");
+                const auto write = enc.createLabel();
+                const auto saved = currentFrameOffset;
+                currentFrameOffset -= 16;
+                maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+                const auto handle = currentFrameOffset;
+                const auto mode = handle + 8;
+                enc.mov_ri64(RCX, -11); // STD_OUTPUT_HANDLE
+                enc.call_iat_func("GetStdHandle");
+                enc.mov_mr_rbp(handle, RAX);
+                enc.xor_r32(RDX, RDX);
+                enc.mov_mr_rbp(mode, RDX);
+                enc.mov_rr(RCX, RAX);
+                enc.lea_rm_rbp(RDX, mode);
+                enc.call_iat_func("GetConsoleMode");
+                enc.test_rr(RAX, RAX);
+                enc.je(write);
+                enc.mov_rm_rbp(RDX, mode);
+                enc.mov_ri64(RAX, 5); // Processed output and virtual terminal processing.
+                enc.or_rr(RDX, RAX);
+                enc.mov_rm_rbp(RCX, handle);
+                enc.call_iat_func("SetConsoleMode");
+                enc.bindLabel(write);
+                currentFrameOffset = saved;
             }
+            enc.lea_rip_rdata(x86::RDX, pe.addStringLiteralOffset("\x1b[2J\x1b[H"));
+            emitCallPrintf(offFmtStr, x86::RDX, true);
+            enc.xor_r32(x86::RCX, x86::RCX);
+            enc.call_iat_func("fflush");
             return;
         }
 

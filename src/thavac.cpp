@@ -2385,7 +2385,7 @@ public:
     explicit ExitNode(ASTPtr value) : status(std::move(value)) {}
 
     std::string generateCode() override {
-        return "std::exit(static_cast<int>(" + (status ? status->generateCode() : "0") + "));";
+        return "_thava_exit(static_cast<int>(" + (status ? status->generateCode() : "0") + "));";
     }
 
     ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::VOID; }
@@ -2394,7 +2394,7 @@ public:
 class ConsClearNode : public ASTNode {
 public:
     std::string generateCode() override {
-        return "std::cout << \"\\033[2J\\033[H\" << std::flush;\n";
+        return "_thava_clear_console();";
     }
 
     ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::VOID; }
@@ -2654,6 +2654,7 @@ class IndexNode : public ASTNode {
 public:
     ASTPtr base;
     ASTPtr indexExpr;
+    bool unionPayload = false;
     ThavaType singletonType = ThavaType::UNKNOWN;
 
     IndexNode(ASTPtr b, ASTPtr i) : base(std::move(b)), indexExpr(std::move(i)) {}
@@ -4252,9 +4253,16 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         return;
     }
     if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(expr)) {
-        for (const auto& part : interpolation->parts) {
-            part->getType(env);
-            checkExpr(part.get(), env, currentClassName, currentBaseClassName);
+        for (auto& part : interpolation->parts) {
+            const bool unwrap = part->getType(env) == ThavaType::UNION;
+            checkExpr(part.get(), env, currentClassName, currentBaseClassName, unwrap);
+            if (unwrap) {
+                const auto span = part->span;
+                auto payload = std::make_unique<IndexNode>(std::move(part),
+                    std::make_unique<LiteralNode>("1", ThavaType::INT));
+                payload->unionPayload = true;
+                part = located(span, std::move(payload));
+            }
         }
         return;
     }
@@ -4322,7 +4330,7 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         checkExpr(c->expr.get(), env, currentClassName, currentBaseClassName);
     }
     else if (auto idx = dynamic_cast<IndexNode*>(expr)) {
-        checkExpr(idx->base.get(), env, currentClassName, currentBaseClassName);
+        checkExpr(idx->base.get(), env, currentClassName, currentBaseClassName, idx->unionPayload);
         checkExpr(idx->indexExpr.get(), env, currentClassName, currentBaseClassName);
     }
     else if (auto coll = dynamic_cast<CollectionNode*>(expr)) {
@@ -8008,6 +8016,20 @@ inline std::string _thava_decimal_negate(const std::string& text) {
               << "    return _thava_box_scalar(std::move(stored), tag);\n"
               << "}\n\n"
               << R"thava_union(
+[[noreturn]] inline void _thava_exit(int status) {
+    if (status == 0) std::cout << "\n[Thava Native] Build and run successful!\n";
+    std::cout.flush();
+    std::exit(status);
+}
+inline void _thava_clear_console() {
+#ifdef _WIN32
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode;
+    if (GetConsoleMode(output, &mode))
+        SetConsoleMode(output, mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+#endif
+    std::cout << "\033[2J\033[H" << std::flush;
+}
 inline long long _thava_union_tag(const std::vector<ThavaValue>& value) {
     return value.size() == 2 ? value.front().iVal : -1;
 }
