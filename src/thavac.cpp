@@ -5,6 +5,8 @@
 #include "multype_mutation.h"
 #include "multype_mutation_data.hpp"
 #include <algorithm>
+#include <charconv>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,7 +32,7 @@
 // ==========================================
 enum class TokenType {
     TYPE_INT, TYPE_INT64, TYPE_INT16, TYPE_FL, TYPE_DBL, TYPE_FLR, TYPE_BL, TYPE_STR, TYPE_LST, TYPE_TPLE, TYPE_MULTYPE, TYPE_DICT, TYPE_VOID, TYPE_FUNC, TYPE_CUSTOM,
-    INT_LIT, FLOAT_LIT, BOOL_LIT, STR_LIT, NONE_LIT, IDENTIFIER,
+    INT_LIT, HEX_INT_LIT, FLOAT_LIT, BOOL_LIT, STR_LIT, NONE_LIT, IDENTIFIER,
     ASSIGN, PLUS_ASSIGN, MINUS_ASSIGN, STAR_ASSIGN, SLASH_ASSIGN, MODULO_ASSIGN, POW_ASSIGN,
     PLUS, MINUS, STAR, SLASH, MODULO, FLOOR_DIV, POW,
     EQ, NOT_EQ, AND, OR, NOT, BAND, BOR, BXOR, BNOT, BSHL, BSHR,
@@ -897,6 +899,11 @@ public:
                 if (peek() == '=') { advance(); tokens.push_back({TokenType::GREATER_EQ, ">=", line}); }
                 else tokens.push_back({TokenType::GREATER, ">", line});
             }
+            else if (c == '0' && (peek() == 'x' || peek() == 'X')) {
+                advance();
+                while (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_') advance();
+                tokens.push_back({TokenType::HEX_INT_LIT, source.substr(start, current - start), line});
+            }
             else if (std::isdigit(static_cast<unsigned char>(c))) {
                 while (isdigit(peek())) advance();
                 if (peek() == '.' && isdigit(peekNext())) {
@@ -1599,7 +1606,10 @@ public:
         if (type == ThavaType::STRING) return "std::string(\"" + escapeCppString(val) + "\")";
         if (type == ThavaType::BOOL) return val;
         if (type == ThavaType::FLOAT || type == ThavaType::DOUBLE) return val;
-        if (type == ThavaType::INT) return val + "LL"; // Append LL suffix to avoid ambiguity during ThavaValue initialization
+        if (type == ThavaType::INT) {
+            if (val == "-9223372036854775808") return "(-9223372036854775807LL - 1LL)";
+            return val + "LL";
+        }
         if (type == ThavaType::NONE) return "_thava_none";
         return val;
     }
@@ -4089,7 +4099,8 @@ public:
     std::string generateCode() override {
         std::string code = "enum " + enumName + " : long long {\n";
         for (size_t i = 0; i < members.size(); ++i) {
-            code += "    " + enumName + "_" + members[i].first + " = " + std::to_string(members[i].second);
+            LiteralNode value(std::to_string(members[i].second), ThavaType::INT);
+            code += "    " + enumName + "_" + members[i].first + " = " + value.generateCode();
             if (i + 1 < members.size()) code += ",";
             code += "\n";
         }
@@ -4465,6 +4476,20 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
 // 4. SYNTAX ANALYSIS (PARSER)
 // ==========================================
 
+static int64_t parseIntegerLiteral(const Token& token, bool negative = false) {
+    const bool hex = token.type == TokenType::HEX_INT_LIT;
+    const char* end = token.lexeme.data() + token.lexeme.size();
+    uint64_t magnitude = 0;
+    const auto parsed = std::from_chars(token.lexeme.data() + (hex ? 2 : 0), end, magnitude, hex ? 16 : 10);
+    if (parsed.ec == std::errc::invalid_argument || parsed.ptr != end)
+        diag::fail(hex ? "Invalid hexadecimal integer literal." : "Invalid integer literal.", token.span);
+    constexpr uint64_t max = std::numeric_limits<int64_t>::max();
+    if (parsed.ec == std::errc::result_out_of_range || magnitude > max + (negative ? 1 : 0))
+        diag::fail("Integer literal is outside the signed 64-bit range.", token.span);
+    if (magnitude > max) return std::numeric_limits<int64_t>::min();
+    return negative ? -static_cast<int64_t>(magnitude) : static_cast<int64_t>(magnitude);
+}
+
 class Parser {
     std::vector<Token> tokens;
     size_t current = 0;
@@ -4704,6 +4729,8 @@ class Parser {
         }
 
         if (match(TokenType::INT_LIT)) return std::make_unique<LiteralNode>(tokens[current-1].lexeme, ThavaType::INT);
+        if (match(TokenType::HEX_INT_LIT))
+            return std::make_unique<LiteralNode>(std::to_string(parseIntegerLiteral(previous())), ThavaType::INT);
         if (match(TokenType::FLOAT_LIT)) return std::make_unique<LiteralNode>(tokens[current-1].lexeme, ThavaType::DOUBLE);
         if (match(TokenType::BOOL_LIT)) return std::make_unique<LiteralNode>(tokens[current-1].lexeme, ThavaType::BOOL);
         if (match(TokenType::STR_LIT)) return parseStringLiteral(tokens[current - 1]);
@@ -5293,6 +5320,11 @@ class Parser {
         }
         if (check(TokenType::MINUS)) {
             advance();
+            if (check(TokenType::HEX_INT_LIT) &&
+                parseIntegerLiteral(peek(), true) == std::numeric_limits<int64_t>::min()) {
+                advance();
+                return located(token.span, std::make_unique<LiteralNode>("-9223372036854775808", ThavaType::INT));
+            }
             return located(token.span, std::make_unique<UnaryMinusNode>(unary()));
         }
         if (check(TokenType::PLUS)) {
@@ -6277,26 +6309,25 @@ class Parser {
         }
 
         std::vector<std::pair<std::string, int64_t>> members;
-        int64_t nextVal = 0;
         while (!check(TokenType::RBRACE) && !check(TokenType::EOF_TOKEN)) {
             if (!check(TokenType::IDENTIFIER)) {
                 std::cerr << "Parser Error: Expected enum member name in '" << enumName << "' at line " << peek().line << "\n";
                 exit(1);
             }
             std::string mName = advance().lexeme;
-            int64_t mVal = nextVal;
+            int64_t mVal = 0;
             if (match(TokenType::ASSIGN)) {
-                bool isNeg = false;
-                if (match(TokenType::MINUS)) isNeg = true;
-                if (!check(TokenType::INT_LIT)) {
-                    std::cerr << "Parser Error: Enum member value must be an integer at line " << peek().line << "\n";
-                    exit(1);
-                }
-                mVal = std::stoll(advance().lexeme);
-                if (isNeg) mVal = -mVal;
+                const bool negative = match(TokenType::MINUS);
+                if (!check(TokenType::INT_LIT) && !check(TokenType::HEX_INT_LIT))
+                    diag::fail("Enum member value must be an integer.", peek().span);
+                mVal = parseIntegerLiteral(advance(), negative);
+            } else if (!members.empty()) {
+                const auto last = members.back().second;
+                if (last == std::numeric_limits<int64_t>::max())
+                    diag::fail("Implicit enum value is outside the signed 64-bit range.", previous().span);
+                mVal = last + 1;
             }
             members.push_back({mName, mVal});
-            nextVal = mVal + 1;
 
             if (match(TokenType::COMMA)) {}
         }

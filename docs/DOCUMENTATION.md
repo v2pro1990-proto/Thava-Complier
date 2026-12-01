@@ -118,11 +118,12 @@ Thava uses angle brackets for type annotations. Write `<type> name = value` for 
 | String | `<str>` | `<string>` | UTF-8 text. See [String Manipulation](#string-manipulation-str) for indexing and lengths. |
 
 Integer widths apply to declared values. Use `<int64>` to keep a value such as `5000000000` or a 64-bit native handle.
+Integer literals can use hexadecimal notation with `0x` or `0X`. They follow the same signed width rules as decimal literals. Use a leading minus for negative values.
 
 ```thava
-<int16> offset = -120
-<int> count = 500
-<int64> const limit = 5000000000
+<int16> offset = -0x78
+<int> count = 0x1F4
+<int64> const limit = 0X12A05F200
 <float> ratio = 2.4
 <double> exact = 12
 ```

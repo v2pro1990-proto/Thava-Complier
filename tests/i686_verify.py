@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from exit_verify import verify_exit
+from hex_verify import verify_hex
 from key_press_verify import verify_key_press
 from random_verify import verify_random
 from union_verify import verify_union
@@ -29,6 +30,8 @@ def assert_native_output(output, expected_lines):
 
 with tempfile.TemporaryDirectory() as tmp:
     if not arm64:
+        verify_hex(compiler, tmp, "pe-i686" if windows else "elf-i686",
+                   [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
         verify_union(compiler, tmp, "pe-i686" if windows else "elf-i686",
                      [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
         verify_random(compiler, tmp, "pe-i686" if windows else "elf-i686",
