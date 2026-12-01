@@ -15,7 +15,7 @@ def verify_hex(compiler, tmp, backend, runner):
 <int16> bits = 0xFFFF
 enum Code { BASE = 0x29, NEXT }
 cons.out("@{mask} @{offset} @{wide} @{smallest} @{largest} @{bits}")
-cons.out((0X2a & 0x0f) + Code.NEXT)
+cons.out((0X2a % 0x10) + Code.NEXT)
 """, encoding="utf-8")
     for level in ("-O0", "-O3"):
         subprocess.run([*command, level], cwd=tmp, check=True)
