@@ -2745,8 +2745,9 @@ public:
         if (sequence) initMultypeHandle(RAX, R10);
         enc.mov_mr(RAX, sequence ? handleSize : 0, R10);
         for (size_t i = 0; i < elements.size(); ++i) {
+            const bool tuplePayload = i == 1 && collection.unionTypes.count(ThavaType::TUPLE);
             const auto type = emitExpr(elements[i].get(),
-                dynamic_cast<CollectionNode*>(elements[i].get()) ? ThavaType::MULTYPE : ThavaType::UNKNOWN);
+                tuplePayload || dynamic_cast<CollectionNode*>(elements[i].get()) ? ThavaType::MULTYPE : ThavaType::UNKNOWN);
             const auto offset = static_cast<int32_t>((sequence ? handleSize : 0) + countSize + i * entrySize);
             enc.mov_rm_rbp(R11, slot);
             if (type == ThavaType::BOXED) {
@@ -2807,7 +2808,7 @@ public:
         currentFrameOffset = saved;
     }
 
-    ThavaType emitUnionAccess(ASTNode* value, ThavaType member, bool test) {
+    ThavaType emitUnionAccess(ASTNode* value, ThavaType member, bool test, const UnionTypes* names = nullptr) {
         using namespace x86;
         using namespace native_multype;
         emitExpr(value);
@@ -2820,6 +2821,20 @@ public:
         enc.cmp_ri32(R10, 2);
         enc.jne(invalid);
         enc.mov_rm(R10, RAX, countSize);
+        if (names) {
+            for (auto type : *names) {
+                const auto next = enc.createLabel();
+                enc.cmp_ri32(R10, static_cast<int>(type));
+                enc.jne(next);
+                enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("<" + typeToString(type) + ">"));
+                enc.jmp(done);
+                enc.bindLabel(next);
+            }
+            enc.bindLabel(invalid);
+            enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("<unknown>"));
+            enc.bindLabel(done);
+            return ThavaType::STRING;
+        }
         enc.cmp_ri32(R10, static_cast<int>(member));
         enc.jne(invalid);
         if (!test) {
@@ -2828,7 +2843,7 @@ public:
             enc.bindLabel(invalid);
             emitMultypeError("Union member changed before use");
             enc.bindLabel(done);
-            return emitUnbox(member, true);
+            return emitUnbox(member == ThavaType::TUPLE ? ThavaType::MULTYPE : member, true);
         }
         enc.mov_ri64(RAX, 1);
         enc.jmp(done);
@@ -2839,8 +2854,15 @@ public:
     }
 
     ThavaType emitExpr(ASTNode* node, ThavaType expected = ThavaType::UNKNOWN) {
-        if (auto* test = dynamic_cast<UnionTypeTestNode*>(node))
-            return emitUnionAccess(test->base.get(), test->tested, true);
+        if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
+            const bool names = test->tested == ThavaType::UNKNOWN;
+            if (!test->members.empty())
+                return emitUnionAccess(test->base.get(), test->tested, true, names ? &test->members : nullptr);
+            emitExpr(test->base.get());
+            LiteralNode result(names ? test->staticName : (test->staticName == test->testedName ? "true" : "false"),
+                               names ? ThavaType::STRING : ThavaType::BOOL);
+            return emitExpr(&result);
+        }
         if (auto* var = dynamic_cast<VarNode*>(node); var && var->narrowedType != ThavaType::UNKNOWN) {
             VarNode storage(var->getName());
             return emitUnionAccess(&storage, var->narrowedType, false);

@@ -14,8 +14,10 @@ def verify_union(compiler, tmp, backend, runner):
                                 capture_output=True, encoding="utf-8", timeout=10)
         values = [line for line in result.stdout.splitlines() if line and not line.startswith("[Thava Native]")]
         assert values[:3] == ["14", "Division by zero !", "11"], (backend, values)
-        assert len(values) == 7 and all(abs(float(got) - want) < 1e-5 for got, want in
-                  zip(values[3:], (3.3, 2.5, 5.5, 6.0))), (backend, values)
+        assert len(values) == 19 and all(abs(float(got) - want) < 1e-5 for got, want in
+                  zip(values[3:7], (3.3, 2.5, 5.5, 6.0))), (backend, values)
+        assert values[7:] == ["<int>", "<dbl>", "<fl>", "float", "<int16>",
+                              "4", "5", "<tple>", "7", "ok", "<str>", "error"], (backend, values)
 
     source = Path(tmp, "bad_union.thv")
     for code, diagnostic in (

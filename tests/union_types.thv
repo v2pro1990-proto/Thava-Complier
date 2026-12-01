@@ -36,3 +36,35 @@ if type(other) is <str> {
     other = 5.0
     cons.out(other + 1.0)
 }
+type(2)
+cons.out(type(0.2))
+<fl> single = 0.2
+type(single)
+if type(0.2) is <fl> { exit(10) }
+if type(single) is <fl> { cons.out("float") }
+<int16> small = 2
+type(small)
+if type(small) is <int> { exit(11) }
+
+<tple> func pair() {
+    return 4, 5
+}
+<tple> pair_value = pair()
+cons.out(pair_value[0])
+cons.out(pair_value[1])
+
+{<tple>; <str>} func pair_or_error(<bl> ok) {
+    if ok {
+        return 7, "ok"
+    }
+    return "error"
+}
+{<tple>; <str>} mixed = pair_or_error(true)
+type(mixed)
+if type(mixed) is <tple> {
+    cons.out(mixed[0])
+    cons.out(mixed[1])
+}
+mixed = pair_or_error(false)
+type(mixed)
+if type(mixed) is <str> { cons.out(mixed) }

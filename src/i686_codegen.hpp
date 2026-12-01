@@ -1657,7 +1657,7 @@ class Codegen {
         return comparison ? ThavaType::BOOL : ThavaType::DECIMAL;
     }
 
-    ThavaType emitUnionAccess(ASTNode* value, ThavaType member, bool test) {
+    ThavaType emitUnionAccess(ASTNode* value, ThavaType member, bool test, const UnionTypes* names = nullptr) {
         expression(value);
         const auto invalid = enc.label();
         const auto done = enc.label();
@@ -1668,6 +1668,20 @@ class Codegen {
         enc.jump(NotEqual, invalid);
         enc.load(EAX, EAX, 8); // Collection::entries
         enc.load(ECX, EAX, 12); // first Entry::value.bits
+        if (names) {
+            for (auto type : *names) {
+                const auto next = enc.label();
+                enc.alu(Cmp, ECX, static_cast<unsigned>(type));
+                enc.jump(NotEqual, next);
+                stringValue("<" + typeToString(type) + ">");
+                enc.jump(done);
+                enc.bind(next);
+            }
+            enc.bind(invalid);
+            stringValue("<unknown>");
+            enc.bind(done);
+            return ThavaType::STRING;
+        }
         enc.alu(Cmp, ECX, static_cast<unsigned>(member));
         enc.jump(NotEqual, invalid);
         if (!test) {
@@ -1689,8 +1703,15 @@ class Codegen {
     }
 
     ThavaType expression(ASTNode* node) {
-        if (auto* test = dynamic_cast<UnionTypeTestNode*>(node))
-            return emitUnionAccess(test->base.get(), test->tested, true);
+        if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
+            const bool names = test->tested == ThavaType::UNKNOWN;
+            if (!test->members.empty())
+                return emitUnionAccess(test->base.get(), test->tested, true, names ? &test->members : nullptr);
+            expression(test->base.get());
+            LiteralNode result(names ? test->staticName : (test->staticName == test->testedName ? "true" : "false"),
+                               names ? ThavaType::STRING : ThavaType::BOOL);
+            return expression(&result);
+        }
         if (auto* var = dynamic_cast<VarNode*>(node); var && var->narrowedType != ThavaType::UNKNOWN) {
             VarNode storage(var->getName());
             return emitUnionAccess(&storage, var->narrowedType, false);

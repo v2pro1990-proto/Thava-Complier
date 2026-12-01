@@ -198,7 +198,7 @@ cons.out(<str>(2.0 * 3.5))   # 7
 
 ### Union types
 
-Declare a variable or function return with a fixed set of scalar types, separated by semicolons. The supported members are `<int>`, `<fl>`, `<dbl>`, `<flr>`, `<bl>`, and `<str>`.
+Declare a variable or function return with a fixed set of types, separated by semicolons. The supported members are `<int>`, `<fl>`, `<dbl>`, `<flr>`, `<bl>`, `<str>`, and `<tple>`.
 
 ```thava
 {<dbl>; <str>} func division(<dbl> a, <dbl> b) {
@@ -219,6 +219,10 @@ if type(result) is <dbl> {
 The type test examines the stored member. Within the matching branch, expressions may use the variable as that scalar type. In the other branch of a two-member union, expressions may use it as the remaining type. After the conditional, use another type test to access the value. An assignment is checked against the declared members. Exact matches win. A fractional value can convert to `<fl>` when the union omits `<dbl>` but includes `<fl>`. An assignment from another union requires all of its possible members to fit. This syntax is available for variables and ordinary function returns.
 
 String interpolation such as `"Kết quả: @{result}"` formats the stored member using its actual type.
+
+A comma-separated `return a, b` produces a tuple in a `<tple>` function or in a union-returning function whose union includes `<tple>`. A `<multype>` function can also return multiple values. Functions declared with a scalar return type return a single value.
+
+`type(value)` returns the type name as a string, such as `"<int>"`. As a standalone statement it prints the name. For a union it reports the current member. The expression `type(value) is <type>` compares the exact type. For example, `type(0.2) is <dbl>` is true, and `type(<fl> 0.2) is <fl>` is true after the explicit cast.
 
 ## 4. Expressions & Operators
 

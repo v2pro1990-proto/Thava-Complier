@@ -1919,6 +1919,7 @@ public:
     CollectionNode(std::vector<ASTPtr> el, bool tuple = false) : elements(std::move(el)), isTuple(tuple) {}
     std::vector<ASTPtr>& getElements() { return elements; }
     bool getIsTuple() const { return isTuple; }
+    void markTuple() { isTuple = true; }
     std::string generateCode() override {
         if (scalarPayload != ThavaType::UNKNOWN) {
             const auto code = elements.front()->generateCode();
@@ -2677,11 +2678,28 @@ public:
     ThavaType tested;
     UnionTypeTestNode(ASTPtr value, ThavaType type)
         : base(std::move(value)), tested(type) {}
+    UnionTypes members;
+    std::string testedName;
+    std::string staticName;
+
     std::string generateCode() override {
-        return "(_thava_union_tag(" + base->generateCode() + ") == " +
-               std::to_string(static_cast<int>(tested)) + ")";
+        if (members.empty()) {
+            const auto result = tested == ThavaType::UNKNOWN
+                ? "std::string(\"" + escapeCppString(staticName) + "\")"
+                : (staticName == testedName ? "true" : "false");
+            return "((void)(" + base->generateCode() + "), " + result + ")";
+        }
+        const auto tag = "_thava_union_tag(" + base->generateCode() + ")";
+        if (tested != ThavaType::UNKNOWN)
+            return "(" + tag + " == " + std::to_string(static_cast<int>(tested)) + ")";
+        std::string code = "([&]() -> std::string { switch (" + tag + ") {";
+        for (auto member : members)
+            code += "case " + std::to_string(static_cast<int>(member)) + ": return \"<" + typeToString(member) + ">\";";
+        return code + "default: return \"<unknown>\"; } }())";
     }
-    ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::BOOL; }
+    ThavaType getType(std::shared_ptr<Environment>) override {
+        return tested == ThavaType::UNKNOWN ? ThavaType::STRING : ThavaType::BOOL;
+    }
 };
 
 static const UnionTypes* unionOfExpression(ASTNode* expr, const std::shared_ptr<Environment>& env);
@@ -4229,11 +4247,30 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     if (!expr) return;
     diag::Scope location(expr->span);
     if (auto* test = dynamic_cast<UnionTypeTestNode*>(expr)) {
-        const auto* members = unionOfExpression(test->base.get(), env);
-        if (!members || !members->count(test->tested))
-            diag::fail("The tested type must belong to the value's declared union.", expr->span);
-        checkExpr(test->base.get(), env, currentClassName, currentBaseClassName, true);
-        if (auto* var = dynamic_cast<VarNode*>(test->base.get())) var->narrowedType = ThavaType::UNKNOWN;
+        test->members.clear();
+        if (const auto* members = unionOfExpression(test->base.get(), env)) {
+            test->members = *members;
+            if (test->tested != ThavaType::UNKNOWN &&
+                (!members->count(test->tested) || test->testedName != "<" + typeToString(test->tested) + ">"))
+                diag::fail("The tested type must belong to the value's declared union.", expr->span);
+            checkExpr(test->base.get(), env, currentClassName, currentBaseClassName, true);
+            if (auto* var = dynamic_cast<VarNode*>(test->base.get())) var->narrowedType = ThavaType::UNKNOWN;
+        } else {
+            const auto type = test->base->getType(env);
+            checkExpr(test->base.get(), env, currentClassName, currentBaseClassName);
+            std::string name;
+            if (const auto* variable = dynamic_cast<VarNode*>(test->base.get()))
+                name = env->getCustomType(variable->getName());
+            else if (const auto* cast = dynamic_cast<CastNode*>(test->base.get()))
+                name = cast->customTarget;
+            else if (const auto* call = dynamic_cast<CallNode*>(test->base.get())) {
+                if (const auto found = g_funcReturnWidths.find(call->name); found != g_funcReturnWidths.end())
+                    name = found->second;
+            }
+            if (type == ThavaType::CUSTOM && name.empty())
+                name = resolveTargetClass(test->base.get(), env, currentClassName, currentBaseClassName);
+            test->staticName = "<" + (name.empty() ? typeToString(type) : name) + ">";
+        }
         return;
     }
     if (unionOfExpression(expr, env) && expr->getType(env) == ThavaType::UNION && !allowUnion)
@@ -4516,8 +4553,8 @@ class Parser {
             const Token token = peek();
             std::string width;
             const auto type = parseType(&width);
-            if (!multypeScalar(type) || !width.empty())
-                diag::fail("Union members must be <int>, <fl>, <dbl>, <flr>, <bl>, or <str>.", token.span);
+            if ((!multypeScalar(type) && type != ThavaType::TUPLE) || !width.empty())
+                diag::fail("Union members must be <int>, <fl>, <dbl>, <flr>, <bl>, <str>, or <tple>.", token.span);
             if (!types.insert(type).second) diag::fail("Duplicate type in union.", token.span);
             if (isTypeToken(peek().type) && token.span.file && token.span.file == peek().span.file) {
                 const auto& source = diag::sources[token.span.file - 1].text;
@@ -4630,31 +4667,24 @@ class Parser {
         return located(token.span, primaryImpl());
     }
 
-    bool isUnionTypeTest() {
-        if (!check(TokenType::IDENTIFIER) || peek().lexeme != "type" ||
-            peekAt(1).type != TokenType::LPAREN) return false;
-        size_t depth = 0;
-        for (size_t i = current + 1; i + 1 < tokens.size(); ++i) {
-            if (tokens[i].type == TokenType::LPAREN) ++depth;
-            if (tokens[i].type == TokenType::RPAREN && --depth == 0)
-                return tokens[i + 1].type == TokenType::IDENTIFIER && tokens[i + 1].lexeme == "is";
-        }
-        return false;
-    }
-
     ASTPtr primaryImpl() {
-        if (isUnionTypeTest()) {
+        if (check(TokenType::IDENTIFIER) && peek().lexeme == "type" &&
+            peekAt(1).type == TokenType::LPAREN && !g_funcReturnTypes.count("type")) {
             advance();
             advance();
             auto value = expression();
-            if (!match(TokenType::RPAREN) || !check(TokenType::IDENTIFIER) || peek().lexeme != "is")
-                diag::fail("Expected ')' followed by 'is' in the type test.", peek().span);
-            const auto op = advance();
-            std::string width;
-            const auto tested = parseType(&width);
-            if (!multypeScalar(tested) || !width.empty())
-                diag::fail("Expected a scalar union type after 'is'.", op.span.end());
-            return std::make_unique<UnionTypeTestNode>(std::move(value), tested);
+            if (!match(TokenType::RPAREN))
+                diag::fail("Expected ')' after the value passed to type().", peek().span);
+            auto test = std::make_unique<UnionTypeTestNode>(std::move(value), ThavaType::UNKNOWN);
+            if (check(TokenType::IDENTIFIER) && peek().lexeme == "is") {
+                const auto op = advance();
+                std::string name;
+                test->tested = parseType(&name);
+                if (test->tested == ThavaType::UNKNOWN)
+                    diag::fail("Expected a type after 'is'.", op.span.end());
+                test->testedName = "<" + (name.empty() ? typeToString(test->tested) : name) + ">";
+            }
+            return test;
         }
 
         if (check(TokenType::RAISE_ERROR)) return raiseErrorStatement();
@@ -5514,7 +5544,11 @@ class Parser {
             ASTPtr expr = expression();
             return std::make_unique<AssignNode>(name, std::move(expr), op);
         }
-        return std::make_unique<ExpressionStatementNode>(expression());
+        auto value = expression();
+        if (const auto* type = dynamic_cast<UnionTypeTestNode*>(value.get());
+            type && type->tested == ThavaType::UNKNOWN)
+            return std::make_unique<ConsOutNode>(std::move(value));
+        return std::make_unique<ExpressionStatementNode>(std::move(value));
     }
 
     ASTPtr consClearStatement() {
@@ -6887,7 +6921,8 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         checkExpr(ifNode->cond.get(), env, currentClassName, currentBaseClassName);
         const auto before = env->narrowed;
         auto* test = dynamic_cast<UnionTypeTestNode*>(ifNode->cond.get());
-        auto* var = test ? dynamic_cast<VarNode*>(test->base.get()) : nullptr;
+        auto* var = test && test->tested != ThavaType::UNKNOWN && !test->members.empty()
+            ? dynamic_cast<VarNode*>(test->base.get()) : nullptr;
         if (var) env->narrowed[var->getName()] = test->tested;
         checkTypes(ifNode->thenBranch.get(), env, currentFuncRetType, currentFuncName, currentClassName, currentBaseClassName);
         auto thenTypes = env->narrowed;
@@ -6951,14 +6986,21 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
     else if (auto ret = dynamic_cast<ReturnNode*>(node)) {
         if (const auto found = g_unionReturns.find(currentFuncName);
             currentClassName.empty() && found != g_unionReturns.end()) {
-            if (!ret->expr || ret->multipleValues)
-                diag::fail("A union return must contain one value.", node->span);
+            if (!ret->expr) diag::fail("A union return needs a value.", node->span);
+            if (ret->multipleValues) {
+                if (!found->second.count(ThavaType::TUPLE))
+                    diag::fail("A comma-separated union return requires <tple> as a member.", node->span);
+                if (auto* tuple = dynamic_cast<CollectionNode*>(ret->expr.get());
+                    tuple && tuple->unionTypes.empty()) tuple->markTuple();
+            }
             checkUnionValue(ret->expr, found->second, env);
             checkExpr(ret->expr.get(), env, currentClassName, currentBaseClassName, true);
             return;
         }
-        if (ret->multipleValues && currentFuncRetType != ThavaType::MULTYPE) {
-            std::cerr << "[Static Type Error]: A comma-separated return requires a <multype> function.\n";
+        if (ret->multipleValues && currentFuncRetType == ThavaType::TUPLE)
+            static_cast<CollectionNode*>(ret->expr.get())->markTuple();
+        if (ret->multipleValues && currentFuncRetType != ThavaType::MULTYPE && currentFuncRetType != ThavaType::TUPLE) {
+            std::cerr << "[Static Type Error]: A comma-separated return requires <tple>, <multype>, or a union containing <tple>.\n";
             exit(1);
         }
         if (ret->expr) {
