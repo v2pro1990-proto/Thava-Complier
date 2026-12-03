@@ -1964,13 +1964,14 @@ class Codegen {
         }
     }
 
-    void printLine(ASTNode* node) {
+    void printLine(ASTNode* node, ASTNode* ending) {
         if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(node)) {
             for (const auto& part : interpolation->parts) print(expression(part.get()));
         } else {
             print(expression(node));
         }
-        printText("\n");
+        if (ending) print(expression(ending));
+        else printText("\n");
     }
 
     void requireBoolean(ThavaType type) {
@@ -2418,7 +2419,7 @@ class Codegen {
             }
             printText("\x1b[2J\x1b[H");
         } else if (auto out = dynamic_cast<ConsOutNode*>(node)) {
-            printLine(out->getExpr());
+            printLine(out->getExpr(), out->getEnding());
         } else if (auto ret = dynamic_cast<ReturnNode*>(node)) {
             if (inDefer) unsupported("Returning from a deferred action");
             if (!currentFunction) unsupported("Return outside a function");

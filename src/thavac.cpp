@@ -2413,13 +2413,16 @@ public:
 
 class ConsOutNode : public ASTNode {
     ASTPtr expr;
+    ASTPtr ending;
 public:
-    ConsOutNode(ASTPtr e) : expr(std::move(e)) {}
+    ConsOutNode(ASTPtr e, ASTPtr end = {}) : expr(std::move(e)), ending(std::move(end)) {}
 
     ASTNode* getExpr() const { return expr.get(); }
+    ASTNode* getEnding() const { return ending.get(); }
 
     std::string generateCode() override {
-        return "std::cout << _thava_console_value(" + expr->generateCode() + ") << std::endl;";
+        return "std::cout << _thava_console_value(" + expr->generateCode() + ") << " +
+               (ending ? "(" + ending->generateCode() + ")" : "std::endl") + ";";
     }
 
     ThavaType getType(std::shared_ptr<Environment>) override {
@@ -5598,12 +5601,24 @@ class Parser {
         advance(); 
         if (!match(TokenType::LPAREN)) { std::cerr << "Parser Error: Missing '(' in cons.out at line " << peek().line << "\n"; exit(1); }
 
-        ASTPtr expr = expression();
+        const bool endingOnly = check(TokenType::IDENTIFIER) && peek().lexeme == "end" &&
+                                peekAt(1).type == TokenType::ASSIGN;
+        ASTPtr expr = endingOnly || check(TokenType::RPAREN)
+            ? std::make_unique<LiteralNode>("", ThavaType::STRING) : expression();
+        ASTPtr ending;
+        if (endingOnly || match(TokenType::COMMA)) {
+            if (!check(TokenType::IDENTIFIER) || peek().lexeme != "end")
+                diag::fail("Expected 'end=' in cons.out.", peek().span);
+            advance();
+            if (!match(TokenType::ASSIGN))
+                diag::fail("Expected '=' after 'end' in cons.out.", peek().span);
+            ending = expression();
+        }
 
         if (!match(TokenType::RPAREN))
             diag::fail("Missing closing ')' in cons.out", previous().span.end());
 
-        return std::make_unique<ConsOutNode>(std::move(expr));
+        return std::make_unique<ConsOutNode>(std::move(expr), std::move(ending));
     }
 
     ASTPtr ifStatement() {
@@ -7165,6 +7180,11 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
     else if (auto consOut = dynamic_cast<ConsOutNode*>(node)) {
         consOut->getExpr()->getType(env);
         checkExpr(consOut->getExpr(), env, currentClassName, currentBaseClassName);
+        if (auto* ending = consOut->getEnding()) {
+            checkExpr(ending, env, currentClassName, currentBaseClassName);
+            if (ending->getType(env) != ThavaType::STRING)
+                diag::fail("cons.out end must be a <str>.", ending->span);
+        }
     }
     else if (auto exprStmt = dynamic_cast<ExpressionStatementNode*>(node)) {
         exprStmt->expr->getType(env);

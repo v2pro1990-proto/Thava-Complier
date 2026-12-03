@@ -7595,6 +7595,7 @@ public:
         }
 
         if (auto consOut = dynamic_cast<ConsOutNode*>(node)) {
+            auto* ending = consOut->getEnding();
             if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(consOut->getExpr())) {
                 for (const auto& part : interpolation->parts) {
                     const auto et = emitExpr(part.get());
@@ -7629,15 +7630,15 @@ public:
                         emitCallPrintf(offFmtStr, x86::RDX, true);
                     }
                 }
-                emitCallPrintf(offFmtNL);
+                if (!ending) emitCallPrintf(offFmtNL);
             } else {
                 ThavaType et = emitExpr(consOut->getExpr());
                 if (et == ThavaType::BOXED || et == ThavaType::MULTYPE) {
                     if (et == ThavaType::BOXED) emitBoxedString();
                     else emitMultypeString();
-                    emitCallPrintf(offFmtStrNL, x86::RAX, true);
+                    emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RAX, true);
                 } else if (et == ThavaType::INT) {
-                    emitCallPrintf(offFmtIntNL, x86::RAX, true);
+                    emitCallPrintf(ending ? offFmtInt : offFmtIntNL, x86::RAX, true);
                 } else if (et == ThavaType::BOOL) {
                     size_t trueLbl = enc.createLabel();
                     size_t endLbl = enc.createLabel();
@@ -7648,17 +7649,17 @@ public:
                     enc.bindLabel(trueLbl);
                     enc.lea_rip_rdata(x86::RDX, offStrTrue);
                     enc.bindLabel(endLbl);
-                    emitCallPrintf(offFmtStrNL, x86::RDX, true);
+                    emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RDX, true);
                 } else if (et == ThavaType::FLOAT || et == ThavaType::DOUBLE) {
-                    emitCallPrintfFloat(offFmtFloatNL, x86::XMM0);
+                    emitCallPrintfFloat(ending ? offFmtFloat : offFmtFloatNL, x86::XMM0);
                 } else if (et == ThavaType::STRING || et == ThavaType::DECIMAL) {
-                    emitCallPrintf(offFmtStrNL, x86::RAX, true);
+                    emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RAX, true);
                 } else if (et == ThavaType::NONE) {
-                    uint32_t off = pe.addStringLiteralOffset("none\n");
+                    uint32_t off = pe.addStringLiteralOffset(ending ? "none" : "none\n");
                     enc.lea_rip_rdata(x86::RDX, off);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
                 } else if (et == ThavaType::CUSTOM) {
-                    uint32_t off = pe.addStringLiteralOffset("<struct object>\n");
+                    uint32_t off = pe.addStringLiteralOffset(ending ? "<struct object>" : "<struct object>\n");
                     enc.lea_rip_rdata(x86::RDX, off);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
                 } else if (et == ThavaType::LIST || et == ThavaType::TUPLE) {
@@ -7732,7 +7733,7 @@ public:
                     enc.jmp(loopLbl);
 
                     enc.bindLabel(doneLbl);
-                    enc.lea_rip_rdata(x86::RDX, offListClose);
+                    enc.lea_rip_rdata(x86::RDX, ending ? pe.addStringLiteralOffset("]") : offListClose);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
                 } else if (et == ThavaType::DICT) {
                     currentFrameOffset -= 8;
@@ -7747,7 +7748,7 @@ public:
                     enc.mov_mr_rbp(idxSlot, x86::R10);
 
                     uint32_t offDictOpen = pe.addStringLiteralOffset("{");
-                    uint32_t offDictClose = pe.addStringLiteralOffset("}\n");
+                    uint32_t offDictClose = pe.addStringLiteralOffset(ending ? "}" : "}\n");
                     uint32_t offDictColon = pe.addStringLiteralOffset(": ");
                     uint32_t offQuote = pe.addStringLiteralOffset("\"%s\"");
 
@@ -7833,9 +7834,13 @@ public:
                     enc.bindLabel(doneLbl);
                     enc.lea_rip_rdata(x86::RDX, offDictClose);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
-                } else {
+                } else if (!ending) {
                     emitCallPrintf(offFmtNL);
                 }
+            }
+            if (ending) {
+                emitExpr(ending, ThavaType::STRING);
+                emitCallPrintf(offFmtStr, x86::RAX, true);
             }
             return;
         }

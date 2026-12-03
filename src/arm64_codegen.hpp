@@ -3548,7 +3548,7 @@ public:
     // ==========================================
     // Print a dict as {k: v, ...} + newline. Expects the dict pointer in X0.
     // ==========================================
-    void emitPrintDict() {
+    void emitPrintDict(bool withNewline = true) {
         enc.sub_rri(arm64::SP, arm64::SP, 48);
         enc.str_imm(arm64::X0, arm64::SP, 8);
         enc.movz(arm64::X0, 0, 0);
@@ -3557,7 +3557,7 @@ public:
         uint32_t offOpen = emitter.addStringLiteralOffset("{");
         uint32_t offColon = emitter.addStringLiteralOffset(": ");
         uint32_t offComma = emitter.addStringLiteralOffset(", ");
-        uint32_t offClose = emitter.addStringLiteralOffset("}\n");
+        uint32_t offClose = emitter.addStringLiteralOffset(withNewline ? "}\n" : "}");
         uint32_t offQuote = emitter.addStringLiteralOffset("\"");
 
         enc.adr_data(arm64::X0, offOpen);
@@ -4226,14 +4226,22 @@ public:
 
         // 3. ConsOutNode (cons.out(expr))
         if (auto cout = dynamic_cast<ConsOutNode*>(node)) {
+            auto* ending = cout->getEnding();
             if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(cout->getExpr())) {
                 for (const auto& part : interpolation->parts) emitPrintValueRaw(compileExpression(part.get()));
-                enc.bl(runtime.lblPrintNL);
+                if (ending) {
+                    compileExpression(ending, ThavaType::STRING);
+                    enc.bl(runtime.lblPrintStr);
+                } else enc.bl(runtime.lblPrintNL);
                 return;
             }
 
             ThavaType t = compileExpression(cout->getExpr());
-            if (t == ThavaType::BOXED || t == ThavaType::MULTYPE) {
+            if (ending && t == ThavaType::DICT) {
+                emitPrintDict(false);
+            } else if (ending && t != ThavaType::LIST && t != ThavaType::TUPLE) {
+                emitPrintValueRaw(t);
+            } else if (t == ThavaType::BOXED || t == ThavaType::MULTYPE) {
                 if (t == ThavaType::BOXED) emitBoxedString();
                 else emitMultypeString();
                 enc.bl(runtime.lblPrintStrNL);
@@ -4258,9 +4266,13 @@ public:
                 } else {
                     elemT = lastCollectionElemType;
                 }
-                emitPrintList(elemT);
+                emitPrintList(elemT, !ending);
             } else {
                 enc.bl(runtime.lblPrintIntNL);
+            }
+            if (ending) {
+                compileExpression(ending, ThavaType::STRING);
+                enc.bl(runtime.lblPrintStr);
             }
             return;
         }
