@@ -17,6 +17,12 @@ c.fixture_reset()
 cons.out(c.fixture_signed(1))
 """
 
+ENUM_PROGRAM = """cons.out(c.FIXTURE_OFF)
+cons.out(c.fixture_mode(c.FIXTURE_ON))
+<int64> enum_wide = c.fixture_wide(c.FIXTURE_WIDE)
+cons.out(enum_wide)
+"""
+
 
 def run(args, cwd, check=True):
     result = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
@@ -34,7 +40,9 @@ def verify(compiler, metadata, dll, target, execute):
         sidecar = work / "fixture.thdmeta"
         sidecar.write_bytes(metadata.read_bytes())
         source = work / "fixture.thv"
-        source.write_text(PROGRAM, encoding="utf-8")
+        metadata_text = metadata.read_text(encoding="utf-8")
+        enum_support = metadata_text.startswith("thava-c-abi 2\n")
+        source.write_text(PROGRAM + (ENUM_PROGRAM if enum_support else ""), encoding="utf-8")
         program = work / "fixture.exe"
         build = [compiler, source, "--target", target, "-o", program]
         for level in ("-O0", "-O3"):
@@ -42,12 +50,16 @@ def verify(compiler, metadata, dll, target, execute):
             assert "Native" in result.stdout and "Transpiler" not in result.stdout, result.stdout
             if execute:
                 result = run([program], work)
-                assert result.stdout.splitlines()[:6] == ["-2", "4000000000", "22.5", "true", "false", "-7"], result
+                expected = ["-2", "4000000000", "22.5", "true", "false", "-7"]
+                if enum_support:
+                    expected.extend(["-9", "-9", "4000000000"])
+                assert result.stdout.splitlines()[:len(expected)] == expected, result
 
         for bad, message in (
             ("c.fixture_mixed(1)", "Wrong argument count"),
             ("c.fixture_signed(\"bad\")", "Invalid argument 1"),
             ("c.no_such_function()", "No C metadata declaration"),
+            ("cons.out(c.NO_SUCH_CONSTANT)", "No C metadata constant"),
         ):
             source.write_text('@cattach "fixture.thdmeta"\n' + bad + "\n", encoding="utf-8")
             result = run(build, work, check=False)
@@ -58,6 +70,19 @@ def verify(compiler, metadata, dll, target, execute):
                                                                        "target " + wrong_target), encoding="utf-8")
         result = run(build, work, check=False)
         assert result.returncode != 0 and f"expected {target}" in result.stderr, result
+
+        if enum_support:
+            sidecar.write_text(f"thava-c-abi 2\ntarget {target}\nlibrary missing.dll\n"
+                               "const MIN -9223372036854775808\n", encoding="utf-8")
+            source.write_text('@cattach "fixture.thdmeta"\n<int64> value = c.MIN\ncons.out(value)\n',
+                              encoding="utf-8")
+            run(build, work)
+            if execute:
+                assert run([program], work).stdout.splitlines()[0] == "-9223372036854775808"
+            sidecar.write_text(sidecar.read_text(encoding="utf-8") + "const BIG 9223372036854775808\n",
+                               encoding="utf-8")
+            result = run(build, work, check=False)
+            assert result.returncode != 0 and "must fit in a signed 64-bit integer" in result.stderr, result
 
 
 if __name__ == "__main__":

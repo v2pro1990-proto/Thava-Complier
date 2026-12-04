@@ -13,4 +13,6 @@ float fixture_mixed(int a, float b, double c, const char* text, float e, double 
 const FixtureOpaque* fixture_pointer() { return &opaque; }
 bool fixture_check(const FixtureOpaque* pointer, bool flag) { return pointer == &opaque && flag; }
 void fixture_reset() { delta = 8; }
+FixtureMode fixture_mode(FixtureMode mode) { return mode == FIXTURE_ON ? FIXTURE_OFF : FIXTURE_ON; }
+FixtureWide fixture_wide(FixtureWide mode) { return mode == FIXTURE_WIDE ? mode : FIXTURE_WIDE; }
 }

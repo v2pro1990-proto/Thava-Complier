@@ -4302,8 +4302,6 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
             }
             return;
         }
-        if (dynamic_cast<CVarNode*>(expr))
-            diag::fail("C metadata supports function calls only.", expr->span);
     }
     if (auto* test = dynamic_cast<UnionTypeTestNode*>(expr)) {
         test->members.clear();
@@ -4807,6 +4805,12 @@ class Parser {
                 }
                 return std::make_unique<CCallNode>(cItem, std::move(args));
             } else {
+                if (!g_cMetadataFiles.empty()) {
+                    const auto value = g_cMetadataConstants.find(cItem);
+                    if (value == g_cMetadataConstants.end())
+                        diag::fail("No C metadata constant for c." + cItem + ".", previous().span);
+                    return std::make_unique<LiteralNode>(value->second, ThavaType::INT);
+                }
                 return std::make_unique<CVarNode>(cItem);
             }
         }
@@ -7680,6 +7684,7 @@ int main(int argc, char* argv[]) {
     g_hasCAttach = false;
     g_cMetadataFiles.clear();
     g_cMetadataFunctions.clear();
+    g_cMetadataConstants.clear();
     g_isCFunc.clear();
     g_classNames.clear();
     g_enums.clear();

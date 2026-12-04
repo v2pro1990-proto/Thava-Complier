@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -31,6 +32,8 @@ std::string abiType(CXType type, bool result) {
     case CXType_Bool: return "bool";
     case CXType_Float: return "f32";
     case CXType_Double: return "f64";
+    case CXType_Enum:
+        return abiType(clang_getEnumDeclIntegerType(clang_getTypeDeclaration(type)), result);
     case CXType_Pointer: {
         CXType pointee = clang_getCanonicalType(clang_getPointeeType(type));
         if (pointee.kind == CXType_FunctionProto || pointee.kind == CXType_FunctionNoProto)
@@ -54,14 +57,46 @@ std::string abiType(CXType type, bool result) {
 
 struct ParseResult {
     std::map<std::string, std::string> functions;
+    std::map<std::string, std::string> constants;
+    std::map<std::string, std::string> constantDeclarations;
     std::string error;
 };
 
-CXChildVisitResult visit(CXCursor cursor, CXCursor, CXClientData data) {
+CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     auto& output = *static_cast<ParseResult*>(data);
     const auto kind = clang_getCursorKind(cursor);
-    if (kind == CXCursor_LinkageSpec || kind == CXCursor_UnexposedDecl || kind == CXCursor_Namespace)
+    if (kind == CXCursor_LinkageSpec || kind == CXCursor_UnexposedDecl || kind == CXCursor_Namespace ||
+        kind == CXCursor_EnumDecl)
         return CXChildVisit_Recurse;
+    if (kind == CXCursor_EnumConstantDecl) {
+        const auto name = text(clang_getCursorSpelling(cursor));
+        auto found = output.constants.find(name);
+        if (found == output.constants.end()) return CXChildVisit_Continue;
+        const auto declaration = text(clang_getCursorUSR(cursor));
+        const auto [previous, fresh] = output.constantDeclarations.emplace(name, declaration);
+        if (!fresh && previous->second != declaration) {
+            output.error = name + ": ambiguous enum constant";
+            return CXChildVisit_Break;
+        }
+        const auto underlying = clang_getEnumDeclIntegerType(parent);
+        const auto width = clang_Type_getSizeOf(underlying);
+        if (width < 1 || width > 8) {
+            output.error = name + ": unsupported enum storage width";
+            return CXChildVisit_Break;
+        }
+        const auto encoding = abiType(underlying, false);
+        if (!encoding.empty() && encoding.front() == 'i') {
+            found->second = std::to_string(clang_getEnumConstantDeclValue(cursor));
+        } else {
+            const auto value = clang_getEnumConstantDeclUnsignedValue(cursor);
+            if (value > static_cast<unsigned long long>(std::numeric_limits<long long>::max())) {
+                output.error = name + ": enum constant is outside the signed 64-bit range";
+                return CXChildVisit_Break;
+            }
+            found->second = std::to_string(value);
+        }
+        return CXChildVisit_Continue;
+    }
     if (kind != CXCursor_FunctionDecl) return CXChildVisit_Continue;
     const auto name = text(clang_getCursorSpelling(cursor));
     auto found = output.functions.find(name);
@@ -109,7 +144,7 @@ struct TranslationUnit {
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL_BASENAME OUTPUT.thdmeta FUNCTION... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL_BASENAME OUTPUT.thdmeta [FUNCTION...] [--constant ENUM_MEMBER]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::string dll = argv[3];
@@ -125,10 +160,15 @@ void generate(int argc, char** argv) {
     ParseResult result;
     int i = 5;
     for (; i < argc && std::string(argv[i]) != "--"; ++i) {
-        if (!identifier(argv[i]) || !result.functions.emplace(argv[i], "").second)
-            throw std::runtime_error("invalid or duplicate function name " + std::string(argv[i]));
+        const bool constant = std::string(argv[i]) == "--constant";
+        if (constant && ++i == argc) throw std::runtime_error("--constant requires an enum member name");
+        const std::string name = argv[i];
+        if (!identifier(name) || result.functions.count(name) || result.constants.count(name))
+            throw std::runtime_error("invalid or duplicate import name " + name);
+        (constant ? result.constants : result.functions).emplace(name, "");
     }
-    if (result.functions.empty()) throw std::runtime_error("select at least one function");
+    if (result.functions.empty() && result.constants.empty())
+        throw std::runtime_error("select at least one function or enum constant");
     std::string targetFlag = "--target=" + triple;
     std::vector<const char*> options{"-x", "c++", "-std=c++17"};
     for (++i; i < argc; ++i) options.push_back(argv[i]);
@@ -158,10 +198,14 @@ void generate(int argc, char** argv) {
     if (!result.error.empty()) throw std::runtime_error(result.error);
     for (const auto& [name, record] : result.functions)
         if (record.empty()) throw std::runtime_error("function declaration not found: " + name);
+    for (const auto& [name, value] : result.constants)
+        if (value.empty()) throw std::runtime_error("enum constant not found: " + name);
 
     std::ofstream file(output, std::ios::binary);
-    file << "thava-c-abi 1\ntarget " << target << "\nlibrary " << dll << '\n';
+    file << "thava-c-abi " << (result.constants.empty() ? 1 : 2)
+         << "\ntarget " << target << "\nlibrary " << dll << '\n';
     for (const auto& [name, record] : result.functions) file << record << '\n';
+    for (const auto& [name, value] : result.constants) file << "const " << name << ' ' << value << '\n';
     file.close();
     if (!file) throw std::runtime_error("could not write " + output.string());
 }

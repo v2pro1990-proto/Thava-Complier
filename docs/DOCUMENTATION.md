@@ -812,6 +812,19 @@ Build with `thavac example.thv --target win-x64 --native -o example.exe` and pla
 The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Variadic functions, by-value structs, callbacks, unsigned 64-bit values and mangled C++ functions are outside this format. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
 
 The original header form of `@cattach` retains its C++ backend behavior. Use one import form per build. C ABI sidecars and Thava module sidecars both use `.thdmeta` and have distinct contents and directives.
+
+Enums in function signatures use their underlying C integer type. Existing ABI width rules apply, including the current restriction on unsigned 64-bit parameters and return values. To import a member's integer value from the header, pass `--constant MEMBER` before the optional Clang flags. Repeat this option for each member. Member names must be unambiguous and values must fit in a signed 64-bit integer. Use `<int64>` to store a value outside the signed 32-bit range.
+
+```sh
+./cattach-meta win-x64 vendor.h vendor.dll vendor.thdmeta vendor_set_mode --constant VENDOR_FAST
+```
+
+```thava
+@cattach "vendor.thdmeta"
+c.vendor_set_mode(c.VENDOR_FAST)
+```
+
+Enum constants are compiled into the caller and do not need DLL exports. Sidecars containing constants use version 2. This compiler also accepts version 1 sidecars. The constant option selects enum members, and macro constants are outside its scope.
 To call external C libraries or C++ headers, attach the header and declare signatures with `cfunc`:
 ```thava
 @cattach <math.h>

@@ -21,6 +21,7 @@ struct CAttachFile {
 
 inline std::vector<CAttachFile> g_cMetadataFiles;
 inline std::map<std::string, CAttachFunction> g_cMetadataFunctions;
+inline std::map<std::string, std::string> g_cMetadataConstants;
 
 inline bool cAttachIdentifier(const std::string& value) {
     return !value.empty() && value.find_first_not_of(
@@ -51,7 +52,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line != "thava-c-abi 1") error("expected thava-c-abi version 1.");
+    const bool constants = line == "thava-c-abi 2";
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 or 2.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
         std::istringstream record(line);
@@ -72,6 +74,21 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         std::istringstream record(line);
         std::string keyword, name, symbol, result;
         if (!(record >> keyword)) continue;
+        if (keyword == "const" && constants) {
+            std::string value, extra;
+            if (!(record >> name >> value) || !cAttachIdentifier(name) || (record >> extra))
+                error("invalid integer constant record.");
+            int64_t number = 0;
+            const char* end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, number);
+            if (parsed.ec != std::errc{} || parsed.ptr != end)
+                error("constant " + name + " must fit in a signed 64-bit integer.");
+            if (g_cMetadataFunctions.count(name) ||
+                !g_cMetadataConstants.emplace(name, std::to_string(number)).second)
+                error("duplicate C import " + name + ".");
+            ++count;
+            continue;
+        }
         if (keyword != "fn" || !(record >> name >> symbol >> result) ||
             !cAttachIdentifier(name) || !cAttachIdentifier(symbol))
             error("invalid function record.");
@@ -81,9 +98,9 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             if (signature.params.size() == 32) error("at most 32 parameters are supported.");
             signature.params.push_back(parseCAttachType(param, false, input.span));
         }
-        if (!g_cMetadataFunctions.emplace(name, std::move(signature)).second)
+        if (g_cMetadataConstants.count(name) || !g_cMetadataFunctions.emplace(name, std::move(signature)).second)
             error("duplicate C function " + name + ".");
         ++count;
     }
-    if (file.bad() || count == 0) error("no readable function records.");
+    if (file.bad() || count == 0) error("no readable import records.");
 }
