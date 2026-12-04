@@ -788,6 +788,8 @@ namespace diag {
     [[noreturn]] inline void fail(const std::string& message, SourceSpan span);
 }
 
+#include "cattach_metadata.hpp"
+
 class Lexer {
     std::string source;
     std::string currentFilePath;
@@ -1134,6 +1136,18 @@ public:
                                 exit(1);
                             }
 
+                            if (!isSys && std::filesystem::path(cPath).extension() == ".thdmeta") {
+                                auto path = std::filesystem::path(currentFilePath).parent_path() / cPath;
+                                path = path.lexically_normal();
+                                std::error_code ec;
+                                auto canonical = std::filesystem::weakly_canonical(path, ec);
+                                if (!ec && !canonical.empty()) path = std::move(canonical);
+                                const auto known = std::find_if(g_cMetadataFiles.begin(), g_cMetadataFiles.end(),
+                                    [&](const CAttachFile& file) { return file.path == path; });
+                                if (known == g_cMetadataFiles.end())
+                                    g_cMetadataFiles.push_back({std::move(path), span(start, current)});
+                                continue;
+                            }
                             if (!isSys && !currentFilePath.empty()) {
                                 std::filesystem::path relP(cPath);
                                 if (relP.is_relative()) {
@@ -2359,7 +2373,15 @@ public:
         return code;
     }
 
-    ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::UNKNOWN; }
+    const CAttachFunction* metadata() const {
+        const auto found = g_cMetadataFunctions.find(funcName);
+        return found == g_cMetadataFunctions.end() ? nullptr : &found->second;
+    }
+
+    ThavaType getType(std::shared_ptr<Environment>) override {
+        const auto* info = metadata();
+        return info ? info->result.type : ThavaType::UNKNOWN;
+    }
 };
 
 // AST node for C constant/variable access via namespace: c.<const_name>
@@ -4260,6 +4282,29 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                       const std::string& currentBaseClassName = "", bool allowUnion = false) {
     if (!expr) return;
     diag::Scope location(expr->span);
+    if (!g_cMetadataFiles.empty()) {
+        if (auto* call = dynamic_cast<CCallNode*>(expr)) {
+            const auto* info = call->metadata();
+            if (!info) diag::fail("No C metadata declaration for c." + call->funcName + ".", expr->span);
+            if (call->args.size() != info->params.size())
+                diag::fail("Wrong argument count for c." + call->funcName + ".", expr->span);
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                auto* arg = call->args[i].get();
+                checkExpr(arg, env, currentClassName, currentBaseClassName);
+                const auto actual = arg->getType(env);
+                const auto expected = info->params[i].type;
+                const bool actualReal = actual == ThavaType::FLOAT || actual == ThavaType::DOUBLE;
+                if (actual != expected &&
+                    !((expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE) &&
+                      (actualReal || actual == ThavaType::INT)))
+                    diag::fail("Invalid argument " + std::to_string(i + 1) + " for c." + call->funcName +
+                               ". Expected <" + typeToString(expected) + ">.", arg->span);
+            }
+            return;
+        }
+        if (dynamic_cast<CVarNode*>(expr))
+            diag::fail("C metadata supports function calls only.", expr->span);
+    }
     if (auto* test = dynamic_cast<UnionTypeTestNode*>(expr)) {
         test->members.clear();
         if (const auto* members = unionOfExpression(test->base.get(), env)) {
@@ -4752,6 +4797,13 @@ class Parser {
                 }
                 if (!match(TokenType::RPAREN)) {
                     diag::fail("Missing ')' after c." + cItem, previous().span.end());
+                }
+                if (!g_cMetadataFiles.empty()) {
+                    const auto found = g_cMetadataFunctions.find(cItem);
+                    if (found == g_cMetadataFunctions.end())
+                        diag::fail("No C metadata declaration for c." + cItem + ".", previous().span);
+                    if (found->second.params.size() != args.size())
+                        diag::fail("Wrong argument count for c." + cItem + ".", previous().span);
                 }
                 return std::make_unique<CCallNode>(cItem, std::move(args));
             } else {
@@ -7626,6 +7678,8 @@ int main(int argc, char* argv[]) {
     g_cAttachedHeaders.clear();
     g_cAttachedSet.clear();
     g_hasCAttach = false;
+    g_cMetadataFiles.clear();
+    g_cMetadataFunctions.clear();
     g_isCFunc.clear();
     g_classNames.clear();
     g_enums.clear();
@@ -7673,6 +7727,18 @@ int main(int argc, char* argv[]) {
     // A program may declare its own variable named `c`; then `c.<name>` is member
     // access, not the C-interop namespace (also honoured by @{...} snippets).
     g_cNameIsVariable = detectCNameVariable(tokens);
+
+    if (!g_cMetadataFiles.empty()) {
+        const auto span = g_cMetadataFiles.front().span;
+        if (g_hasCAttach || explicitCpp)
+            diag::fail("C metadata requires a native build without raw C headers.", span);
+        if (isElfMode || isI686Mode)
+            diag::fail("C metadata currently supports win-x64 and win-arm64 native targets.", span);
+        useCppBackend = false;
+        explicitNative = true;
+        const std::string target = isWinArm64Mode ? "win-arm64" : "win-x64";
+        for (const auto& file : g_cMetadataFiles) loadCAttachMetadata(file, target);
+    }
 
     // Dynamic Library Mode (--lib): fallback to C++ transpiler only when @cattach or explicitCpp is specified
     // By default, native direct machine code emission is used!

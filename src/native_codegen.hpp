@@ -4876,6 +4876,12 @@ public:
         if (auto clibNode = dynamic_cast<CLibMethodNode*>(node)) {
             return emitCLibMethod(clibNode);
         }
+        if (auto* call = dynamic_cast<CCallNode*>(node)) {
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                if (const auto* info = call->metadata()) return emitCAttachCall(*call, *info);
+            }
+            diag::fail("Native c." + call->funcName + " requires C ABI metadata on this target.", node->span);
+        }
 
         // --- LocVar / ParVar: the current object / the parent sub-object ---
         if (dynamic_cast<LocVarNode*>(node) || dynamic_cast<ParVarNode*>(node)) {
@@ -6067,6 +6073,61 @@ public:
         }
 
         return ThavaType::UNKNOWN;
+    }
+
+    std::set<std::pair<std::string, std::string>> cMetadataImports;
+
+    ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info) {
+        using namespace x86;
+        const auto saved = currentFrameOffset;
+        std::vector<int32_t> slots;
+        const auto fp = [](ThavaType t) { return t == ThavaType::FLOAT || t == ThavaType::DOUBLE; };
+        for (size_t i = 0; i < call.args.size(); ++i) {
+            const auto expected = info.params[i].type;
+            const auto actual = emitExpr(call.args[i].get(), expected);
+            currentFrameOffset -= 8;
+            maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+            slots.push_back(currentFrameOffset);
+            if (fp(expected)) {
+                if (!fp(actual)) enc.cvtsi2sd(XMM0, RAX);
+                if (expected == ThavaType::FLOAT) {
+                    enc.cvtsd2ss(XMM0, XMM0);
+                    enc.xor_r32(R10, R10);
+                    enc.mov_mr_rbp(currentFrameOffset, R10);
+                    enc.movss_mr(RBP, currentFrameOffset, XMM0);
+                } else enc.movsd_mr_rbp(currentFrameOffset, XMM0);
+            } else {
+                enc.mov_mr_rbp(currentFrameOffset, RAX);
+            }
+        }
+        constexpr Reg gp[] = {RCX, RDX, R8, R9};
+        constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3};
+        const auto frame = static_cast<int32_t>((std::max<size_t>(4, slots.size()) * 8 + 15) & ~size_t(15));
+        enc.sub_ri32(RSP, frame);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (i >= 4) {
+                enc.mov_rm_rbp(R10, slots[i]);
+                enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
+            } else if (fp(info.params[i].type)) {
+                enc.movsd_rm_rbp(simd[i], slots[i]);
+            } else {
+                enc.mov_rm_rbp(gp[i], slots[i]);
+            }
+        }
+        pe.addImport(info.dll, info.symbol);
+        cMetadataImports.emplace(info.dll, info.symbol);
+        enc.call_iat_func(info.dll + ":" + info.symbol);
+        enc.add_ri32(RSP, frame);
+        currentFrameOffset = saved;
+        const auto result = info.result;
+        if (result.bits > 0 && result.bits < 64) {
+            const auto shift = static_cast<uint8_t>(64 - result.bits);
+            enc.shl_ri(RAX, shift);
+            if (result.signedInteger) enc.sar_ri(RAX, shift);
+            else enc.shr_ri(RAX, shift);
+        }
+        if (result.type == ThavaType::FLOAT) enc.cvtss2sd(XMM0, XMM0);
+        return result.type;
     }
 
     ThavaType emitCLibMethod(CLibMethodNode* clibNode) {
@@ -8670,7 +8731,12 @@ public:
             }
         }
         pe.layoutRdata();
-        enc.resolveFixups(pe.textRva, pe.getRdataRva(), pe.getFuncToIatMap());
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            auto imports = pe.getFuncToIatMap();
+            for (const auto& [dll, symbol] : cMetadataImports)
+                imports.emplace(dll + ":" + symbol, pe.getRdataRva() + pe.getFuncIatOffsetInRdata(dll, symbol));
+            enc.resolveFixups(pe.textRva, pe.getRdataRva(), imports);
+        } else enc.resolveFixups(pe.textRva, pe.getRdataRva(), pe.getFuncToIatMap());
         pe.setTextBytes(enc.code);
 
         return pe.buildAndWrite(outputFile);

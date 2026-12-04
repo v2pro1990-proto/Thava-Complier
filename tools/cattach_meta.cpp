@@ -1,0 +1,178 @@
+#include <clang-c/Index.h>
+
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::string text(CXString value) {
+    const char* raw = clang_getCString(value);
+    std::string result = raw ? raw : "";
+    clang_disposeString(value);
+    return result;
+}
+
+bool identifier(const std::string& value) {
+    return !value.empty() && value.find_first_not_of(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos &&
+        (value[0] < '0' || value[0] > '9');
+}
+
+std::string abiType(CXType type, bool result) {
+    type = clang_getCanonicalType(type);
+    switch (type.kind) {
+    case CXType_Void: return result ? "void" : "";
+    case CXType_Bool: return "bool";
+    case CXType_Float: return "f32";
+    case CXType_Double: return "f64";
+    case CXType_Pointer: {
+        CXType pointee = clang_getCanonicalType(clang_getPointeeType(type));
+        if (pointee.kind == CXType_FunctionProto || pointee.kind == CXType_FunctionNoProto)
+            return "";
+        if (!result && (pointee.kind == CXType_Char_S || pointee.kind == CXType_Char_U) &&
+            clang_isConstQualifiedType(pointee)) return "str";
+        return "ptr";
+    }
+    default: break;
+    }
+    const auto kind = type.kind;
+    const bool signedInt = kind == CXType_Char_S || kind == CXType_SChar || kind == CXType_Short ||
+                           kind == CXType_Int || kind == CXType_Long || kind == CXType_LongLong;
+    const bool unsignedInt = kind == CXType_Char_U || kind == CXType_UChar || kind == CXType_UShort ||
+                             kind == CXType_UInt || kind == CXType_ULong || kind == CXType_ULongLong;
+    if (!signedInt && !unsignedInt) return "";
+    const auto bytes = clang_Type_getSizeOf(type);
+    if (bytes != 1 && bytes != 2 && bytes != 4 && !(bytes == 8 && signedInt)) return "";
+    return std::string(signedInt ? "i" : "u") + std::to_string(bytes * 8);
+}
+
+struct ParseResult {
+    std::map<std::string, std::string> functions;
+    std::string error;
+};
+
+CXChildVisitResult visit(CXCursor cursor, CXCursor, CXClientData data) {
+    auto& output = *static_cast<ParseResult*>(data);
+    const auto kind = clang_getCursorKind(cursor);
+    if (kind == CXCursor_LinkageSpec || kind == CXCursor_UnexposedDecl || kind == CXCursor_Namespace)
+        return CXChildVisit_Recurse;
+    if (kind != CXCursor_FunctionDecl) return CXChildVisit_Continue;
+    const auto name = text(clang_getCursorSpelling(cursor));
+    auto found = output.functions.find(name);
+    if (found == output.functions.end()) return CXChildVisit_Continue;
+
+    const auto type = clang_getCursorType(cursor);
+    const auto convention = clang_getFunctionTypeCallingConv(type);
+    const auto symbol = text(clang_Cursor_getMangling(cursor));
+    const auto count = clang_Cursor_getNumArguments(cursor);
+    const auto returned = abiType(clang_getCursorResultType(cursor), true);
+    if (clang_getCursorLinkage(cursor) != CXLinkage_External || symbol != name ||
+        (convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
+        type.kind != CXType_FunctionProto || clang_Cursor_isVariadic(cursor) ||
+        count < 0 || count > 32 || returned.empty()) {
+        output.error = name + ": expected an external C-ABI function with a supported fixed signature";
+        return CXChildVisit_Break;
+    }
+    std::string record = "fn " + name + " " + symbol + " " + returned;
+    for (int i = 0; i < count; ++i) {
+        const auto arg = clang_getCursorType(clang_Cursor_getArgument(cursor, i));
+        const auto encoding = abiType(arg, false);
+        if (encoding.empty()) {
+            output.error = name + ": unsupported parameter " + std::to_string(i + 1) +
+                           " of type " + text(clang_getTypeSpelling(arg));
+            return CXChildVisit_Break;
+        }
+        record += " " + encoding;
+    }
+    if (!found->second.empty() && found->second != record) {
+        output.error = name + ": ambiguous declarations";
+        return CXChildVisit_Break;
+    }
+    found->second = std::move(record);
+    return CXChildVisit_Continue;
+}
+
+struct TranslationUnit {
+    CXIndex index = clang_createIndex(0, 0);
+    CXTranslationUnit unit = nullptr;
+    ~TranslationUnit() {
+        if (unit) clang_disposeTranslationUnit(unit);
+        clang_disposeIndex(index);
+    }
+};
+
+void generate(int argc, char** argv) {
+    if (argc < 6)
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL_BASENAME OUTPUT.thdmeta FUNCTION... [-- CLANG_FLAGS...]");
+    const std::string target = argv[1];
+    const std::string header = argv[2];
+    const std::string dll = argv[3];
+    const std::filesystem::path output = argv[4];
+    const std::string triple = target == "win-x64" ? "x86_64-pc-windows-msvc" : "aarch64-pc-windows-msvc";
+    if (target != "win-x64" && target != "win-arm64") throw std::runtime_error("unsupported target " + target);
+    if (dll.size() <= 4 || dll.substr(dll.size() - 4) != ".dll" ||
+        dll.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != std::string::npos)
+        throw std::runtime_error("expected a DLL basename ending in .dll");
+    if (output.extension() != ".thdmeta") throw std::runtime_error("output must end in .thdmeta");
+    if (std::filesystem::exists(output)) throw std::runtime_error("output already exists");
+
+    ParseResult result;
+    int i = 5;
+    for (; i < argc && std::string(argv[i]) != "--"; ++i) {
+        if (!identifier(argv[i]) || !result.functions.emplace(argv[i], "").second)
+            throw std::runtime_error("invalid or duplicate function name " + std::string(argv[i]));
+    }
+    if (result.functions.empty()) throw std::runtime_error("select at least one function");
+    std::string targetFlag = "--target=" + triple;
+    std::vector<const char*> options{"-x", "c++", "-std=c++17"};
+    for (++i; i < argc; ++i) options.push_back(argv[i]);
+    options.push_back(targetFlag.c_str());
+    TranslationUnit tu;
+    if (clang_parseTranslationUnit2(tu.index, header.c_str(), options.data(), static_cast<int>(options.size()),
+                                    nullptr, 0, CXTranslationUnit_SkipFunctionBodies, &tu.unit) != CXError_Success)
+        throw std::runtime_error("Clang could not parse " + header);
+    bool invalid = false;
+    for (unsigned d = 0; d < clang_getNumDiagnostics(tu.unit); ++d) {
+        auto diagnostic = clang_getDiagnostic(tu.unit, d);
+        if (clang_getDiagnosticSeverity(diagnostic) >= CXDiagnostic_Error) {
+            std::cerr << text(clang_formatDiagnostic(diagnostic, clang_defaultDiagnosticDisplayOptions())) << '\n';
+            invalid = true;
+        }
+        clang_disposeDiagnostic(diagnostic);
+    }
+    if (invalid) throw std::runtime_error("header has errors for " + target);
+    auto info = clang_getTranslationUnitTargetInfo(tu.unit);
+    if (!info) throw std::runtime_error("Clang did not report the target ABI");
+    const int pointerWidth = clang_TargetInfo_getPointerWidth(info);
+    const auto actualTriple = text(clang_TargetInfo_getTriple(info));
+    clang_TargetInfo_dispose(info);
+    if (pointerWidth != 64 || actualTriple.rfind(triple, 0) != 0)
+        throw std::runtime_error("Clang target does not match " + target);
+    clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visit, &result);
+    if (!result.error.empty()) throw std::runtime_error(result.error);
+    for (const auto& [name, record] : result.functions)
+        if (record.empty()) throw std::runtime_error("function declaration not found: " + name);
+
+    std::ofstream file(output, std::ios::binary);
+    file << "thava-c-abi 1\ntarget " << target << "\nlibrary " << dll << '\n';
+    for (const auto& [name, record] : result.functions) file << record << '\n';
+    file.close();
+    if (!file) throw std::runtime_error("could not write " + output.string());
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        generate(argc, argv);
+    } catch (const std::exception& error) {
+        std::cerr << "cattach-meta: " << error.what() << '\n';
+        return 1;
+    }
+}

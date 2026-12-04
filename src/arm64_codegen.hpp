@@ -1725,8 +1725,10 @@ public:
 
         // 7. CallNode (Function invocation)
         if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) {
-            if (auto call = dynamic_cast<CCallNode*>(node))
+            if (auto call = dynamic_cast<CCallNode*>(node)) {
+                if (const auto* info = call->metadata()) return emitCAttachCall(*call, *info);
                 return emitWindowsCFunction(call->funcName, call->args);
+            }
             if (auto clib = dynamic_cast<CLibMethodNode*>(node))
                 return emitWindowsCLib(clib);
             if (dynamic_cast<CVarNode*>(node)) {
@@ -3177,6 +3179,26 @@ public:
             spill += 8;
         }
         return frame;
+    }
+
+    ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info) {
+        using namespace arm64;
+        std::vector<ThavaType> params;
+        for (const auto& param : info.params) params.push_back(param.type);
+        const auto label = registerPELibraryThunk(info.dll, info.symbol);
+        const int frame = emitWindowsForeignArgs(call.args, 0, &params);
+        enc.bl(label);
+        if (frame) enc.add_rri(SP, SP, frame);
+        const auto result = info.result;
+        if (result.bits > 0 && result.bits < 64) {
+            const auto shift = static_cast<uint8_t>(64 - result.bits);
+            enc.lsl_ri(X0, X0, shift);
+            if (result.signedInteger) enc.asr_ri(X0, X0, shift);
+            else enc.lsr_ri(X0, X0, shift);
+        }
+        if (result.type == ThavaType::FLOAT) enc.fcvt_sd(D0, D0);
+        if (result.type == ThavaType::FLOAT || result.type == ThavaType::DOUBLE) d0BitsToX0();
+        return result.type;
     }
 
     ThavaType emitWindowsCFunction(const std::string& name, const std::vector<ASTPtr>& args) {

@@ -790,6 +790,28 @@ metadata. The flag controls Thava metadata placement. Platform export tables and
 any symbols required by the loader are still present.
 
 ### C/C++ Interoperability (`@cattach`, `cfunc`, `c.`)
+
+#### Native imports from C ABI metadata
+
+On native Windows x64 and ARM64, use `@cattach "vendor.thdmeta"` to call exported C ABI functions from a DLL. Build the optional generator once with the libclang development package. For example, on a host with LLVM in `/usr/lib/llvm-21`:
+
+```sh
+c++ -std=c++17 tools/cattach_meta.cpp -I/usr/lib/llvm-21/include -L/usr/lib/llvm-21/lib -lclang -o cattach-meta
+./cattach-meta win-x64 vendor.h vendor.dll vendor.thdmeta vendor_add -- -Ivendor/include
+```
+
+The generator reads declarations for the explicit target and writes a versioned sidecar for the selected functions. It reads headers as C++ by default. For plain C headers, pass `-- -x c -std=c17` with any required include paths or preprocessor defines. Use the same relevant defines as the DLL build. Generate a separate sidecar per architecture. The DLL argument is its runtime basename. The named exports must exist in that DLL. The generator does not inspect the DLL.
+
+```thava
+@cattach "vendor.thdmeta"
+cons.out(c.vendor_add(20, 22))
+```
+
+Build with `thavac example.thv --target win-x64 --native -o example.exe` and place the matching DLL alongside the executable. Windows resolves the DLL and its named exports when starting the executable. Consumers need only Thava and the DLL with its runtime dependencies. The metadata sidecar and libclang are build inputs for their respective steps.
+
+The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Variadic functions, by-value structs, callbacks, unsigned 64-bit values and mangled C++ functions are outside this format. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
+
+The original header form of `@cattach` retains its C++ backend behavior. Use one import form per build. C ABI sidecars and Thava module sidecars both use `.thdmeta` and have distinct contents and directives.
 To call external C libraries or C++ headers, attach the header and declare signatures with `cfunc`:
 ```thava
 @cattach <math.h>
