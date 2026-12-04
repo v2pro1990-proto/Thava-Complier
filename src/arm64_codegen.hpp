@@ -1941,6 +1941,7 @@ public:
             enc.add_rri(arm64::SP, arm64::SP, 16);
             enc.ldr_imm(arm64::X0, arm64::SP, 0);  // s
             enc.add_rri(arm64::SP, arm64::SP, 16);
+            enc.movz(arm64::X3, 1, 0);
             enc.bl(runtime.lblSubstrRange);
             return ThavaType::STRING;
         }
@@ -2008,6 +2009,7 @@ public:
                 enc.mov_rr(arm64::X2, arm64::X1);         // b = index + 1
                 enc.ldr_imm(arm64::X0, arm64::SP, 0);     // s
                 enc.add_rri(arm64::SP, arm64::SP, 16);
+                enc.movz(arm64::X3, 0, 0);
                 enc.bl(runtime.lblSubstrRange);
                 return ThavaType::STRING;
             }

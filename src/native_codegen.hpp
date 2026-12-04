@@ -1752,100 +1752,98 @@ public:
         enc.pop(x86::RBP);
         enc.ret();
 
-        // --- 8.5 _thava_str_substring(s in RCX, start in RDX, end in R8) -> RAX (heap string) ---
+        // 8.5: RCX = string, RDX/R8 = one-based inclusive bounds, R9 = UTF-8 mode.
         lblStrSubstring = enc.createLabel();
         enc.bindLabel(lblStrSubstring);
         enc.push(x86::RBP);
         enc.mov_rr(x86::RBP, x86::RSP);
-        enc.sub_rsp(128);
+        enc.sub_rsp(64);
+        {
+            using namespace x86;
+            const auto clampDone = enc.createLabel(), scan = enc.createLabel(), advance = enc.createLabel();
+            const auto three = enc.createLabel(), four = enc.createLabel(), continuation = enc.createLabel();
+            const auto next = enc.createLabel(), finish = enc.createLabel();
+            const auto empty = enc.createLabel(), done = enc.createLabel();
 
-        enc.mov_mr_rbp(-8, x86::RCX);  // s
-        enc.mov_mr_rbp(-16, x86::RDX); // start
-        enc.mov_mr_rbp(-24, x86::R8);  // end
+            enc.test_rr(RCX, RCX);
+            enc.je(empty);
+            enc.mov_rr(R10, RCX); // byte cursor
+            enc.cmp_ri32(RDX, 1);
+            enc.jge(clampDone);
+            enc.mov_ri64(RDX, 1);
+            enc.bindLabel(clampDone);
+            enc.cmp_rr(R8, RDX);
+            enc.jl(empty);
+            enc.xor_r32(R11, R11); // first result byte, once reached
 
-        size_t emptySubstr = enc.createLabel();
-        size_t exitSubstr = enc.createLabel();
+            enc.bindLabel(scan);
+            enc.movzx_rm8(RAX, R10);
+            enc.test_rr(RAX, RAX);
+            enc.je(finish);
+            enc.cmp_ri32(RDX, 1);
+            enc.jne(advance);
+            enc.mov_rr(R11, R10);
+            enc.bindLabel(advance);
+            enc.sub_ri32(RDX, 1);
+            enc.add_ri32(R10, 1);
+            enc.test_rr(R9, R9);
+            enc.je(next);
+            enc.cmp_ri32(RAX, 0xc2);
+            enc.jcc(Cond::B, next);
+            enc.cmp_ri32(RAX, 0xf4);
+            enc.jcc(Cond::A, next);
+            enc.mov_ri64(RCX, 1);
+            enc.cmp_ri32(RAX, 0xe0);
+            enc.jcc(Cond::AE, three);
+            enc.jmp(continuation);
+            enc.bindLabel(three);
+            enc.mov_ri64(RCX, 2);
+            enc.cmp_ri32(RAX, 0xf0);
+            enc.jcc(Cond::AE, four);
+            enc.jmp(continuation);
+            enc.bindLabel(four);
+            enc.mov_ri64(RCX, 3);
+            enc.bindLabel(continuation);
+            enc.movzx_rm8(RAX, R10);
+            enc.cmp_ri32(RAX, 0x80);
+            enc.jcc(Cond::B, next);
+            enc.cmp_ri32(RAX, 0xc0);
+            enc.jcc(Cond::AE, next);
+            enc.add_ri32(R10, 1);
+            enc.sub_ri32(RCX, 1);
+            enc.jne(continuation);
+            enc.bindLabel(next);
+            enc.sub_ri32(R8, 1);
+            enc.jne(scan);
 
-        // if (s == null) goto emptySubstr
-        enc.test_rr(x86::RCX, x86::RCX);
-        enc.je(emptySubstr);
+            enc.bindLabel(finish);
+            enc.test_rr(R11, R11);
+            enc.je(empty);
+            enc.sub_rr(R10, R11);
+            enc.mov_mr_rbp(-8, R11);
+            enc.mov_mr_rbp(-16, R10);
+            enc.mov_rr(RCX, R10);
+            enc.add_ri32(RCX, 1);
+            enc.call_iat_func("malloc");
+            enc.test_rr(RAX, RAX);
+            enc.je(empty);
+            enc.mov_mr_rbp(-24, RAX);
+            enc.mov_rr(RCX, RAX);
+            enc.mov_rm_rbp(RDX, -8);
+            enc.mov_rm_rbp(R8, -16);
+            enc.call_iat_func("memcpy");
+            enc.mov_rm_rbp(RAX, -24);
+            enc.mov_rm_rbp(R10, -16);
+            enc.add_rr(R10, RAX);
+            enc.xor_r32(R11, R11);
+            enc.mov_mr8(R10, 0, R11);
+            enc.jmp(done);
 
-        // n = strlen(s)
-        enc.call_iat_func("strlen");
-        enc.mov_mr_rbp(-32, x86::RAX); // n
-
-        // if (n == 0) goto emptySubstr
-        enc.test_rr(x86::RAX, x86::RAX);
-        enc.je(emptySubstr);
-
-        // a = start, b = end
-        // if (a < 1) a = 1;
-        enc.mov_rm_rbp(x86::RAX, -16);
-        enc.mov_ri64(x86::R10, 1);
-        enc.cmp_rr(x86::RAX, x86::R10);
-        size_t aOk = enc.createLabel();
-        enc.jge(aOk);
-        enc.mov_mr_rbp(-16, x86::R10);
-        enc.bindLabel(aOk);
-
-        // if (b > n) b = n;
-        enc.mov_rm_rbp(x86::RAX, -24);
-        enc.mov_rm_rbp(x86::R10, -32);
-        enc.cmp_rr(x86::RAX, x86::R10);
-        size_t bOk = enc.createLabel();
-        enc.jle(bOk);
-        enc.mov_mr_rbp(-24, x86::R10);
-        enc.bindLabel(bOk);
-
-        // if (a > b) goto emptySubstr
-        enc.mov_rm_rbp(x86::RAX, -16);
-        enc.mov_rm_rbp(x86::R10, -24);
-        enc.cmp_rr(x86::RAX, x86::R10);
-        enc.jg(emptySubstr);
-
-        // len = b - a + 1
-        enc.mov_rm_rbp(x86::RAX, -24);
-        enc.mov_rm_rbp(x86::R10, -16);
-        enc.sub_rr(x86::RAX, x86::R10);
-        enc.mov_ri64(x86::R10, 1);
-        enc.add_rr(x86::RAX, x86::R10);
-        enc.mov_mr_rbp(-40, x86::RAX); // len
-
-        // malloc(len + 1)
-        enc.mov_rm_rbp(x86::RCX, -40);
-        enc.mov_ri64(x86::R10, 1);
-        enc.add_rr(x86::RCX, x86::R10);
-        enc.call_iat_func("malloc");
-        enc.mov_mr_rbp(-48, x86::RAX); // dst
-
-        // memcpy(dst, s + a - 1, len)
-        enc.mov_rm_rbp(x86::RCX, -48); // dst
-        enc.mov_rm_rbp(x86::RDX, -8);  // s
-        enc.mov_rm_rbp(x86::R10, -16); // a
-        enc.mov_ri64(x86::R11, 1);
-        enc.sub_rr(x86::R10, x86::R11); // a - 1
-        enc.add_rr(x86::RDX, x86::R10); // s + a - 1
-        enc.mov_rm_rbp(x86::R8, -40);  // len
-        enc.call_iat_func("memcpy");
-
-        // dst[len] = 0
-        enc.mov_rm_rbp(x86::RAX, -48);
-        enc.mov_rm_rbp(x86::R10, -40);
-        enc.add_rr(x86::RAX, x86::R10);
-        enc.mov_ri64(x86::R11, 0);
-        enc.mov_mr8(x86::RAX, 0, x86::R11);
-
-        enc.mov_rm_rbp(x86::RAX, -48);
-        enc.jmp(exitSubstr);
-
-        enc.bindLabel(emptySubstr);
-        enc.mov_ri64(x86::RCX, 1);
-        enc.call_iat_func("malloc");
-        enc.mov_ri64(x86::R10, 0);
-        enc.mov_mr8(x86::RAX, 0, x86::R10);
-
-        enc.bindLabel(exitSubstr);
-        enc.add_rsp(128);
+            enc.bindLabel(empty);
+            enc.lea_rip_rdata(RAX, offEmptyStr);
+            enc.bindLabel(done);
+        }
+        enc.add_rsp(64);
         enc.pop(x86::RBP);
         enc.ret();
 
@@ -3916,6 +3914,7 @@ public:
             enc.mov_rr(x86::R8, x86::RAX); // end
             enc.mov_rm_rbp(x86::RDX, startSlot); // start
             enc.mov_rm_rbp(x86::RCX, baseSlot);  // s
+            enc.mov_ri64(x86::R9, 1);
             enc.call_label(lblStrSubstring);
             currentFrameOffset = savedOffset;
             return ThavaType::STRING;
@@ -4752,6 +4751,7 @@ public:
                 enc.mov_rr(x86::RDX, x86::RAX);
                 enc.mov_rr(x86::R8, x86::RAX);  // 1-based end
                 enc.mov_rm_rbp(x86::RCX, baseSlot);
+                enc.xor_r32(x86::R9, x86::R9);
                 enc.call_label(lblStrSubstring);
                 return ThavaType::STRING;
             }
