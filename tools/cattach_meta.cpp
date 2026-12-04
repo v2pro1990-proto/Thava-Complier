@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -142,9 +143,103 @@ struct TranslationUnit {
     }
 };
 
+void parseHeader(TranslationUnit& tu, const std::string& header, const std::vector<const char*>& options,
+                 CXUnsavedFile* source = nullptr) {
+    if (clang_parseTranslationUnit2(tu.index, header.c_str(), options.data(), static_cast<int>(options.size()),
+                                    source, source ? 1 : 0, CXTranslationUnit_SkipFunctionBodies,
+                                    &tu.unit) != CXError_Success)
+        throw std::runtime_error("Clang could not parse " + header);
+    bool invalid = false;
+    for (unsigned d = 0; d < clang_getNumDiagnostics(tu.unit); ++d) {
+        auto diagnostic = clang_getDiagnostic(tu.unit, d);
+        if (clang_getDiagnosticSeverity(diagnostic) >= CXDiagnostic_Error) {
+            std::cerr << text(clang_formatDiagnostic(diagnostic, clang_defaultDiagnosticDisplayOptions())) << '\n';
+            invalid = true;
+        }
+        clang_disposeDiagnostic(diagnostic);
+    }
+    if (invalid) throw std::runtime_error(source ? "expected object-like integer macros for unresolved constants"
+                                                  : "header has errors for the selected target");
+}
+
+CXChildVisitResult visitMacroValue(CXCursor cursor, CXCursor, CXClientData data) {
+    if (clang_getCursorKind(cursor) != CXCursor_VarDecl) return CXChildVisit_Continue;
+    auto& output = *static_cast<ParseResult*>(data);
+    const auto name = text(clang_getCursorSpelling(cursor));
+    auto found = output.constants.find(name);
+    if (found == output.constants.end()) return CXChildVisit_Continue;
+
+    auto type = clang_getCanonicalType(clang_getCursorType(cursor));
+    if (type.kind == CXType_Enum)
+        type = clang_getCanonicalType(clang_getEnumDeclIntegerType(clang_getTypeDeclaration(type)));
+    const auto encoding = abiType(type, false);
+    const bool integer = type.kind == CXType_ULongLong ||
+                         (!encoding.empty() && (encoding.front() == 'i' || encoding.front() == 'u'));
+    auto value = integer ? clang_Cursor_Evaluate(cursor) : nullptr;
+    if (!value || clang_EvalResult_getKind(value) != CXEval_Int) {
+        if (value) clang_EvalResult_dispose(value);
+        output.error = name + ": expected an integer constant expression";
+        return CXChildVisit_Break;
+    }
+    if (clang_EvalResult_isUnsignedInt(value)) {
+        const auto number = clang_EvalResult_getAsUnsigned(value);
+        if (number <= static_cast<unsigned long long>(std::numeric_limits<long long>::max()))
+            found->second = std::to_string(number);
+    } else {
+        found->second = std::to_string(clang_EvalResult_getAsLongLong(value));
+    }
+    clang_EvalResult_dispose(value);
+    if (found->second.empty()) {
+        output.error = name + ": macro constant is outside the signed 64-bit range";
+        return CXChildVisit_Break;
+    }
+    return CXChildVisit_Continue;
+}
+
+void resolveMacroConstants(const std::string& header, const std::vector<const char*>& options,
+                           ParseResult& result) {
+    ParseResult probes;
+    std::map<std::string, std::string> names;
+    std::string declarations;
+    // Check constant evaluation separately from storage. With the Windows ABI,
+    // an anonymous enum alone could narrow a large macro value to 32 bits.
+    for (const auto& [name, value] : result.constants) {
+        if (!value.empty()) continue;
+        const auto probe = "__thava_metadata_probe_" + std::to_string(names.size());
+        names.emplace(probe, name);
+        probes.constants.emplace(probe, "");
+        declarations += "\n#if defined(" + name + ")\n";
+        declarations += "enum { " + probe + "_check = ((" + name + ") == (" + name + ")) };\n";
+        declarations += "static const __typeof__((" + name + ")) " + probe + " = (" + name + ");\n";
+        declarations += "#else\n#error constant not found: " + name + "\n#endif\n";
+    }
+    if (names.empty()) return;
+    std::ifstream file(header, std::ios::binary);
+    if (!file) throw std::runtime_error("could not read " + header);
+    std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (file.bad()) throw std::runtime_error("could not read " + header);
+    contents += "\n" + declarations;
+    CXUnsavedFile source{header.c_str(), contents.c_str(), static_cast<unsigned long>(contents.size())};
+    TranslationUnit tu;
+    parseHeader(tu, header, options, &source);
+    clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visitMacroValue, &probes);
+    if (!probes.error.empty()) {
+        const auto colon = probes.error.find(':');
+        const auto name = names.find(probes.error.substr(0, colon));
+        if (name != names.end())
+            throw std::runtime_error(name->second + probes.error.substr(colon));
+        throw std::runtime_error(probes.error);
+    }
+    for (const auto& [probe, name] : names) {
+        const auto& value = probes.constants.at(probe);
+        if (value.empty()) throw std::runtime_error("could not evaluate macro " + name);
+        result.constants.at(name) = value;
+    }
+}
+
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL_BASENAME OUTPUT.thdmeta [FUNCTION...] [--constant ENUM_MEMBER]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL_BASENAME OUTPUT.thdmeta [FUNCTION...] [--constant NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::string dll = argv[3];
@@ -161,32 +256,20 @@ void generate(int argc, char** argv) {
     int i = 5;
     for (; i < argc && std::string(argv[i]) != "--"; ++i) {
         const bool constant = std::string(argv[i]) == "--constant";
-        if (constant && ++i == argc) throw std::runtime_error("--constant requires an enum member name");
+        if (constant && ++i == argc) throw std::runtime_error("--constant requires a name");
         const std::string name = argv[i];
         if (!identifier(name) || result.functions.count(name) || result.constants.count(name))
             throw std::runtime_error("invalid or duplicate import name " + name);
         (constant ? result.constants : result.functions).emplace(name, "");
     }
     if (result.functions.empty() && result.constants.empty())
-        throw std::runtime_error("select at least one function or enum constant");
+        throw std::runtime_error("select at least one function or constant");
     std::string targetFlag = "--target=" + triple;
     std::vector<const char*> options{"-x", "c++", "-std=c++17"};
     for (++i; i < argc; ++i) options.push_back(argv[i]);
     options.push_back(targetFlag.c_str());
     TranslationUnit tu;
-    if (clang_parseTranslationUnit2(tu.index, header.c_str(), options.data(), static_cast<int>(options.size()),
-                                    nullptr, 0, CXTranslationUnit_SkipFunctionBodies, &tu.unit) != CXError_Success)
-        throw std::runtime_error("Clang could not parse " + header);
-    bool invalid = false;
-    for (unsigned d = 0; d < clang_getNumDiagnostics(tu.unit); ++d) {
-        auto diagnostic = clang_getDiagnostic(tu.unit, d);
-        if (clang_getDiagnosticSeverity(diagnostic) >= CXDiagnostic_Error) {
-            std::cerr << text(clang_formatDiagnostic(diagnostic, clang_defaultDiagnosticDisplayOptions())) << '\n';
-            invalid = true;
-        }
-        clang_disposeDiagnostic(diagnostic);
-    }
-    if (invalid) throw std::runtime_error("header has errors for " + target);
+    parseHeader(tu, header, options);
     auto info = clang_getTranslationUnitTargetInfo(tu.unit);
     if (!info) throw std::runtime_error("Clang did not report the target ABI");
     const int pointerWidth = clang_TargetInfo_getPointerWidth(info);
@@ -198,8 +281,7 @@ void generate(int argc, char** argv) {
     if (!result.error.empty()) throw std::runtime_error(result.error);
     for (const auto& [name, record] : result.functions)
         if (record.empty()) throw std::runtime_error("function declaration not found: " + name);
-    for (const auto& [name, value] : result.constants)
-        if (value.empty()) throw std::runtime_error("enum constant not found: " + name);
+    resolveMacroConstants(header, options, result);
 
     std::ofstream file(output, std::ios::binary);
     file << "thava-c-abi " << (result.constants.empty() ? 1 : 2)

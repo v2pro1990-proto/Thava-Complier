@@ -55,6 +55,15 @@ def verify(compiler, metadata, dll, target, execute):
                     expected.extend(["-9", "-9", "4000000000"])
                 assert result.stdout.splitlines()[:len(expected)] == expected, result
 
+        if "const FIXTURE_FLAGS " in metadata_text:
+            source.write_text('@cattach "fixture.thdmeta"\n'
+                              'cons.out(c.FIXTURE_FLAGS)\ncons.out(c.FIXTURE_NEGATIVE)\n'
+                              '<int64> wide = c.FIXTURE_LARGE\ncons.out(wide)\n', encoding="utf-8")
+            for level in ("-O0", "-O3"):
+                run([*build, level], work)
+                if execute:
+                    assert run([program], work).stdout.splitlines()[:3] == ["36", "-5", "1099511627776"]
+
         for bad, message in (
             ("c.fixture_mixed(1)", "Wrong argument count"),
             ("c.fixture_signed(\"bad\")", "Invalid argument 1"),

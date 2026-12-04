@@ -5,6 +5,14 @@ struct FixtureOpaque;
 enum FixtureMode : signed char { FIXTURE_OFF = -9, FIXTURE_ON = 7 };
 enum FixtureWide : unsigned long { FIXTURE_WIDE = 4000000000UL };
 
+#define FIXTURE_FLAG_BASE 0x20U
+#define FIXTURE_FLAGS (FIXTURE_FLAG_BASE | (1U << 2))
+#define FIXTURE_NEGATIVE (-5LL)
+#define FIXTURE_LARGE (1ULL << 40)
+#define FIXTURE_TOO_LARGE (1ULL << 63)
+#define FIXTURE_TEXT "not an integer"
+#define FIXTURE_FUNCTION(x) ((x) + 1)
+
 extern "C" {
 __declspec(dllexport) FixtureInt fixture_signed(FixtureInt value);
 __declspec(dllexport) unsigned long fixture_unsigned();

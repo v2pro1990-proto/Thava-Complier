@@ -824,7 +824,9 @@ Enums in function signatures use their underlying C integer type. Existing ABI w
 c.vendor_set_mode(c.VENDOR_FAST)
 ```
 
-Enum constants are compiled into the caller and do not need DLL exports. Sidecars containing constants use version 2. This compiler also accepts version 1 sidecars. The constant option selects enum members, and macro constants are outside its scope.
+Constants are compiled into the caller and do not need DLL exports. Sidecars containing constants use version 2. This compiler also accepts version 1 sidecars.
+
+`--constant` also accepts an object-like macro that expands to an integer constant expression, such as `#define VENDOR_FLAGS (0x10U | 0x04U)`. The generator evaluates it using the selected target, include paths and defines. The result must fit in a signed 64-bit integer. String and floating-point macros, function-like macros, and expressions requiring runtime values are outside this option.
 To call external C libraries or C++ headers, attach the header and declare signatures with `cfunc`:
 ```thava
 @cattach <math.h>
