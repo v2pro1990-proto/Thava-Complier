@@ -55,6 +55,8 @@ public:
 
     std::map<std::string, FuncInfo> functions;
     std::vector<std::map<std::string, VarInfo>> scopeStack;
+    std::map<const ASTNode*, int32_t> localSlots;
+    std::map<const ExceptClause*, int32_t> exceptionSlots;
     int32_t currentFrameOffset = -32;
     int32_t maxFrameOffset = -32;
     size_t currentFuncRetLabel = 0;
@@ -225,6 +227,8 @@ public:
     void enterFunctionScope() {
         invalidateRegCache();
         scopeStack.push_back({});
+        localSlots.clear();
+        exceptionSlots.clear();
     }
 
     void exitFunctionScope() {
@@ -246,12 +250,64 @@ public:
         return nullptr;
     }
 
-    int32_t declareVar(const std::string& name, ThavaType type, const std::string& customType = "") {
+    int32_t allocateFrameSlot() {
         currentFrameOffset -= 8;
-        if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-        VarInfo info{ currentFrameOffset, type, customType };
-        scopeStack.back()[name] = info;
+        maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
         return currentFrameOffset;
+    }
+
+    int32_t declareVar(const std::string& name, ThavaType type, const std::string& customType = "",
+                       std::optional<int32_t> reserved = std::nullopt) {
+        const auto offset = reserved ? *reserved : allocateFrameSlot();
+        scopeStack.back()[name] = VarInfo{offset, type, customType};
+        return offset;
+    }
+
+    void reserveLocalSlots(const std::vector<ASTPtr>& statements, bool programBody = false) {
+        for (const auto& stmt : statements) {
+            if (programBody) {
+                const auto* decl = dynamic_cast<const VarDeclNode*>(stmt.get());
+                if (decl && globalVarSlots.count(decl->varName)) continue;
+            }
+            reserveLocalSlots(stmt.get());
+        }
+    }
+
+    // A condition emitted before a loop body can execute again after the body's
+    // declarations. Keep all named locals above the reusable expression slots.
+    // Names still become visible, and values still initialize, at the declaration.
+    void reserveLocalSlots(const ASTNode* node) {
+        if (dynamic_cast<const VarDeclNode*>(node)) {
+            localSlots.emplace(node, allocateFrameSlot());
+        } else if (const auto* block = dynamic_cast<const BlockNode*>(node)) {
+            reserveLocalSlots(block->statements);
+        } else if (const auto* branch = dynamic_cast<const IfNode*>(node)) {
+            reserveLocalSlots(branch->thenBranch.get());
+            reserveLocalSlots(branch->elseBranch.get());
+        } else if (const auto* loop = dynamic_cast<const WhileNode*>(node)) {
+            reserveLocalSlots(loop->body.get());
+        } else if (const auto* loop = dynamic_cast<const ForNode*>(node)) {
+            reserveLocalSlots(loop->init.get());
+            reserveLocalSlots(loop->body.get());
+            reserveLocalSlots(loop->update.get());
+        } else if (const auto* loop = dynamic_cast<const RangeForNode*>(node)) {
+            localSlots.emplace(node, allocateFrameSlot());
+            reserveLocalSlots(loop->body.get());
+        } else if (const auto* loop = dynamic_cast<const ForEachNode*>(node)) {
+            localSlots.emplace(node, allocateFrameSlot());
+            reserveLocalSlots(loop->body.get());
+        } else if (const auto* file = dynamic_cast<const FileOpenBlockNode*>(node)) {
+            localSlots.emplace(node, allocateFrameSlot());
+            reserveLocalSlots(file->body);
+        } else if (const auto* handler = dynamic_cast<const TryExceptNode*>(node)) {
+            reserveLocalSlots(handler->tryBody);
+            for (const auto& clause : handler->exceptClauses) {
+                if (!clause.varName.empty()) exceptionSlots.emplace(&clause, allocateFrameSlot());
+                reserveLocalSlots(clause.body);
+            }
+        } else if (const auto* deferred = dynamic_cast<const DeferNode*>(node)) {
+            reserveLocalSlots(deferred->stmt.get());
+        }
     }
 
     void initFormats() {
@@ -5487,7 +5543,7 @@ public:
         // 5. Open succeeded: declare file variable in new scope
         enc.bindLabel(openSuccessLbl);
         enterScope();
-        int32_t fileVarOffset = declareVar(fileBlock->varName, ThavaType::FILE);
+        int32_t fileVarOffset = declareVar(fileBlock->varName, ThavaType::FILE, "", localSlots.at(fileBlock));
         enc.mov_mr_rbp(fileVarOffset, x86::RAX); // store FILE*
 
         // 6. Execute body statements
@@ -6747,6 +6803,7 @@ public:
             }
         }
 
+        reserveLocalSlots(body);
         for (const auto& s : body) emitStmt(s.get());
 
         enc.bindLabel(currentFuncRetLabel);
@@ -6934,7 +6991,7 @@ public:
                 // local declaration with the same name inside a function shadows it.
                 offset = globalVarSlots[vdecl->varName];
             } else {
-                offset = declareVar(vdecl->varName, vdecl->varType, vdecl->customTypeName);
+                offset = declareVar(vdecl->varName, vdecl->varType, vdecl->customTypeName, localSlots.at(vdecl));
             }
             if (vdecl->initExpr) {
                 if (auto fm = dynamic_cast<FileMethodNode*>(vdecl->initExpr.get())) {
@@ -7470,7 +7527,7 @@ public:
 
         if (auto rangeFor = dynamic_cast<RangeForNode*>(node)) {
             enterScope();
-            int32_t varOff = declareVar(rangeFor->varName, rangeFor->varType);
+            int32_t varOff = declareVar(rangeFor->varName, rangeFor->varType, "", localSlots.at(rangeFor));
             int32_t stepOff = declareVar("_thava_step_" + rangeFor->varName, ThavaType::INT);
             int32_t stopOff = declareVar("_thava_stop_" + rangeFor->varName, ThavaType::INT);
 
@@ -7577,7 +7634,7 @@ public:
             if (itemType == ThavaType::UNKNOWN) {
                 itemType = (collType == ThavaType::STRING ? ThavaType::STRING : ThavaType::INT);
             }
-            int32_t varSlot = declareVar(forEach->varName, itemType);
+            int32_t varSlot = declareVar(forEach->varName, itemType, "", localSlots.at(forEach));
 
             size_t startLbl = enc.createLabel();
             size_t stepLbl  = enc.createLabel();
@@ -8015,7 +8072,7 @@ public:
 
                 enterScope();
                 if (!clause.varName.empty()) {
-                    int32_t varOff = declareVar(clause.varName, ThavaType::STRING);
+                    int32_t varOff = declareVar(clause.varName, ThavaType::STRING, "", exceptionSlots.at(&clause));
                     enc.mov_rm_rbp(x86::RAX, rec + 0);
                     enc.mov_mr_rbp(varOff, x86::RAX);
                 }
@@ -8135,9 +8192,8 @@ public:
             }
         }
 
-        for (const auto& s : func->body) {
-            emitStmt(s.get());
-        }
+        reserveLocalSlots(func->body);
+        for (const auto& s : func->body) emitStmt(s.get());
 
         enc.bindLabel(currentFuncRetLabel);
 
@@ -8467,6 +8523,7 @@ public:
         lookupFloor = 0;
         currentFrameOffset = programFrameBase;
         enterFunctionScope();
+        reserveLocalSlots(ast, !g_isLibraryMode);
 
         // Publish this frame pointer so functions can reach globals.
         enc.lea_rip_rdata(x86::R10, globalBaseCell);
