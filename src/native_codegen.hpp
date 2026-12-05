@@ -127,6 +127,11 @@ public:
 
     void setOptLevel(int level) { optLevel = level; }
 
+    void roundFloat(x86::Xmm reg) {
+        enc.cvtsd2ss(reg, reg);
+        enc.cvtss2sd(reg, reg);
+    }
+
     // Truncates a 64-bit value in `r` to the declared integer width and
     // sign-extends it back: <int> = 32-bit, <int16> = 16-bit, <int64> = 64-bit.
     void narrowIntReg(x86::Reg r, const std::string& width) {
@@ -5009,6 +5014,7 @@ public:
                     argTypes.push_back(at);
                 }
                 emitClassCallArgs(lbl, key, mc->args, thisSlot, argSlots, argTypes);
+                if (ret == ThavaType::FLOAT) roundFloat(x86::XMM0);
                 if (ret == ThavaType::INT) narrowIntReg(x86::RAX, currentFuncRetWidth);
                 return ret;
             }
@@ -6718,6 +6724,7 @@ public:
                 enc.mov_mr_rbp(off, x86::RAX);
             } else if (i < 3) {
                 if (pt == ThavaType::FLOAT || pt == ThavaType::DOUBLE) {
+                    if (pt == ThavaType::FLOAT) roundFloat(xmmRegs[i]);
                     enc.movsd_mr_rbp(off, xmmRegs[i]);
                 } else {
                     if (pt == ThavaType::INT) narrowIntReg(intRegs[i + 1], pct);
@@ -6728,6 +6735,7 @@ public:
                 int32_t callerOff = 48 + (int32_t)(i - 3) * 8;
                 if (pt == ThavaType::FLOAT || pt == ThavaType::DOUBLE) {
                     enc.movsd_rm_rbp(x86::XMM0, callerOff);
+                    if (pt == ThavaType::FLOAT) roundFloat(x86::XMM0);
                     enc.movsd_mr_rbp(off, x86::XMM0);
                 } else {
                     enc.mov_rm_rbp(x86::RAX, callerOff);
@@ -6946,6 +6954,7 @@ public:
                 }
                 if (vdecl->varType == ThavaType::FLOAT || vdecl->varType == ThavaType::DOUBLE) {
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    if (vdecl->varType == ThavaType::FLOAT) roundFloat(x86::XMM0);
                     enc.movsd_mr_rbp(offset, x86::XMM0);
                     invalidateRegCache();
                 } else {
@@ -6983,6 +6992,7 @@ public:
                 emitGlobalBase(x86::R11, globalVarSlots.at(assign->name));
                 if (gt == ThavaType::FLOAT || gt == ThavaType::DOUBLE) {
                     if (t == ThavaType::INT || t == ThavaType::BOOL) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    if (gt == ThavaType::FLOAT) roundFloat(x86::XMM0);
                     enc.movsd_mr(x86::R11, 0, x86::XMM0);
                 } else {
                     if (gt == ThavaType::INT && (t == ThavaType::FLOAT || t == ThavaType::DOUBLE))
@@ -7017,6 +7027,7 @@ public:
             if (assign->op == "=") {
                 if (vi->type == ThavaType::FLOAT || vi->type == ThavaType::DOUBLE) {
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    if (vi->type == ThavaType::FLOAT) roundFloat(x86::XMM0);
                     enc.movsd_mr_rbp(vi->offset, x86::XMM0);
                     invalidateRegCache();
                 } else {
@@ -7043,6 +7054,7 @@ public:
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
                     enc.movsd_rm_rbp(x86::XMM1, vi->offset);
                     enc.addsd_rr(x86::XMM1, x86::XMM0);
+                    if (vi->type == ThavaType::FLOAT) roundFloat(x86::XMM1);
                     enc.movsd_mr_rbp(vi->offset, x86::XMM1);
                     invalidateRegCache();
                 } else {
@@ -7061,6 +7073,7 @@ public:
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
                     enc.movsd_rm_rbp(x86::XMM1, vi->offset);
                     enc.subsd_rr(x86::XMM1, x86::XMM0);
+                    if (vi->type == ThavaType::FLOAT) roundFloat(x86::XMM1);
                     enc.movsd_mr_rbp(vi->offset, x86::XMM1);
                     invalidateRegCache();
                 } else {
@@ -7086,6 +7099,7 @@ public:
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
                     enc.movsd_rm_rbp(x86::XMM1, vi->offset);
                     enc.mulsd_rr(x86::XMM1, x86::XMM0);
+                    if (vi->type == ThavaType::FLOAT) roundFloat(x86::XMM1);
                     enc.movsd_mr_rbp(vi->offset, x86::XMM1);
                     invalidateRegCache();
                 } else {
@@ -7104,6 +7118,7 @@ public:
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
                     enc.movsd_rm_rbp(x86::XMM1, vi->offset);
                     enc.divsd_rr(x86::XMM1, x86::XMM0);
+                    if (vi->type == ThavaType::FLOAT) roundFloat(x86::XMM1);
                     enc.movsd_mr_rbp(vi->offset, x86::XMM1);
                     invalidateRegCache();
                 } else {
@@ -7914,6 +7929,7 @@ public:
                 } else if (currentFuncRetType == ThavaType::INT && (t == ThavaType::FLOAT || t == ThavaType::DOUBLE)) {
                     enc.cvttsd2si(x86::RAX, x86::XMM0);
                 }
+                if (currentFuncRetType == ThavaType::FLOAT) roundFloat(x86::XMM0);
                 if (currentFuncRetType == ThavaType::INT) narrowIntReg(x86::RAX, currentFuncRetWidth);
             }
             enc.jmp(currentFuncRetLabel);
@@ -8098,6 +8114,7 @@ public:
                 enc.mov_mr_rbp(off, x86::RAX);
             } else if (i < 4) {
                 if (pt == ThavaType::FLOAT || pt == ThavaType::DOUBLE) {
+                    if (pt == ThavaType::FLOAT) roundFloat(xmmRegs[i]);
                     enc.movsd_mr_rbp(off, xmmRegs[i]);
                 } else {
                     if (pt == ThavaType::INT) narrowIntReg(intRegs[i], pct);
@@ -8107,6 +8124,7 @@ public:
                 int32_t callerOff = 48 + (int32_t)(i - 4) * 8;
                 if (pt == ThavaType::FLOAT || pt == ThavaType::DOUBLE) {
                     enc.movsd_rm_rbp(x86::XMM0, callerOff);
+                    if (pt == ThavaType::FLOAT) roundFloat(x86::XMM0);
                     enc.movsd_mr_rbp(off, x86::XMM0);
                 } else {
                     enc.mov_rm_rbp(x86::RAX, callerOff);

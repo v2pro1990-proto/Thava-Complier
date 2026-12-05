@@ -9,6 +9,7 @@ import tempfile
 from exit_verify import verify_exit
 from hex_verify import verify_hex
 from substring_verify import verify_substring
+from float_storage_verify import verify_float_storage
 from key_press_verify import verify_key_press
 from random_verify import verify_random
 from union_verify import verify_union
@@ -114,11 +115,13 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
         if target != "pe-arm64" or run_windows_arm64:
             verify_hex(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
             verify_substring(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
+            verify_float_storage(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
             verify_union(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
             verify_random(compiler, tmp, target, ["qemu-aarch64"] if target == "arm64" else [])
         if target == "elf":
             verify_hex(compiler, tmp, "cpp", [])
             verify_substring(compiler, tmp, "cpp", [])
+            verify_float_storage(compiler, tmp, "cpp", [])
             verify_union(compiler, tmp, "cpp", [])
             verify_random(compiler, tmp, "cpp", [])
         if target != "pe-arm64" or run_windows_arm64:

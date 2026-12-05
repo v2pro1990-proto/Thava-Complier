@@ -128,7 +128,7 @@ Integer literals can use hexadecimal notation with `0x` or `0X`. They follow the
 <double> exact = 12
 ```
 
-Native i686 and the C++ backend round values stored as `<fl>` to single precision. Native x86-64 and ARM64 can keep double precision in `<fl>` computations or storage. Code that depends on exact single-precision rounding should account for the target backend.
+Values stored in `<fl>` variables and passed through `<fl>` parameters and returns round to single precision. Intermediate expression evaluation can still differ across backends.
 
 Decimal literals such as `1000000.25` start as `<dbl>`. When formatting finite real values with absolute magnitudes from `1000000` to below `1000000000000`, `cons.out` and string interpolation display ordinary decimal notation and trim trailing fractional zeros. For example, `1000000.0` displays as `1000000` and `-12345678.125` keeps its fraction.
 

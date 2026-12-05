@@ -170,6 +170,13 @@ public:
         enc.add_rri(arm64::SP, arm64::SP, 16);
     }
 
+    void roundFloat(arm64::Reg reg = arm64::X0) {
+        enc.fmov_dx(arm64::D0, reg);
+        enc.fcvt_ds(arm64::D0, arm64::D0);
+        enc.fcvt_sd(arm64::D0, arm64::D0);
+        enc.fmov_xd(reg, arm64::D0);
+    }
+
     // X0 (integer) -> X0 (double bits)
     void intToDoubleBits() {
         enc.scvtf_dr(arm64::D0, arm64::X0);
@@ -551,6 +558,7 @@ public:
                     enc.lsl_ri(pReg, pReg, 64 - bits);
                     enc.asr_ri(pReg, pReg, 64 - bits);
                 }
+                if (params[p].first == ThavaType::FLOAT) roundFloat(pReg);
                 enc.str_imm(pReg, arm64::FP, off);
             } else {
                 // Extra parameters arrive on the caller's stack (AAPCS64: [SP] at entry,
@@ -561,6 +569,7 @@ public:
                     enc.lsl_ri(arm64::X9, arm64::X9, 64 - bits);
                     enc.asr_ri(arm64::X9, arm64::X9, 64 - bits);
                 }
+                if (params[p].first == ThavaType::FLOAT) roundFloat(arm64::X9);
                 enc.str_imm(arm64::X9, arm64::FP, off);
             }
         }
@@ -3940,6 +3949,7 @@ public:
             } else {
                 off = declareVar(vdecl->varName, dt, vdecl->customTypeName);
             }
+            if (dt == ThavaType::FLOAT) roundFloat();
             if (dt == ThavaType::INT) narrowIntX0(vdecl->customTypeName);
             enc.str_imm(arm64::X0, arm64::FP, off);
 
@@ -3965,6 +3975,7 @@ public:
                 ThavaType t = compileExpression(assign->expr.get(), gt);
                 if ((gt == ThavaType::DOUBLE || gt == ThavaType::FLOAT) && (t == ThavaType::INT || t == ThavaType::BOOL))
                     intToDoubleBits();
+                if (gt == ThavaType::FLOAT) roundFloat();
                 if (gt == ThavaType::INT) {
                     if (t == ThavaType::DOUBLE || t == ThavaType::FLOAT) doubleBitsToInt();
                     narrowIntX0(globalEnv->getCustomType(assign->name));
@@ -3991,6 +4002,7 @@ public:
                  assign->op == "*=" || assign->op == "/=")) {
                 if (vt == ThavaType::INT) intToDoubleBits();
                 if (assign->op == "=") {
+                    if (v->type == ThavaType::FLOAT) roundFloat();
                     enc.str_imm(arm64::X0, arm64::FP, v->offset);
                 } else {
                     enc.sub_rri(arm64::SP, arm64::SP, 16);
@@ -4009,6 +4021,7 @@ public:
                     else if (assign->op == "*=") enc.fmul_ddd(arm64::D0, arm64::D0, arm64::D1);
                     else enc.fdiv_ddd(arm64::D0, arm64::D0, arm64::D1);
                     d0BitsToX0();
+                    if (v->type == ThavaType::FLOAT) roundFloat();
                     enc.str_imm(arm64::X0, arm64::FP, v->offset);
                 }
                 return;
@@ -4580,6 +4593,7 @@ public:
                            (rt == ThavaType::DOUBLE || rt == ThavaType::FLOAT)) {
                     doubleBitsToInt();
                 }
+                if (currentFuncRetType == ThavaType::FLOAT) roundFloat();
                 if (currentFuncRetType == ThavaType::INT) narrowIntX0(currentFuncRetWidth);
             } else {
                 enc.movz(arm64::X0, 0, 0);
@@ -4670,6 +4684,7 @@ public:
                     enc.lsl_ri(pReg, pReg, bits);
                     enc.asr_ri(pReg, pReg, bits);
                 }
+                if (func->params[p].first == ThavaType::FLOAT) roundFloat(pReg);
                 enc.str_imm(pReg, arm64::FP, off);
             } else {
                 // Extra parameters arrive on the caller's stack (AAPCS64).
@@ -4679,6 +4694,7 @@ public:
                     enc.lsl_ri(arm64::X9, arm64::X9, bits);
                     enc.asr_ri(arm64::X9, arm64::X9, bits);
                 }
+                if (func->params[p].first == ThavaType::FLOAT) roundFloat(arm64::X9);
                 enc.str_imm(arm64::X9, arm64::FP, off);
             }
         }
