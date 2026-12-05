@@ -1,4 +1,5 @@
 #include <clang-c/Index.h>
+#include "cattach_pe.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -7,6 +8,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -239,10 +241,12 @@ void resolveMacroConstants(const std::string& header, const std::vector<const ch
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL_BASENAME OUTPUT.thdmeta [FUNCTION...] [--constant NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION...] [--constant NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
-    const std::string dll = argv[3];
+    const std::filesystem::path dllPath = argv[3];
+    const bool verifyDll = dllPath.has_parent_path() || std::filesystem::exists(dllPath);
+    const std::string dll = dllPath.filename().string();
     const std::filesystem::path output = argv[4];
     const std::string triple = target == "win-x64" ? "x86_64-pc-windows-msvc" : "aarch64-pc-windows-msvc";
     if (target != "win-x64" && target != "win-arm64") throw std::runtime_error("unsupported target " + target);
@@ -282,6 +286,20 @@ void generate(int argc, char** argv) {
     for (const auto& [name, record] : result.functions)
         if (record.empty()) throw std::runtime_error("function declaration not found: " + name);
     resolveMacroConstants(header, options, result);
+
+    if (verifyDll) {
+        try {
+            const auto exports = CAttachPE{}.readExports(dllPath, target == "win-arm64");
+            for (const auto& [name, record] : result.functions) {
+                std::istringstream fields(record);
+                std::string kind, sourceName, symbol;
+                fields >> kind >> sourceName >> symbol;
+                if (!exports.count(symbol)) throw std::runtime_error("missing named export " + name);
+            }
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error(dllPath.string() + ": " + error.what());
+        }
+    }
 
     std::ofstream file(output, std::ios::binary);
     file << "thava-c-abi " << (result.constants.empty() ? 1 : 2)

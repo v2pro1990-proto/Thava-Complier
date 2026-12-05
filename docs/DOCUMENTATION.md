@@ -800,7 +800,9 @@ c++ -std=c++17 tools/cattach_meta.cpp -I/usr/lib/llvm-21/include -L/usr/lib/llvm
 ./cattach-meta win-x64 vendor.h vendor.dll vendor.thdmeta vendor_add -- -Ivendor/include
 ```
 
-The generator reads declarations for the explicit target and writes a versioned sidecar for the selected functions. It reads headers as C++ by default. For plain C headers, pass `-- -x c -std=c17` with any required include paths or preprocessor defines. Use the same relevant defines as the DLL build. Generate a separate sidecar per architecture. The DLL argument is its runtime basename. The named exports must exist in that DLL. The generator does not inspect the DLL.
+The generator reads declarations for the explicit target and writes a versioned sidecar for the selected functions. It reads headers as C++ by default. For plain C headers, pass `-- -x c -std=c17` with any required include paths or preprocessor defines. Use the same relevant defines as the DLL build. Generate a separate sidecar per architecture.
+
+Pass a DLL path such as `./vendor.dll` to check its PE architecture and selected named exports before writing metadata. An existing DLL basename in the working directory is also checked. A basename without a local file keeps the header-only workflow. The sidecar always stores the runtime DLL basename. Export verification reads the file without loading it and does not validate the DLL's function signatures or resolve forwarded exports.
 
 ```thava
 @cattach "vendor.thdmeta"
