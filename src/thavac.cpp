@@ -4453,6 +4453,15 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         for (auto& a : dictM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
     }
     else if (auto call = dynamic_cast<CallNode*>(expr)) {
+        if (!g_funcReturnTypes.count(call->name) && env->count(call->name) &&
+            env->get(call->name) != ThavaType::FUNC) {
+            const auto type = env->get(call->name);
+            std::string message = "Cannot call variable '" + call->name + "' of type <" +
+                                  typeToString(type) + "> as a function.";
+            if (type == ThavaType::LIST || type == ThavaType::TUPLE || type == ThavaType::MULTYPE)
+                message += " Use '" + call->name + "[index]' to access an element.";
+            diag::fail(message, call->span);
+        }
         for (auto& a : call->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
         // Remember the element type of every list argument, so the callee's
         // `param[i]` is unboxed as int/double/string and not as raw bits.

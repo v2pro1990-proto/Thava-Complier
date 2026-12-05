@@ -4526,6 +4526,8 @@ public:
 
                 // Check if call->name is a function pointer / callback variable!
                 VarInfo* vi = lookupVar(call->name);
+                if (vi && vi->type != ThavaType::FUNC)
+                    diag::fail("Cannot call non-function variable '" + call->name + "'.", call->span);
                 if (vi) {
                     int32_t savedOffset = currentFrameOffset;
                     std::vector<int32_t> argSlots;

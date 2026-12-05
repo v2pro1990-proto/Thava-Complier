@@ -271,6 +271,8 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
     # The exact token, not an earlier occurrence of its name, determines the caret.
     root = Path(tmp)
     diagnostic_cases = [
+        ('<multype> des = ["first", "second"]\ncons.out(des([0]))\n',
+         "Use 'des[index]' to access an element.", 2, 10, "^~~"),
         ('cons.out("missing" + missing)\n', "Variable 'missing' is not declared", 1, 22, "^~~~~~~"),
         ('<int> value =\n    "text"\n', "assigned a value of type <str>", 2, 5, "^~~~~~"),
         ('<str> s = "ok"\ncons.out(s + 1)\n', "Operator '+'", 2, 12, "^"),
