@@ -33,9 +33,9 @@ cons.out(shared == 16777216.0)
 def verify_float_storage(compiler, tmp, backend, runner):
     source = Path(tmp, "float_storage.thv")
     suffix = ".exe" if backend.startswith("pe") or compiler.suffix == ".exe" else ""
-    output = Path(tmp, "float_storage" + suffix)
     source.write_text(SOURCE, encoding="utf-8")
     for level in ("-O0", "-O3"):
+        output = Path(tmp, "float_storage_" + level[1:] + suffix)
         subprocess.run([str(compiler), str(source), "--backend", backend, level, "-o", str(output)],
                        cwd=tmp, check=True)
         result = subprocess.run([*runner, str(output)], cwd=tmp, check=True, capture_output=True,
