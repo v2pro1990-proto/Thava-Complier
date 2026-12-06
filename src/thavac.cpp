@@ -4390,8 +4390,6 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     if (!expr) return;
     diag::Scope location(expr->span);
     if (!g_cMetadataFiles.empty()) {
-        if (const auto* color = dynamic_cast<CVarNode*>(expr))
-            diag::fail("Use " + color->displayName + " directly as a C Color argument.", expr->span);
         if (auto* constructor = dynamic_cast<StructInstantiateNode*>(expr)) {
             const auto layout = g_cRecordLayouts.find(constructor->structName);
             if (layout != g_cRecordLayouts.end()) {
@@ -5055,22 +5053,18 @@ class Parser {
                         diag::fail("No C metadata declaration for " + label + ".", previous().span);
                     if (found->second.params.size() != args.size())
                         diag::fail("Wrong argument count for " + label + ".", previous().span);
-                    for (size_t i = 0; i < args.size(); ++i) {
-                        if (!found->second.params[i].rgba) continue;
-                        const auto* color = dynamic_cast<CVarNode*>(args[i].get());
-                        const auto value = color ? g_cMetadataColors.find(color->varName) : g_cMetadataColors.end();
-                        if (value == g_cMetadataColors.end())
-                            diag::fail("Argument " + std::to_string(i + 1) + " for " + label +
-                                       " requires an imported C Color constant.", args[i]->span);
-                        auto packed = std::make_unique<LiteralNode>(value->second, ThavaType::INT);
-                        packed->span = args[i]->span;
-                        args[i] = std::move(packed);
-                    }
                 }
                 return std::make_unique<CCallNode>(cItem, std::move(args), label);
             } else {
                 if (cMetadata) {
-                    if (g_cMetadataColors.count(cItem)) return std::make_unique<CVarNode>(cItem, label);
+                    if (const auto color = g_cMetadataColors.find(cItem); color != g_cMetadataColors.end()) {
+                        const auto rgba = std::stoul(color->second);
+                        std::vector<ASTPtr> channels;
+                        for (unsigned shift : {0, 8, 16, 24})
+                            channels.push_back(located(member.span, std::make_unique<LiteralNode>(
+                                std::to_string((rgba >> shift) & 255), ThavaType::INT)));
+                        return std::make_unique<StructInstantiateNode>("Color", std::move(channels), member.line);
+                    }
                     const auto value = g_cMetadataConstants.find(cItem);
                     if (value == g_cMetadataConstants.end())
                         diag::fail("No C metadata constant for " + label + ".", previous().span);

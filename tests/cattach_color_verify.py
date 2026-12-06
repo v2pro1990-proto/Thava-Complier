@@ -23,19 +23,27 @@ def verify(compiler, metadata, raylib):
             "cons.out(c.ColorToInt(c.RED))",
             "cons.out(c.ColorIsEqual(c.RED, c.BLUE))",
             "cons.out(c.ColorIsEqual(c.WHITE, c.WHITE))",
+            "<Color> imported = c.RAYWHITE",
+            "imported.a = 160",
+            "cons.out(c.ColorToInt(imported))",
+            "<Color> fresh = Color(12, 34, 56, 78)",
+            "cons.out(c.ColorToInt(fresh))",
+            "cons.out(c.ColorToInt(Color(0, 0, 0, 160)))",
+            "cons.out(c.ColorIsEqual(c.RAYWHITE, Color(245, 245, 245, 255)))",
+            "cons.out(c.RAYWHITE.a)",
             "cons.out(c.KEY_SPACE)",
         )), encoding="utf-8")
         for level in ("-O0", "-O3"):
             program = work / f"color{level}.exe"
             build = run([*settings, level, "-o", program], work)
             assert "Native" in build.stdout and "Transpiler" not in build.stdout, build
-            expected = ["255", "-168430081", "-433506305", "false", "true", "32"]
+            expected = ["255", "-168430081", "-433506305", "false", "true",
+                        "-168430176", "203569230", "160", "true", "255", "32"]
             assert run([program], work).stdout.splitlines()[:len(expected)] == expected
 
         for bad, message in (
-            ("c.ColorToInt(0)", "requires an imported C Color constant"),
-            ("c.ColorToInt(c.KEY_SPACE)", "requires an imported C Color constant"),
-            ("cons.out(c.BLACK)", "directly as a C Color argument"),
+            ("c.ColorToInt(0)", "Expected C record <Color>"),
+            ("c.ColorToInt(c.KEY_SPACE)", "Expected C record <Color>"),
         ):
             source.write_text(base + bad + "\n", encoding="utf-8")
             result = run([*settings, "-o", work / "bad.exe"], work, check=False)

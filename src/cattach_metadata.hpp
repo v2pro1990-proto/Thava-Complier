@@ -5,7 +5,6 @@ struct CAttachType {
     ThavaType type = ThavaType::UNKNOWN;
     int bits = 0;
     bool signedInteger = false;
-    bool rgba = false;
     std::string recordName{};
 };
 
@@ -56,9 +55,26 @@ inline void addCAttachRecord(StructInfo layout, SourceSpan span) {
         diag::fail("Conflicting C record layouts for '" + layout.name + "'.", span);
 }
 
+// Older sidecars encode this layout implicitly as rgba8 or a color constant.
+inline void addCAttachColorRecord(SourceSpan span) {
+    StructInfo layout;
+    layout.name = "Color";
+    layout.totalSize = 4;
+    layout.cAlignment = 1;
+    for (const auto* channel : {"r", "g", "b", "a"}) {
+        const auto index = layout.fields.size();
+        layout.fieldIndex.emplace(channel, index);
+        layout.fields.push_back({channel, ThavaType::INT, "", static_cast<int32_t>(index), 1});
+    }
+    addCAttachRecord(std::move(layout), span);
+}
+
 inline CAttachType parseCAttachType(const std::string& name, bool result, SourceSpan span, bool colors,
                                   const std::set<std::string>* records = nullptr) {
-    if (name == "rgba8" && !result && colors) return {ThavaType::INT, 32, false, true};
+    if (name == "rgba8" && !result && colors) {
+        addCAttachColorRecord(span);
+        return {ThavaType::CUSTOM, 0, false, "Color"};
+    }
     if (name == "vector2f" && result && colors) {
         StructInfo vector;
         vector.name = "Vector2";
@@ -67,10 +83,10 @@ inline CAttachType parseCAttachType(const std::string& name, bool result, Source
         vector.fields = {{"x", ThavaType::FLOAT, "", 0, 4}, {"y", ThavaType::FLOAT, "", 4, 4}};
         vector.fieldIndex = {{"x", 0}, {"y", 1}};
         addCAttachRecord(std::move(vector), span);
-        return {ThavaType::CUSTOM, 0, false, false, "Vector2"};
+        return {ThavaType::CUSTOM, 0, false, "Vector2"};
     }
     if (records && name.rfind("record:", 0) == 0 && records->count(name.substr(7)))
-        return {ThavaType::CUSTOM, 0, false, false, name.substr(7)};
+        return {ThavaType::CUSTOM, 0, false, name.substr(7)};
     if (name == "void" && result) return {ThavaType::VOID};
     if (name == "str" && !result) return {ThavaType::STRING};
     if (name == "ptr") return {ThavaType::INT, 64};
@@ -186,6 +202,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             const auto key = cAttachImportKey(input.path, name);
             if (g_cMetadataFunctions.count(key) || g_cMetadataConstants.count(key) || g_cMetadataColors.count(key))
                 error("duplicate C import " + name + ".");
+            if (keyword == "color") addCAttachColorRecord(input.span);
             (keyword == "color" ? g_cMetadataColors : g_cMetadataConstants).emplace(key, std::to_string(number));
             ++count;
             continue;

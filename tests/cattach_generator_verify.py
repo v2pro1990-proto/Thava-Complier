@@ -56,7 +56,7 @@ def verify(generator, dll, target):
         generate("--all-exports", "--skip-unsupported", error="no supported functions remain")
         generate("--skip-unsupported", error="--skip-unsupported requires --all-exports")
         header.write_text(
-            'struct Unsupported { double x, y; };\n'
+            'struct Unsupported { unsigned long long field : 40; };\n'
             'extern "C" int fixture_signed(int, ...);\n'
             'extern "C" Unsupported fixture_unsigned();\n'
             'extern "C" bool fixture_check(const void*, bool);\n',

@@ -3060,7 +3060,7 @@ public:
         return comparison ? ThavaType::BOOL : ThavaType::DECIMAL;
     }
 
-    ThavaType emitExprRaw(ASTNode* node, ThavaType expected) {
+    ThavaType emitExprRaw(ASTNode* node, ThavaType expected, bool temporaryCRecord = false) {
         if (auto literal = dynamic_cast<DecimalParseNode*>(node))
             return emitDecimalOperation(THAVA_DECIMAL_PARSE, literal->text.get());
         if (auto minus = dynamic_cast<UnaryMinusNode*>(node); minus && minus->decimalArithmetic)
@@ -5190,9 +5190,14 @@ public:
                 argTypes.push_back(at);
             }
 
-            // 2. Allocate heap memory for struct via malloc
-            enc.mov_ri64(x86::RCX, sinfo.totalSize);
-            enc.call_iat_func("malloc");
+            // Direct by-value C arguments only need storage for the current call.
+            if (temporaryCRecord) {
+                const auto area = allocateCRecordTemp(sinfo.totalSize, sinst->span);
+                enc.lea_rm_rbp(x86::RAX, area);
+            } else {
+                enc.mov_ri64(x86::RCX, sinfo.totalSize);
+                enc.call_iat_func("malloc");
+            }
             currentFrameOffset -= 8;
             if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
             int32_t ptrSlot = currentFrameOffset;
@@ -6318,8 +6323,10 @@ public:
             const int bytes = record.empty() ? 0 : g_cRecordLayouts.at(record).totalSize;
             const auto* inner = dynamic_cast<CCallNode*>(call.args[i].get());
             const bool directRecord = bytes && inner && inner->recordResult() == record;
+            const auto* constructor = dynamic_cast<StructInstantiateNode*>(call.args[i].get());
             const auto actual = directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
-                                               emitExpr(call.args[i].get(), expected);
+                bytes && constructor ? emitExprRaw(call.args[i].get(), expected, true) :
+                emitExpr(call.args[i].get(), expected);
             if (bytes && !directRecord && cRecordInRegister(bytes))
                 readCWord(RAX, RAX, 0, bytes);
             if (bytes && !cRecordInRegister(bytes)) {

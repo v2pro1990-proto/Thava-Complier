@@ -134,7 +134,6 @@ struct FunctionImport {
     std::string symbol;
     std::string record;
     bool explicitlySelected = false;
-    bool usesRecord = false;
     std::map<std::string, std::string> layouts{};
 };
 
@@ -226,14 +225,9 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     if (returned.empty())
         return reject("unsupported return type " + text(clang_getTypeSpelling(returnType)));
     std::string record = "fn " + name + " " + selected.symbol + " " + returned;
-    bool usesRecord = false;
     for (int i = 0; i < count; ++i) {
         const auto arg = clang_getCursorType(clang_Cursor_getArgument(cursor, i));
         auto encoding = abiType(arg, false);
-        if (encoding.empty() && output.allowColor && rgbaColor(arg)) {
-            encoding = "rgba8";
-            usesRecord = true;
-        }
         if (encoding.empty() && output.allowColor) encoding = abiRecord(arg, layouts);
         if (encoding.empty()) {
             return reject("unsupported parameter " + std::to_string(i + 1) +
@@ -243,7 +237,6 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     }
     if (!selected.record.empty() && selected.record != record) return reject("ambiguous declarations");
     selected.record = std::move(record);
-    selected.usesRecord = usesRecord;
     selected.layouts = std::move(layouts);
     return CXChildVisit_Continue;
 }
@@ -496,7 +489,6 @@ void generate(int argc, char** argv) {
     }
     if (result.functions.empty() && result.constants.empty() && colors.empty())
         throw std::runtime_error("no supported functions remain");
-    bool usesColors = !colors.empty();
     std::map<std::string, std::string> recordLayouts;
     for (const auto& [name, entry] : result.functions) {
         if (colors.count(name)) throw std::runtime_error(name + ": conflicts with a selected color");
@@ -505,7 +497,6 @@ void generate(int argc, char** argv) {
         if (verifyDll && !exports.count(entry.symbol))
             throw std::runtime_error(dllPath.string() + ": missing named export " + entry.symbol +
                                      (entry.symbol == name ? "" : " for " + name));
-        usesColors = usesColors || entry.usesRecord;
         for (const auto& [typeName, layout] : entry.layouts) {
             const auto [previous, fresh] = recordLayouts.emplace(typeName, layout);
             if (!fresh && previous->second != layout)
@@ -521,7 +512,7 @@ void generate(int argc, char** argv) {
         return layout.rfind("union ", 0) == 0 || layout.find(" array:") != std::string::npos ||
                layout.find(" bits:") != std::string::npos || layout.find(" record:") != std::string::npos;
     });
-    const int version = extended ? 5 : !recordLayouts.empty() ? 4 : usesColors ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

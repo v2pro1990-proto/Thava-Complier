@@ -17,6 +17,7 @@ def verify(compiler, metadata, dll):
         source.write_text(attach + """
 <Pair> point = Pair(3, 4.5)
 cons.out(abi.pair_total(point))
+cons.out(abi.pair_total(Pair(8, 0.25)))
 cons.out(abi.pair_total(abi.make_pair(1.25, -2.5)))
 <ByteValue> tiny = abi.make_byte(253)
 cons.out(abi.read_byte(tiny))
@@ -36,7 +37,7 @@ cons.out(first.width)
 cons.out(first.bias)
 cons.out(first.tag)
 """, encoding="utf-8")
-        expected = ["7.5", "-1.25", "253", "250", "4000000000", "11", "22",
+        expected = ["7.5", "8.25", "-1.25", "253", "250", "4000000000", "11", "22",
                     "-7", "true", "200", "42", "64.75", "12", "-9", "200"]
         build = [compiler, source, "--target", "win-x64", "--native"]
         for level in ("-O0", "-O3"):

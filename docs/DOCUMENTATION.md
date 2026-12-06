@@ -870,7 +870,10 @@ On Windows x64, `--color NAME` imports a constant Raylib `Color` macro. The gene
 ./cattach-meta win-x64 raylib.h ./raylib.dll raylib.thdmeta InitWindow BeginDrawing ClearBackground DrawText EndDrawing CloseWindow --color RAYWHITE --color BLACK -- -x c -std=c17
 ```
 
-After `@cattach "raylib.thdmeta"`, use `c.RAYWHITE` directly in `c.ClearBackground(c.RAYWHITE)` or `c.BLACK` as the last argument to `c.DrawText`. Imported Color constants are supported as direct C arguments.
+Raylib `Color` parameters use the same by-value record support as other C
+structs. With `@cattach "raylib.thdmeta" as "ray"`, use `ray.RAYWHITE`
+directly, assign it to a `<Color>` variable, or use `Color(24, 28, 38, 255)`.
+Previous sidecars with `rgba8` parameters also support these forms.
 
 Windows x64 supports passing and returning named C structs by value through
 version 4 or 5 metadata. The converter records the size, alignment, field types
