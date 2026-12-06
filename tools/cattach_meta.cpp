@@ -105,16 +105,19 @@ bool rgbaColor(CXType type) {
 struct FunctionImport {
     std::string symbol;
     std::string record;
+    bool explicitlySelected = false;
+    bool usesRecord = false;
 };
 
 struct ParseResult {
     std::map<std::string, FunctionImport> functions;
     std::map<std::string, std::string> constants;
     std::map<std::string, std::string> constantDeclarations;
+    std::map<std::string, std::string> skippedFunctions;
     std::string error;
     const std::set<std::string>* discoverExports = nullptr;
     bool allowColor = false;
-    bool usesRecords = false;
+    bool skipUnsupported = false;
 };
 
 CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
@@ -168,43 +171,48 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         }
         found = output.functions.emplace(name, FunctionImport{name, ""}).first;
     }
+    auto& selected = found->second;
+    if (output.skippedFunctions.count(name)) return CXChildVisit_Continue;
+    auto reject = [&](std::string reason) {
+        if (output.skipUnsupported && !selected.explicitlySelected) {
+            output.skippedFunctions.emplace(name, std::move(reason));
+            return CXChildVisit_Continue;
+        }
+        output.error = name + ": " + reason;
+        return CXChildVisit_Break;
+    };
 
     const auto type = clang_getCursorType(cursor);
     const auto convention = clang_getFunctionTypeCallingConv(type);
     const auto count = clang_Cursor_getNumArguments(cursor);
     const auto returnType = clang_getCursorResultType(cursor);
     auto returned = abiType(returnType, true);
-    if (returned.empty() && output.allowColor && vector2Result(returnType)) {
-        returned = "vector2f";
-        output.usesRecords = true;
-    }
+    if (returned.empty() && output.allowColor && vector2Result(returnType)) returned = "vector2f";
     if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
-        type.kind != CXType_FunctionProto || clang_Cursor_isVariadic(cursor) ||
-        count < 0 || count > 32 || returned.empty()) {
-        output.error = name + ": expected an external C-ABI function with a supported fixed signature";
-        return CXChildVisit_Break;
-    }
-    auto& selected = found->second;
+        type.kind != CXType_FunctionProto || count < 0 || count > 32)
+        return reject("expected an external C-ABI function with a supported fixed signature");
+    if (clang_Cursor_isVariadic(cursor))
+        return reject("expected an external C-ABI function with a supported fixed signature (variadic function)");
+    if (returned.empty())
+        return reject("unsupported return type " + text(clang_getTypeSpelling(returnType)));
     std::string record = "fn " + name + " " + selected.symbol + " " + returned;
+    bool usesRecord = returned == "vector2f";
     for (int i = 0; i < count; ++i) {
         const auto arg = clang_getCursorType(clang_Cursor_getArgument(cursor, i));
         auto encoding = abiType(arg, false);
         if (encoding.empty() && output.allowColor && rgbaColor(arg)) {
             encoding = "rgba8";
-            output.usesRecords = true;
+            usesRecord = true;
         }
         if (encoding.empty()) {
-            output.error = name + ": unsupported parameter " + std::to_string(i + 1) +
-                           " of type " + text(clang_getTypeSpelling(arg));
-            return CXChildVisit_Break;
+            return reject("unsupported parameter " + std::to_string(i + 1) +
+                          " of type " + text(clang_getTypeSpelling(arg)));
         }
         record += " " + encoding;
     }
-    if (!selected.record.empty() && selected.record != record) {
-        output.error = name + ": ambiguous declarations";
-        return CXChildVisit_Break;
-    }
+    if (!selected.record.empty() && selected.record != record) return reject("ambiguous declarations");
     selected.record = std::move(record);
+    selected.usesRecord = usesRecord;
     return CXChildVisit_Continue;
 }
 
@@ -370,7 +378,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION[=EXPORT]...] [--all-exports] [--constant NAME]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -396,6 +404,11 @@ void generate(int argc, char** argv) {
             allExports = true;
             continue;
         }
+        if (std::string(argv[i]) == "--skip-unsupported") {
+            if (result.skipUnsupported) throw std::runtime_error("duplicate --skip-unsupported option");
+            result.skipUnsupported = true;
+            continue;
+        }
         const bool constant = std::string(argv[i]) == "--constant";
         const bool color = std::string(argv[i]) == "--color";
         if (color && !result.allowColor) throw std::runtime_error("--color currently requires win-x64");
@@ -411,9 +424,11 @@ void generate(int argc, char** argv) {
         else if (constant) result.constants.emplace(name, "");
         else {
             if (!identifier(symbol)) throw std::runtime_error("invalid export name for " + name + ": " + symbol);
-            result.functions.emplace(name, FunctionImport{symbol, ""});
+            result.functions.emplace(name, FunctionImport{symbol, "", true});
         }
     }
+    if (result.skipUnsupported && !allExports)
+        throw std::runtime_error("--skip-unsupported requires --all-exports");
     if (!allExports && result.functions.empty() && result.constants.empty() && colors.empty())
         throw std::runtime_error("select at least one function or constant");
     if (allExports && !verifyDll) throw std::runtime_error("--all-exports requires a local DLL");
@@ -443,6 +458,13 @@ void generate(int argc, char** argv) {
     if (!result.error.empty()) throw std::runtime_error(result.error);
     if (allExports && result.functions.empty())
         throw std::runtime_error("no DLL exports match external C declarations in the header");
+    for (const auto& [name, reason] : result.skippedFunctions) {
+        std::cerr << "cattach-meta: skipped " << name << ": " << reason << '\n';
+        result.functions.erase(name);
+    }
+    if (result.functions.empty() && result.constants.empty() && colors.empty())
+        throw std::runtime_error("no supported functions remain");
+    bool usesRecords = !colors.empty();
     for (const auto& [name, entry] : result.functions) {
         if (colors.count(name)) throw std::runtime_error(name + ": conflicts with a selected color");
         if (entry.record.empty())
@@ -450,12 +472,13 @@ void generate(int argc, char** argv) {
         if (verifyDll && !exports.count(entry.symbol))
             throw std::runtime_error(dllPath.string() + ": missing named export " + entry.symbol +
                                      (entry.symbol == name ? "" : " for " + name));
+        usesRecords = usesRecords || entry.usesRecord;
     }
     resolveMacroConstants(header, options, result);
     resolveColors(header, options, colors);
 
     std::ofstream file(output, std::ios::binary);
-    const int version = result.usesRecords || !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = usesRecords ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     for (const auto& [name, entry] : result.functions) file << entry.record << '\n';
@@ -463,6 +486,9 @@ void generate(int argc, char** argv) {
     for (const auto& [name, value] : colors) file << "color " << name << ' ' << value << '\n';
     file.close();
     if (!file) throw std::runtime_error("could not write " + output.string());
+    if (result.skipUnsupported)
+        std::cerr << "cattach-meta: imported " << result.functions.size() << " function(s), skipped "
+                  << result.skippedFunctions.size() << " unsupported function(s)\n";
 }
 
 } // namespace

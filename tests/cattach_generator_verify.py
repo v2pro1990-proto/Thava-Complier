@@ -16,13 +16,15 @@ def verify(generator, dll, target):
         header = work / "fixture.hpp"
         output = work / "fixture.thdmeta"
 
-        def generate(*options, library="./fixture.dll", error=None, selected_target=target):
+        def generate(*options, library="./fixture.dll", error=None, selected_target=target, report=()):
             result = run([generator, selected_target, header, library, output, *options],
                          work, check=error is None)
             if error is not None:
                 assert result.returncode != 0 and error in result.stderr, result
                 assert not output.exists(), result
                 return []
+            for line in report:
+                assert line in result.stderr, result
             records = output.read_text(encoding="utf-8").splitlines()
             output.unlink()
             return records
@@ -51,6 +53,23 @@ def verify(generator, dll, target):
 
         header.write_text('extern "C" int fixture_signed(int, ...);\n', encoding="utf-8")
         generate("--all-exports", error="fixture_signed: expected an external C-ABI function")
+        generate("--all-exports", "--skip-unsupported", error="no supported functions remain")
+        generate("--skip-unsupported", error="--skip-unsupported requires --all-exports")
+        header.write_text(
+            'struct Unsupported { double x, y; };\n'
+            'extern "C" int fixture_signed(int, ...);\n'
+            'extern "C" Unsupported fixture_unsigned();\n'
+            'extern "C" bool fixture_check(const void*, bool);\n',
+            encoding="utf-8",
+        )
+        partial = generate("--all-exports", "--skip-unsupported", report=(
+            "skipped fixture_signed:", "(variadic function)",
+            "skipped fixture_unsigned: unsupported return type Unsupported",
+            "imported 1 function(s), skipped 2 unsupported function(s)",
+        ))
+        assert partial == [*explicit[:3], "fn fixture_check fixture_check bool ptr bool"]
+        generate("--all-exports", "--skip-unsupported", "fixture_unsigned",
+                 error="fixture_unsigned: unsupported return type Unsupported")
         header.write_text('extern "C" int unknown(int);\n', encoding="utf-8")
         generate("--all-exports", error="no DLL exports match")
 

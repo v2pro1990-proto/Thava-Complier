@@ -829,6 +829,15 @@ With a local DLL, `--all-exports` selects functions whose external C declaration
 ./cattach-meta win-x64 vendor.h ./vendor.dll aliased.thdmeta vendor_add=Vendor_Add_v2
 ```
 
+To generate a usable subset from a large header, add `--skip-unsupported` to
+`--all-exports`. The generator lists each skipped matching export and its reason
+on standard error, then summarizes the result. Explicit function selections,
+constants, header errors and DLL verification errors still fail the command.
+
+```sh
+./cattach-meta win-x64 raylib.h ./raylib.dll raylib.thdmeta --all-exports --skip-unsupported --color RAYWHITE --color BLACK -- -x c -std=c17
+```
+
 ```thava
 @cattach "vendor.thdmeta"
 cons.out(c.vendor_add(20, 22))
