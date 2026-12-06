@@ -873,11 +873,21 @@ On Windows x64, `--color NAME` imports a constant Raylib `Color` macro. The gene
 After `@cattach "raylib.thdmeta"`, use `c.RAYWHITE` directly in `c.ClearBackground(c.RAYWHITE)` or `c.BLACK` as the last argument to `c.DrawText`. Imported Color constants are supported as direct C arguments.
 
 Windows x64 supports passing and returning named C structs by value through
-version 4 metadata. The converter records the size, alignment, field types and
-field offsets. Supported layouts are up to 64 bytes, with alignment up to
-16 bytes and scalar or pointer fields. Callbacks, bit fields, embedded arrays,
-embedded structs and unions require separate support. Previous sidecar versions
+version 4 or 5 metadata. The converter records the size, alignment, field types
+and field offsets. Version 5 adds named unions, embedded records, fixed arrays
+of scalar or pointer elements, and integer bit fields up to 32 bits. The layout
+limit is 64 bytes with alignment up to 16 bytes. Previous sidecar versions
 remain readable.
+
+Read a fixed array with a zero-based index such as `result.v[0]`. Indexes
+outside the array raise a runtime error. C fills arrays returned by the DLL,
+and default-constructed records start with zeroed array storage. Bit fields
+support direct assignment with `=`. For a C union, a positional constructor
+initializes its first member. Set the intended member explicitly before sending
+the union to a C API that expects a particular member.
+
+Callbacks, variadic functions, arrays of records, multidimensional arrays
+and flexible array members remain outside these metadata formats.
 
 For Raylib, call `ray.GetMousePosition()` to receive a `<Vector2>`, use
 `Vector2(3, 4)` to construct one, and pass the value to `math.Vector2Length()`.

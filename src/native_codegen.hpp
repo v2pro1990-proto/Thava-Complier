@@ -4746,6 +4746,29 @@ public:
         }
 
         if (auto idxNode = dynamic_cast<IndexNode*>(node)) {
+            if (const auto* field = idxNode->cArrayField) {
+                const auto* member = static_cast<MemberAccessNode*>(idxNode->base.get());
+                const auto saved = currentFrameOffset;
+                emitExpr(member->target.get());
+                const auto slot = allocateFrameSlot();
+                enc.mov_mr_rbp(slot, x86::RAX);
+                emitExpr(idxNode->indexExpr.get(), ThavaType::INT);
+                auto bad = enc.createLabel();
+                auto inside = enc.createLabel();
+                enc.cmp_ri(x86::RAX, 0);
+                enc.jl(bad);
+                enc.cmp_ri(x86::RAX, field->arrayCount);
+                enc.jl(inside);
+                enc.bindLabel(bad);
+                emitThrowCall(nullptr, nullptr, "C array index out of bounds.");
+                enc.bindLabel(inside);
+                enc.mov_ri64(x86::R10, field->cBytes);
+                enc.imul_rr(x86::RAX, x86::R10);
+                enc.mov_rm_rbp(x86::R10, slot);
+                enc.add_rr(x86::RAX, x86::R10);
+                currentFrameOffset = saved;
+                return readCField(*field);
+            }
             using namespace x86;
             using namespace native_multype;
             ThavaType baseT = emitExpr(idxNode->base.get());
@@ -5111,7 +5134,8 @@ public:
 
             bool emitted = false;
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
-                if (const auto* call = dynamic_cast<CCallNode*>(mem->target.get()); call && sinfo.cAlignment) {
+                if (const auto* call = dynamic_cast<CCallNode*>(mem->target.get());
+                    call && sinfo.cAlignment && fld.customType.empty()) {
                     if (const auto* info = call->metadata(); info && !info->result.recordName.empty()) {
                         emitCAttachCall(*call, *info, false);
                         if (cRecordInRegister(sinfo.totalSize)) {
@@ -5126,6 +5150,7 @@ public:
                 }
             }
             if (!emitted) emitExpr(mem->target.get());
+            if (sinfo.cAlignment) return readCField(fld);
             if (fld.type == ThavaType::DOUBLE) {
                 enc.movsd_rm(x86::XMM0, x86::RAX, fld.offset);
                 return ThavaType::DOUBLE;
@@ -5198,8 +5223,11 @@ public:
                     enc.movsd_mr(x86::RCX, f.offset, x86::XMM0);
                 } else {
                     enc.mov_rm_rbp(x86::RAX, argSlots[i]);
-                    if (f.type == ThavaType::INT && !f.cBytes) narrowIntReg(x86::RAX, f.customType);
-                    writeCWord(x86::RCX, f.offset, x86::RAX, f.cBytes);
+                    if (sinfo.cAlignment) writeCField(f);
+                    else {
+                        if (f.type == ThavaType::INT) narrowIntReg(x86::RAX, f.customType);
+                        enc.mov_mr(x86::RCX, f.offset, x86::RAX);
+                    }
                 }
             }
 
@@ -6186,6 +6214,76 @@ public:
         else enc.mov_mr(base, offset, value);
     }
 
+    ThavaType readCField(const StructFieldInfo& field) {
+        using namespace x86;
+        if (!field.customType.empty()) {
+            if (field.offset) enc.add_ri(RAX, field.offset);
+        } else if (field.type == ThavaType::FLOAT) {
+            enc.movss_rm(XMM0, RAX, field.offset);
+            enc.cvtss2sd(XMM0, XMM0);
+        } else if (field.type == ThavaType::DOUBLE) {
+            enc.movsd_rm(XMM0, RAX, field.offset);
+        } else if (field.bitWidth) {
+            enc.mov_rr(R11, RAX);
+            enc.xor_r32(RAX, RAX);
+            const int bytes = (field.bitOffset + field.bitWidth + 7) / 8;
+            for (int i = 0; i < bytes; ++i) {
+                enc.movzx_rm8(R10, R11, field.offset + i);
+                if (i) enc.shl_ri(R10, static_cast<uint8_t>(8 * i));
+                enc.or_rr(RAX, R10);
+            }
+            enc.shl_ri(RAX, static_cast<uint8_t>(64 - field.bitWidth - field.bitOffset));
+            if (field.cSigned) enc.sar_ri(RAX, static_cast<uint8_t>(64 - field.bitWidth));
+            else enc.shr_ri(RAX, static_cast<uint8_t>(64 - field.bitWidth));
+        } else {
+            readCWord(RAX, RAX, field.offset, field.cBytes, field.cSigned);
+        }
+        return field.type;
+    }
+
+    void copyCRecord(int bytes) {
+        using namespace x86;
+        int offset = 0;
+        for (int width : {8, 4, 2, 1}) {
+            for (; bytes - offset >= width; offset += width) {
+                readCWord(R10, RAX, offset, width);
+                writeCWord(R11, offset, R10, width);
+            }
+        }
+    }
+
+    // The destination is in RCX and the source value or address is in RAX.
+    void writeCField(const StructFieldInfo& field) {
+        using namespace x86;
+        if (!field.customType.empty()) {
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                pe.addImport("msvcrt.dll", "memmove");
+                enc.mov_rr(RDX, RAX);
+                if (field.offset) enc.add_ri(RCX, field.offset);
+                enc.mov_ri64(R8, field.cBytes);
+                enc.call_iat_func("memmove");
+            }
+        } else if (field.bitWidth) {
+            const int end = field.bitOffset + field.bitWidth;
+            for (int first = field.bitOffset, byte = 0; first < end; ++byte) {
+                const int within = first % 8;
+                const int width = std::min(end - first, 8 - within);
+                const int mask = ((1 << width) - 1) << within;
+                enc.mov_rr(R10, RAX);
+                if (first > field.bitOffset) enc.shr_ri(R10, static_cast<uint8_t>(first - field.bitOffset));
+                if (within) enc.shl_ri(R10, static_cast<uint8_t>(within));
+                enc.and_ri(R10, mask);
+                enc.movzx_rm8(RDX, RCX, field.offset + byte);
+                enc.and_ri(RDX, 255 ^ mask);
+                enc.or_rr(R10, RDX);
+                enc.mov_mr8(RCX, field.offset + byte, R10);
+                first += width;
+            }
+        } else {
+            writeCWord(RCX, field.offset, RAX, field.cBytes);
+        }
+    }
+
     int allocateCRecordTemp(int size, SourceSpan span) {
         currentFrameOffset = (currentFrameOffset - size) & ~15;
         if (currentFrameOffset < -1984)
@@ -6227,13 +6325,7 @@ public:
             if (bytes && !cRecordInRegister(bytes)) {
                 const auto area = allocateCRecordTemp(bytes, call.span);
                 enc.lea_rm_rbp(R11, area);
-                int offset = 0;
-                for (int width : {8, 4, 2, 1}) {
-                    for (; bytes - offset >= width; offset += width) {
-                        readCWord(R10, RAX, offset, width);
-                        writeCWord(R11, offset, R10, width);
-                    }
-                }
+                copyCRecord(bytes);
                 enc.mov_rr(RAX, R11);
             }
             const auto slot = allocateFrameSlot();
@@ -7071,6 +7163,8 @@ public:
                     enc.divsd_rr(x86::XMM1, x86::XMM0);
                     enc.movsd_mr(x86::RCX, fld.offset, x86::XMM1);
                 }
+            } else if (fld.bitWidth || (sinfo.cAlignment && !fld.customType.empty())) {
+                writeCField(fld);
             } else if (fld.cBytes) {
                 if (massign->op != "=") {
                     readCWord(x86::RDX, x86::RCX, fld.offset, fld.cBytes, fld.cSigned);

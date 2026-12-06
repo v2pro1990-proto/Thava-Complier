@@ -1,6 +1,7 @@
 #include <clang-c/Index.h>
 #include "cattach_pe.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -64,25 +65,45 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) 
     if (type.kind != CXType_Record || !clang_isPODType(type)) return "";
     const auto record = clang_getTypeDeclaration(type);
     const auto name = text(clang_getCursorSpelling(record));
-    if (clang_getCursorKind(record) != CXCursor_StructDecl || !identifier(name)) return "";
+    const auto kind = clang_getCursorKind(record);
+    if ((kind != CXCursor_StructDecl && kind != CXCursor_UnionDecl) || !identifier(name)) return "";
     const auto size = clang_Type_getSizeOf(type);
     const auto align = clang_Type_getAlignOf(type);
     if (size <= 0 || size > 64 || align <= 0 || align > 16) return "";
-    std::string fields;
+    struct Fields {
+        std::string text;
+        std::map<std::string, std::string>& layouts;
+    } fields{"", layouts};
     const auto invalid = clang_visitChildren(record, [](CXCursor field, CXCursor, CXClientData data) {
         if (clang_getCursorKind(field) != CXCursor_FieldDecl) return CXChildVisit_Continue;
         const auto fieldName = text(clang_getCursorSpelling(field));
-        const auto encoding = abiType(clang_getCursorType(field), true);
+        auto& result = *static_cast<Fields*>(data);
+        const auto type = clang_getCanonicalType(clang_getCursorType(field));
+        auto encoding = abiType(type, true);
         const auto offset = clang_Cursor_getOffsetOfField(field);
-        if (!identifier(fieldName) || encoding.empty() || clang_Cursor_isBitField(field) ||
-            offset < 0 || offset % 8) return CXChildVisit_Break;
-        *static_cast<std::string*>(data) += " " + fieldName + " " + encoding +
-                                           " " + std::to_string(offset / 8);
+        const bool bitField = clang_Cursor_isBitField(field);
+        if (bitField && fieldName.empty()) return CXChildVisit_Continue;
+        if (!identifier(fieldName) || offset < 0 || (!bitField && offset % 8)) return CXChildVisit_Break;
+        if (bitField) {
+            const int width = clang_getFieldDeclBitWidth(field);
+            if (width <= 0 || width > 32 || encoding.empty() ||
+                (encoding[0] != 'i' && encoding[0] != 'u' && encoding != "bool")) return CXChildVisit_Break;
+            encoding = "bits:" + encoding + ":" + std::to_string(width);
+        } else if (type.kind == CXType_ConstantArray) {
+            const auto count = clang_getArraySize(type);
+            const auto element = abiType(clang_getArrayElementType(type), true);
+            if (count <= 0 || count > 64 || element.empty()) return CXChildVisit_Break;
+            encoding = "array:" + element + ":" + std::to_string(count);
+        } else if (encoding.empty()) {
+            encoding = abiRecord(type, result.layouts);
+        }
+        if (encoding.empty()) return CXChildVisit_Break;
+        result.text += " " + fieldName + " " + encoding + " " + std::to_string(bitField ? offset : offset / 8);
         return CXChildVisit_Continue;
     }, &fields);
-    if (invalid || fields.empty()) return "";
-    const auto layout = "record " + name + " " + std::to_string(size) + " " +
-                        std::to_string(align) + fields;
+    if (invalid || fields.text.empty()) return "";
+    const auto layout = std::string(kind == CXCursor_UnionDecl ? "union " : "record ") + name + " " +
+                        std::to_string(size) + " " + std::to_string(align) + fields.text;
     const auto [previous, fresh] = layouts.emplace(name, layout);
     if (!fresh && previous->second != layout) return "";
     return "record:" + name;
@@ -495,10 +516,25 @@ void generate(int argc, char** argv) {
     resolveColors(header, options, colors);
 
     std::ofstream file(output, std::ios::binary);
-    const int version = !recordLayouts.empty() ? 4 : usesColors ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool extended = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& entry) {
+        const auto& layout = entry.second;
+        return layout.rfind("union ", 0) == 0 || layout.find(" array:") != std::string::npos ||
+               layout.find(" bits:") != std::string::npos || layout.find(" record:") != std::string::npos;
+    });
+    const int version = extended ? 5 : !recordLayouts.empty() ? 4 : usesColors ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
-    for (const auto& [name, layout] : recordLayouts) file << layout << '\n';
+    std::set<std::string> written;
+    auto writeLayout = [&](const auto& emit, const std::string& name) -> void {
+        if (!written.insert(name).second) return;
+        const auto& layout = recordLayouts.at(name);
+        std::istringstream fields(layout);
+        std::string token;
+        while (fields >> token)
+            if (token.rfind("record:", 0) == 0) emit(emit, token.substr(7));
+        file << layout << '\n';
+    };
+    for (const auto& [name, layout] : recordLayouts) writeLayout(writeLayout, name);
     for (const auto& [name, entry] : result.functions) file << entry.record << '\n';
     for (const auto& [name, value] : result.constants) file << "const " << name << ' ' << value << '\n';
     for (const auto& [name, value] : colors) file << "color " << name << ' ' << value << '\n';

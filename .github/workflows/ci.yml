@@ -44,6 +44,8 @@ jobs:
         run: |
           gcc -std=c17 -Wall -Wextra -Werror -shared tests/cattach_record_fixture.c -o record_fixture.dll
           python tests/cattach_record_verify.py ./thavac.exe tests/cattach_record_fixture.thdmeta ./record_fixture.dll
+          gcc -std=c17 -Wall -Wextra -Werror -shared tests/cattach_layout_fixture.c -o layout_fixture.dll
+          python tests/cattach_layout_verify.py ./thavac.exe tests/cattach_layout_fixture.thdmeta ./layout_fixture.dll
 
       - name: Set up MSVC for i686
         uses: ilammy/msvc-dev-cmd@v1

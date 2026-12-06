@@ -206,6 +206,9 @@ struct StructFieldInfo {
     int32_t offset = 0;
     int cBytes = 0;
     bool cSigned = false;
+    int arrayCount = 0;
+    int bitWidth = 0;
+    int bitOffset = 0;
 };
 
 struct StructInfo {
@@ -214,6 +217,7 @@ struct StructInfo {
     std::unordered_map<std::string, size_t> fieldIndex;
     int32_t totalSize = 0;
     int cAlignment = 0;
+    bool cUnion = false;
 };
 inline std::unordered_map<std::string, StructInfo> g_structs;
 
@@ -2786,6 +2790,7 @@ public:
     ASTPtr indexExpr;
     bool unionPayload = false;
     ThavaType singletonType = ThavaType::UNKNOWN;
+    const StructFieldInfo* cArrayField = nullptr;
 
     IndexNode(ASTPtr b, ASTPtr i) : base(std::move(b)), indexExpr(std::move(i)) {}
 
@@ -2798,7 +2803,7 @@ public:
         return "_thava_index(" + base->generateCode() + ", " + indexExpr->generateCode() + ")";
     }
 
-    ThavaType getType(std::shared_ptr<Environment>) override { return singletonType; }
+    ThavaType getType(std::shared_ptr<Environment>) override { return cArrayField ? cArrayField->type : singletonType; }
 };
 
 class UnionTypeTestNode : public ASTNode {
@@ -4349,6 +4354,13 @@ inline void enforceAccess(const std::string& targetClass, const std::string& mem
     }
 }
 
+inline const StructFieldInfo* cRecordField(const std::string& type, const std::string& field) {
+    const auto layout = g_cRecordLayouts.find(type);
+    if (layout == g_cRecordLayouts.end()) return nullptr;
+    const auto index = layout->second.fieldIndex.find(field);
+    return index == layout->second.fieldIndex.end() ? nullptr : &layout->second.fields[index->second];
+}
+
 // Element type of a list/tuple literal or of a list variable, as known by the
 // type checker (defined further down, after the AST nodes it inspects).
 static ThavaType inferCollectionElemType(ASTNode* expr, std::shared_ptr<Environment> env);
@@ -4383,13 +4395,20 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         if (auto* constructor = dynamic_cast<StructInstantiateNode*>(expr)) {
             const auto layout = g_cRecordLayouts.find(constructor->structName);
             if (layout != g_cRecordLayouts.end()) {
-                if (constructor->args.size() > layout->second.fields.size())
+                const auto maxArgs = layout->second.cUnion ? size_t{1} : layout->second.fields.size();
+                if (constructor->args.size() > maxArgs)
                     diag::fail("Too many fields for C record <" + constructor->structName + ">.", expr->span);
                 for (size_t i = 0; i < constructor->args.size(); ++i) {
                     auto* arg = constructor->args[i].get();
                     checkExpr(arg, env, currentClassName, currentBaseClassName);
                     const auto actual = arg->getType(env);
-                    const auto expected = layout->second.fields[i].type;
+                    const auto& field = layout->second.fields[i];
+                    const auto expected = field.type;
+                    if (field.arrayCount)
+                        diag::fail("C array fields are initialized by the C API or default to zero.", arg->span);
+                    if (expected == ThavaType::CUSTOM &&
+                        resolveTargetClass(arg, env, currentClassName, currentBaseClassName) != field.customType)
+                        diag::fail("Expected C record <" + field.customType + ">.", arg->span);
                     const bool real = expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE;
                     if (actual != expected && !(real && (actual == ThavaType::INT || actual == ThavaType::FLOAT ||
                                                          actual == ThavaType::DOUBLE)))
@@ -4498,6 +4517,11 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     if (auto mem = dynamic_cast<MemberAccessNode*>(expr)) {
         checkExpr(mem->target.get(), env, currentClassName, currentBaseClassName);
         std::string targetClass = resolveTargetClass(mem->target.get(), env, currentClassName, currentBaseClassName);
+        if (g_cRecordLayouts.count(targetClass)) {
+            const auto* field = cRecordField(targetClass, mem->memberName);
+            if (!field) diag::fail("C record <" + targetClass + "> has no member '" + mem->memberName + "'.", expr->span);
+            if (field->arrayCount) diag::fail("Use an index to read a C array field.", expr->span);
+        }
         enforceAccess(targetClass, mem->memberName, false, mem->line, currentClassName);
     }
     else if (auto ma = dynamic_cast<MemberAssignNode*>(expr)) {
@@ -4505,6 +4529,18 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         checkExpr(ma->target.get(), env, currentClassName, currentBaseClassName);
         checkExpr(ma->expr.get(), env, currentClassName, currentBaseClassName);
         std::string targetClass = resolveTargetClass(ma->target.get(), env, currentClassName, currentBaseClassName);
+        if (const auto* field = cRecordField(targetClass, ma->memberName)) {
+            if (field->arrayCount) diag::fail("C array fields are read-only.", expr->span);
+            if (field->type == ThavaType::CUSTOM &&
+                (ma->op != "=" || resolveTargetClass(ma->expr.get(), env, currentClassName, currentBaseClassName) != field->customType))
+                diag::fail("Expected C record <" + field->customType + ">.", ma->expr->span);
+            if (field->bitWidth && ma->op != "=") diag::fail("Use '=' to assign a C bit field.", expr->span);
+            const auto actual = ma->expr->getType(env);
+            const bool real = field->type == ThavaType::FLOAT || field->type == ThavaType::DOUBLE;
+            if (actual != field->type && !(real && (actual == ThavaType::INT ||
+                    actual == ThavaType::FLOAT || actual == ThavaType::DOUBLE)))
+                diag::fail("Incompatible value for C record field '" + field->name + "'.", ma->expr->span);
+        }
         enforceAccess(targetClass, ma->memberName, false, ma->line, currentClassName);
     }
     else if (auto mc = dynamic_cast<MethodCallNode*>(expr)) {
@@ -4544,6 +4580,17 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         checkExpr(c->expr.get(), env, currentClassName, currentBaseClassName);
     }
     else if (auto idx = dynamic_cast<IndexNode*>(expr)) {
+        if (auto* member = dynamic_cast<MemberAccessNode*>(idx->base.get())) {
+            const auto target = resolveTargetClass(member->target.get(), env, currentClassName, currentBaseClassName);
+            if (const auto* field = cRecordField(target, member->memberName); field && field->arrayCount) {
+                checkExpr(member->target.get(), env, currentClassName, currentBaseClassName);
+                checkExpr(idx->indexExpr.get(), env, currentClassName, currentBaseClassName);
+                if (idx->indexExpr->getType(env) != ThavaType::INT)
+                    diag::fail("C array index must be an integer.", idx->indexExpr->span);
+                idx->cArrayField = field;
+                return;
+            }
+        }
         checkExpr(idx->base.get(), env, currentClassName, currentBaseClassName, idx->unionPayload);
         checkExpr(idx->indexExpr.get(), env, currentClassName, currentBaseClassName);
     }
@@ -7977,6 +8024,7 @@ int main(int argc, char* argv[]) {
             for (const auto& field : layout.fields) {
                 members.fieldAccess[field.name] = AccessModifier::PUBLIC;
                 members.fieldTypes[field.name] = field.type;
+                if (!field.customType.empty()) members.fieldCustomTypes[field.name] = field.customType;
             }
             g_structs.emplace(name, layout);
             g_classInfo.emplace(name, std::move(members));
