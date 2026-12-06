@@ -36,6 +36,9 @@ jobs:
       - name: Verify global writes
         run: python tests/gw_verify.py ./thavac.exe
 
+      - name: Verify attachment namespaces
+        run: python tests/attachment_namespace_verify.py ./thavac.exe win-x64
+
       - name: Set up MSVC for i686
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -122,6 +125,9 @@ jobs:
 
       - name: Verify global writes on ELF and AArch64
         run: python3 tests/gw_verify.py ./thavac-linux-x64
+
+      - name: Verify attachment namespaces
+        run: python3 tests/attachment_namespace_verify.py ./thavac-linux-x64 linux-x64
 
       - name: Upload Linux x86-64 artifact
         uses: actions/upload-artifact@v4
