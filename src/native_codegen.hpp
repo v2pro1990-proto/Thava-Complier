@@ -5083,21 +5083,6 @@ public:
 
         // --- MemberAccessNode (Read struct/class field: obj.field) ---
         if (auto mem = dynamic_cast<MemberAccessNode*>(node)) {
-            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
-                if (auto* call = dynamic_cast<CCallNode*>(mem->target.get()); call && call->returnsVector2()) {
-                    if (mem->memberName != "x" && mem->memberName != "y")
-                        diag::fail("Vector2 has no member '" + mem->memberName + "'.", mem->span);
-                    emitCAttachCall(*call, *call->metadata(), false);
-                    if (mem->memberName == "y") enc.shr_ri(x86::RAX, 32);
-                    const auto saved = currentFrameOffset;
-                    const auto slot = allocateFrameSlot();
-                    enc.mov_mr_rbp(slot, x86::RAX);
-                    enc.movss_rm(x86::XMM0, x86::RBP, slot);
-                    enc.cvtss2sd(x86::XMM0, x86::XMM0);
-                    currentFrameOffset = saved;
-                    return ThavaType::FLOAT;
-                }
-            }
             std::string structName = structNameOfTarget(mem->target.get());
 
             auto sit = g_structs.find(structName);
@@ -5124,7 +5109,23 @@ public:
             }
             const auto& fld = sinfo.fields[fit->second];
 
-            emitExpr(mem->target.get());
+            bool emitted = false;
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                if (const auto* call = dynamic_cast<CCallNode*>(mem->target.get()); call && sinfo.cAlignment) {
+                    if (const auto* info = call->metadata(); info && !info->result.recordName.empty()) {
+                        emitCAttachCall(*call, *info, false);
+                        if (cRecordInRegister(sinfo.totalSize)) {
+                            const auto saved = currentFrameOffset;
+                            const auto slot = allocateFrameSlot();
+                            enc.mov_mr_rbp(slot, x86::RAX);
+                            enc.lea_rm_rbp(x86::RAX, slot);
+                            currentFrameOffset = saved;
+                        }
+                        emitted = true;
+                    }
+                }
+            }
+            if (!emitted) emitExpr(mem->target.get());
             if (fld.type == ThavaType::DOUBLE) {
                 enc.movsd_rm(x86::XMM0, x86::RAX, fld.offset);
                 return ThavaType::DOUBLE;
@@ -5133,7 +5134,7 @@ public:
                 enc.cvtss2sd(x86::XMM0, x86::XMM0);
                 return ThavaType::FLOAT;
             } else {
-                enc.mov_rm(x86::RAX, x86::RAX, fld.offset);
+                readCWord(x86::RAX, x86::RAX, fld.offset, fld.cBytes, fld.cSigned);
                 return fld.type;
             }
         }
@@ -5183,18 +5184,22 @@ public:
                 const auto& f = sinfo.fields[i];
                 enc.mov_rm_rbp(x86::RCX, ptrSlot);
                 if (f.type == ThavaType::FLOAT) {
-                    enc.movsd_rm_rbp(x86::XMM0, argSlots[i]);
-                    if (argTypes[i] == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    if (argTypes[i] == ThavaType::INT) {
+                        enc.mov_rm_rbp(x86::RAX, argSlots[i]);
+                        enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    } else enc.movsd_rm_rbp(x86::XMM0, argSlots[i]);
                     enc.cvtsd2ss(x86::XMM0, x86::XMM0);
                     enc.movss_mr(x86::RCX, f.offset, x86::XMM0);
                 } else if (f.type == ThavaType::DOUBLE) {
-                    enc.movsd_rm_rbp(x86::XMM0, argSlots[i]);
-                    if (argTypes[i] == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    if (argTypes[i] == ThavaType::INT) {
+                        enc.mov_rm_rbp(x86::RAX, argSlots[i]);
+                        enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    } else enc.movsd_rm_rbp(x86::XMM0, argSlots[i]);
                     enc.movsd_mr(x86::RCX, f.offset, x86::XMM0);
                 } else {
                     enc.mov_rm_rbp(x86::RAX, argSlots[i]);
-                    if (f.type == ThavaType::INT) narrowIntReg(x86::RAX, f.customType);
-                    enc.mov_mr(x86::RCX, f.offset, x86::RAX);
+                    if (f.type == ThavaType::INT && !f.cBytes) narrowIntReg(x86::RAX, f.customType);
+                    writeCWord(x86::RCX, f.offset, x86::RAX, f.cBytes);
                 }
             }
 
@@ -6156,17 +6161,85 @@ public:
 
     std::set<std::pair<std::string, std::string>> qualifiedPEImports;
 
+    static bool cRecordInRegister(int size) {
+        return size == 1 || size == 2 || size == 4 || size == 8;
+    }
+
+    void readCWord(x86::Reg out, x86::Reg base, int offset, int bytes, bool sign = false) {
+        if (bytes == 1) enc.movzx_rm8(out, base, offset);
+        else if (bytes == 2) enc.movzx_rm16(out, base, offset);
+        else if (bytes == 4) {
+            if (sign) enc.movsxd_rm(out, base, offset);
+            else enc.mov_rm32(out, base, offset);
+        } else enc.mov_rm(out, base, offset);
+        if (sign && (bytes == 1 || bytes == 2)) {
+            const auto shift = static_cast<uint8_t>(64 - 8 * bytes);
+            enc.shl_ri(out, shift);
+            enc.sar_ri(out, shift);
+        }
+    }
+
+    void writeCWord(x86::Reg base, int offset, x86::Reg value, int bytes) {
+        if (bytes == 1) enc.mov_mr8(base, offset, value);
+        else if (bytes == 2) enc.mov_mr16(base, offset, value);
+        else if (bytes == 4) enc.mov_mr32(base, offset, value);
+        else enc.mov_mr(base, offset, value);
+    }
+
+    int allocateCRecordTemp(int size, SourceSpan span) {
+        currentFrameOffset = (currentFrameOffset - size) & ~15;
+        if (currentFrameOffset < -1984)
+            diag::fail("C record arguments exceed the available native frame space.", span);
+        maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+        return currentFrameOffset;
+    }
+
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
         using namespace x86;
         const auto saved = currentFrameOffset;
         std::vector<int32_t> slots;
         const auto fp = [](ThavaType t) { return t == ThavaType::FLOAT || t == ThavaType::DOUBLE; };
+        const auto& result = info.result;
+        const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
+        const bool indirectResult = resultSize && !cRecordInRegister(resultSize);
+        if (indirectResult) {
+            if (materialize) {
+                enc.mov_ri64(RCX, resultSize);
+                enc.call_iat_func("malloc");
+            } else {
+                const auto area = allocateCRecordTemp(resultSize, call.span);
+                enc.lea_rm_rbp(RAX, area);
+            }
+            const auto slot = allocateFrameSlot();
+            slots.push_back(slot);
+            enc.mov_mr_rbp(slot, RAX);
+        }
         for (size_t i = 0; i < call.args.size(); ++i) {
             const auto expected = info.params[i].type;
-            const auto actual = emitExpr(call.args[i].get(), expected);
-            currentFrameOffset -= 8;
-            maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
-            slots.push_back(currentFrameOffset);
+            const auto& record = info.params[i].recordName;
+            const int bytes = record.empty() ? 0 : g_cRecordLayouts.at(record).totalSize;
+            const auto* inner = dynamic_cast<CCallNode*>(call.args[i].get());
+            const bool directRecord = bytes && inner && inner->recordResult() == record;
+            const auto actual = directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
+                                               emitExpr(call.args[i].get(), expected);
+            if (bytes && !directRecord && cRecordInRegister(bytes))
+                readCWord(RAX, RAX, 0, bytes);
+            if (bytes && !cRecordInRegister(bytes)) {
+                const auto area = allocateCRecordTemp(bytes, call.span);
+                enc.lea_rm_rbp(R11, area);
+                int offset = 0;
+                for (int width : {8, 4, 2, 1}) {
+                    for (; bytes - offset >= width; offset += width) {
+                        readCWord(R10, RAX, offset, width);
+                        writeCWord(R11, offset, R10, width);
+                    }
+                }
+                enc.mov_rr(RAX, R11);
+            }
+            const auto slot = allocateFrameSlot();
+            if (slot < -1984)
+                diag::fail("C arguments exceed the available native frame space.", call.span);
+            slots.push_back(slot);
             if (fp(expected)) {
                 if (!fp(actual)) enc.cvtsi2sd(XMM0, RAX);
                 if (expected == ThavaType::FLOAT) {
@@ -6187,7 +6260,7 @@ public:
             if (i >= 4) {
                 enc.mov_rm_rbp(R10, slots[i]);
                 enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
-            } else if (fp(info.params[i].type)) {
+            } else if ((!indirectResult || i != 0) && fp(info.params[i - indirectResult].type)) {
                 enc.movsd_rm_rbp(simd[i], slots[i]);
             } else {
                 enc.mov_rm_rbp(gp[i], slots[i]);
@@ -6198,16 +6271,13 @@ public:
         enc.call_iat_func(info.dll + ":" + info.symbol);
         enc.add_ri32(RSP, frame);
         currentFrameOffset = saved;
-        const auto result = info.result;
-        if (result.vector2 && materialize) {
-            // Win64 returns this eight-byte aggregate in RAX. Store its bytes
-            // in the same representation as a Thava struct with two <fl> fields.
+        if (resultSize && !indirectResult && materialize) {
             const auto slot = allocateFrameSlot();
             enc.mov_mr_rbp(slot, RAX);
-            enc.mov_ri64(RCX, 8);
+            enc.mov_ri64(RCX, resultSize);
             enc.call_iat_func("malloc");
             enc.mov_rm_rbp(R10, slot);
-            enc.mov_mr(RAX, 0, R10);
+            writeCWord(RAX, 0, R10, resultSize);
             currentFrameOffset = saved;
         }
         if (result.bits > 0 && result.bits < 64) {
@@ -6664,8 +6734,10 @@ public:
         if (auto v = dynamic_cast<VarNode*>(n)) {
             VarInfo* vi = lookupVar(v->getName());
             if (vi) return vi->customType;
-            return "";
+            return globalEnv->getCustomType(v->getName());
         }
+        if (const auto* call = dynamic_cast<CCallNode*>(n)) return call->recordResult();
+        if (const auto* constructor = dynamic_cast<StructInstantiateNode*>(n)) return constructor->structName;
         if (dynamic_cast<LocVarNode*>(n)) return currentClassName;
         if (auto p = dynamic_cast<ParVarNode*>(n)) return p->baseClassName;
         if (auto m = dynamic_cast<MemberAccessNode*>(n)) {
@@ -6999,6 +7071,16 @@ public:
                     enc.divsd_rr(x86::XMM1, x86::XMM0);
                     enc.movsd_mr(x86::RCX, fld.offset, x86::XMM1);
                 }
+            } else if (fld.cBytes) {
+                if (massign->op != "=") {
+                    readCWord(x86::RDX, x86::RCX, fld.offset, fld.cBytes, fld.cSigned);
+                    if (massign->op == "+=") enc.add_rr(x86::RDX, x86::RAX);
+                    else if (massign->op == "-=") enc.sub_rr(x86::RDX, x86::RAX);
+                    else if (massign->op == "*=") enc.imul_rr(x86::RDX, x86::RAX);
+                    else diag::fail("Unsupported compound assignment on a C record field.", massign->span);
+                    enc.mov_rr(x86::RAX, x86::RDX);
+                }
+                writeCWord(x86::RCX, fld.offset, x86::RAX, fld.cBytes);
             } else {
                 if (massign->op == "=") {
                     if (fld.type == ThavaType::INT) narrowIntReg(x86::RAX, fld.customType);

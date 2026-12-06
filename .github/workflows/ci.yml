@@ -39,6 +39,12 @@ jobs:
       - name: Verify attachment namespaces
         run: python tests/attachment_namespace_verify.py ./thavac.exe win-x64
 
+      - name: Verify Win64 C struct ABI
+        shell: bash
+        run: |
+          gcc -std=c17 -Wall -Wextra -Werror -shared tests/cattach_record_fixture.c -o record_fixture.dll
+          python tests/cattach_record_verify.py ./thavac.exe tests/cattach_record_fixture.thdmeta ./record_fixture.dll
+
       - name: Set up MSVC for i686
         uses: ilammy/msvc-dev-cmd@v1
         with:

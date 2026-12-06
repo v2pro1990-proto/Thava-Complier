@@ -872,7 +872,19 @@ On Windows x64, `--color NAME` imports a constant Raylib `Color` macro. The gene
 
 After `@cattach "raylib.thdmeta"`, use `c.RAYWHITE` directly in `c.ClearBackground(c.RAYWHITE)` or `c.BLACK` as the last argument to `c.DrawText`. Imported Color constants are supported as direct C arguments.
 
-Windows x64 also supports a C `Vector2` result with exactly two `float` fields named `x` and `y`. Select a function such as `GetMousePosition` in the generator to import the matching Thava struct type. Use `<Vector2> position = c.GetMousePosition()` and read `position.x`, or access `c.GetMousePosition().x` directly. Passing `Vector2` into C functions and returning other record layouts still require further ABI support.
+Windows x64 supports passing and returning named C structs by value through
+version 4 metadata. The converter records the size, alignment, field types and
+field offsets. Supported layouts are up to 64 bytes, with alignment up to
+16 bytes and scalar or pointer fields. Callbacks, bit fields, embedded arrays,
+embedded structs and unions require separate support. Previous sidecar versions
+remain readable.
+
+For Raylib, call `ray.GetMousePosition()` to receive a `<Vector2>`, use
+`Vector2(3, 4)` to construct one, and pass the value to `math.Vector2Length()`.
+The converter uses the C struct tag as the Thava type name, so `Texture2D`
+from Raylib's header becomes `<Texture>`. Pass that value directly to
+`ray.DrawTexture()` and `ray.UnloadTexture()`. Pointer fields expose numeric
+handles.
 
 To call external C libraries or C++ headers, attach the header and declare signatures with `cfunc`:
 ```thava

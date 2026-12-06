@@ -6,7 +6,7 @@ struct CAttachType {
     int bits = 0;
     bool signedInteger = false;
     bool rgba = false;
-    bool vector2 = false;
+    std::string recordName{};
 };
 
 struct CAttachFunction {
@@ -25,14 +25,10 @@ inline std::vector<CAttachFile> g_cMetadataFiles;
 inline std::map<std::string, CAttachFunction> g_cMetadataFunctions;
 inline std::map<std::string, std::string> g_cMetadataConstants;
 inline std::map<std::string, std::string> g_cMetadataColors;
+inline std::map<std::string, StructInfo> g_cRecordLayouts;
 
 inline std::string cAttachImportKey(const std::filesystem::path& file, const std::string& name) {
     return file.generic_string() + '\n' + name;
-}
-
-inline bool cAttachImportsVector2() {
-    return std::any_of(g_cMetadataFunctions.begin(), g_cMetadataFunctions.end(),
-                       [](const auto& entry) { return entry.second.result.vector2; });
 }
 
 inline bool cAttachIdentifier(const std::string& value) {
@@ -41,9 +37,38 @@ inline bool cAttachIdentifier(const std::string& value) {
         (value[0] < '0' || value[0] > '9');
 }
 
-inline CAttachType parseCAttachType(const std::string& name, bool result, SourceSpan span, bool colors) {
+inline void addCAttachRecord(StructInfo layout, SourceSpan span) {
+    const auto found = g_cRecordLayouts.find(layout.name);
+    if (found == g_cRecordLayouts.end()) {
+        g_cRecordLayouts.emplace(layout.name, layout);
+        return;
+    }
+    const auto& previous = found->second;
+    const auto sameField = [](const StructFieldInfo& a, const StructFieldInfo& b) {
+        return a.name == b.name && a.type == b.type && a.offset == b.offset &&
+               a.cBytes == b.cBytes && a.cSigned == b.cSigned;
+    };
+    if (previous.totalSize != layout.totalSize || previous.cAlignment != layout.cAlignment ||
+        !std::equal(previous.fields.begin(), previous.fields.end(),
+                    layout.fields.begin(), layout.fields.end(), sameField))
+        diag::fail("Conflicting C record layouts for '" + layout.name + "'.", span);
+}
+
+inline CAttachType parseCAttachType(const std::string& name, bool result, SourceSpan span, bool colors,
+                                  const std::set<std::string>* records = nullptr) {
     if (name == "rgba8" && !result && colors) return {ThavaType::INT, 32, false, true};
-    if (name == "vector2f" && result && colors) return {ThavaType::CUSTOM, 0, false, false, true};
+    if (name == "vector2f" && result && colors) {
+        StructInfo vector;
+        vector.name = "Vector2";
+        vector.totalSize = 8;
+        vector.cAlignment = 4;
+        vector.fields = {{"x", ThavaType::FLOAT, "", 0, 4}, {"y", ThavaType::FLOAT, "", 4, 4}};
+        vector.fieldIndex = {{"x", 0}, {"y", 1}};
+        addCAttachRecord(std::move(vector), span);
+        return {ThavaType::CUSTOM, 0, false, false, "Vector2"};
+    }
+    if (records && name.rfind("record:", 0) == 0 && records->count(name.substr(7)))
+        return {ThavaType::CUSTOM, 0, false, false, name.substr(7)};
     if (name == "void" && result) return {ThavaType::VOID};
     if (name == "str" && !result) return {ThavaType::STRING};
     if (name == "ptr") return {ThavaType::INT, 64};
@@ -66,10 +91,11 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool colors = line == "thava-c-abi 3";
+    const bool records = line == "thava-c-abi 4";
+    const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1, 2 or 3.");
-    if (colors && target != "win-x64") error("version 3 currently requires win-x64.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1, 2, 3 or 4.");
+    if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
         std::istringstream record(line);
@@ -86,10 +112,38 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         error("expected a DLL basename ending in .dll.");
 
     size_t count = 0;
+    std::set<std::string> declaredRecords;
     while (std::getline(file, line)) {
         std::istringstream record(line);
         std::string keyword, name, symbol, result;
         if (!(record >> keyword)) continue;
+        if (keyword == "record" && records) {
+            StructInfo layout;
+            if (!(record >> layout.name >> layout.totalSize >> layout.cAlignment) ||
+                !cAttachIdentifier(layout.name) || !declaredRecords.insert(layout.name).second ||
+                layout.totalSize <= 0 || layout.totalSize > 64 || layout.cAlignment <= 0 ||
+                layout.cAlignment > 16 || (layout.cAlignment & (layout.cAlignment - 1)) ||
+                layout.totalSize % layout.cAlignment)
+                error("invalid C record layout.");
+            std::string field, typeName;
+            int end = 0;
+            while (record >> field) {
+                int offset;
+                if (!(record >> typeName >> offset) || !cAttachIdentifier(field) ||
+                    !layout.fieldIndex.emplace(field, layout.fields.size()).second)
+                    error("invalid field in C record " + layout.name + ".");
+                const auto fieldType = parseCAttachType(typeName, true, input.span, false);
+                const auto bytes = fieldType.type == ThavaType::FLOAT ? 4 :
+                                   fieldType.type == ThavaType::DOUBLE ? 8 : fieldType.bits / 8;
+                if (bytes <= 0 || offset < end || offset > layout.totalSize - bytes)
+                    error("invalid field offset in C record " + layout.name + ".");
+                layout.fields.push_back({field, fieldType.type, "", offset, bytes, fieldType.signedInteger});
+                end = offset + bytes;
+            }
+            if (layout.fields.empty()) error("empty C record " + layout.name + ".");
+            addCAttachRecord(std::move(layout), input.span);
+            continue;
+        }
         if ((keyword == "const" && constants) || (keyword == "color" && colors)) {
             std::string value, extra;
             if (!(record >> name >> value) || !cAttachIdentifier(name) || (record >> extra))
@@ -111,11 +165,11 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         if (keyword != "fn" || !(record >> name >> symbol >> result) ||
             !cAttachIdentifier(name) || !cAttachIdentifier(symbol))
             error("invalid function record.");
-        CAttachFunction signature{dll, symbol, parseCAttachType(result, true, input.span, colors), {}};
+        CAttachFunction signature{dll, symbol, parseCAttachType(result, true, input.span, colors, &declaredRecords), {}};
         std::string param;
         while (record >> param) {
             if (signature.params.size() == 32) error("at most 32 parameters are supported.");
-            signature.params.push_back(parseCAttachType(param, false, input.span, colors));
+            signature.params.push_back(parseCAttachType(param, false, input.span, colors, &declaredRecords));
         }
         const auto key = cAttachImportKey(input.path, name);
         if (g_cMetadataConstants.count(key) || g_cMetadataColors.count(key) ||

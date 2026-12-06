@@ -204,6 +204,8 @@ struct StructFieldInfo {
     ThavaType type = ThavaType::UNKNOWN;
     std::string customType;
     int32_t offset = 0;
+    int cBytes = 0;
+    bool cSigned = false;
 };
 
 struct StructInfo {
@@ -211,6 +213,7 @@ struct StructInfo {
     std::vector<StructFieldInfo> fields;
     std::unordered_map<std::string, size_t> fieldIndex;
     int32_t totalSize = 0;
+    int cAlignment = 0;
 };
 inline std::unordered_map<std::string, StructInfo> g_structs;
 
@@ -2462,9 +2465,9 @@ public:
         return found == g_cMetadataFunctions.end() ? nullptr : &found->second;
     }
 
-    bool returnsVector2() const {
+    std::string recordResult() const {
         const auto* info = metadata();
-        return info && info->result.vector2;
+        return info ? info->result.recordName : std::string();
     }
 
     ThavaType getType(std::shared_ptr<Environment>) override {
@@ -4293,7 +4296,7 @@ inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environme
         return cls->className;
     }
     if (auto structure = dynamic_cast<StructInstantiateNode*>(target)) return structure->structName;
-    if (auto call = dynamic_cast<CCallNode*>(target); call && call->returnsVector2()) return "Vector2";
+    if (auto call = dynamic_cast<CCallNode*>(target)) return call->recordResult();
     if (auto call = dynamic_cast<CallNode*>(target); call && call->returnType == ThavaType::CUSTOM) {
         const auto imported = g_dlFunctions.find(call->name);
         if (imported != g_dlFunctions.end()) return imported->second.returnWidth;
@@ -4377,6 +4380,25 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     if (!g_cMetadataFiles.empty()) {
         if (const auto* color = dynamic_cast<CVarNode*>(expr))
             diag::fail("Use " + color->displayName + " directly as a C Color argument.", expr->span);
+        if (auto* constructor = dynamic_cast<StructInstantiateNode*>(expr)) {
+            const auto layout = g_cRecordLayouts.find(constructor->structName);
+            if (layout != g_cRecordLayouts.end()) {
+                if (constructor->args.size() > layout->second.fields.size())
+                    diag::fail("Too many fields for C record <" + constructor->structName + ">.", expr->span);
+                for (size_t i = 0; i < constructor->args.size(); ++i) {
+                    auto* arg = constructor->args[i].get();
+                    checkExpr(arg, env, currentClassName, currentBaseClassName);
+                    const auto actual = arg->getType(env);
+                    const auto expected = layout->second.fields[i].type;
+                    const bool real = expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE;
+                    if (actual != expected && !(real && (actual == ThavaType::INT || actual == ThavaType::FLOAT ||
+                                                         actual == ThavaType::DOUBLE)))
+                        diag::fail("Invalid initializer for C record field '" + layout->second.fields[i].name + "'.",
+                                   arg->span);
+                }
+                return;
+            }
+        }
         if (auto* call = dynamic_cast<CCallNode*>(expr)) {
             const auto* info = call->metadata();
             if (!info) diag::fail("No C metadata declaration for " + call->displayName + ".", expr->span);
@@ -4385,6 +4407,10 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
             for (size_t i = 0; i < call->args.size(); ++i) {
                 auto* arg = call->args[i].get();
                 checkExpr(arg, env, currentClassName, currentBaseClassName);
+                const auto& record = info->params[i].recordName;
+                if (!record.empty() && resolveTargetClass(arg, env, currentClassName, currentBaseClassName) != record)
+                    diag::fail("Invalid argument " + std::to_string(i + 1) + " for " + call->displayName +
+                               ". Expected C record <" + record + ">.", arg->span);
                 const auto actual = arg->getType(env);
                 const auto expected = info->params[i].type;
                 const bool actualReal = actual == ThavaType::FLOAT || actual == ThavaType::DOUBLE;
@@ -6266,8 +6292,8 @@ class Parser {
             exit(1);
         }
         std::string className = advance().lexeme;
-        if (className == "Vector2" && cAttachImportsVector2())
-            diag::fail("Vector2 is already declared by C metadata.", previous().span);
+        if (g_cRecordLayouts.count(className))
+            diag::fail(className + " is already declared by C metadata.", previous().span);
         g_classNames.insert(className);
 
         std::string baseClassName = "";
@@ -6463,8 +6489,8 @@ class Parser {
             exit(1);
         }
         std::string structName = advance().lexeme;
-        if (structName == "Vector2" && cAttachImportsVector2())
-            diag::fail("Vector2 is already declared by C metadata.", previous().span);
+        if (g_cRecordLayouts.count(structName))
+            diag::fail(structName + " is already declared by C metadata.", previous().span);
         g_classNames.insert(structName);
 
         if (!match(TokenType::LBRACE)) {
@@ -6554,8 +6580,8 @@ class Parser {
             exit(1);
         }
         std::string enumName = advance().lexeme;
-        if (enumName == "Vector2" && cAttachImportsVector2())
-            diag::fail("Vector2 is already declared by C metadata.", previous().span);
+        if (g_cRecordLayouts.count(enumName))
+            diag::fail(enumName + " is already declared by C metadata.", previous().span);
         g_classNames.insert(enumName);
 
         if (!match(TokenType::LBRACE)) {
@@ -7079,6 +7105,12 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
             exit(1);
         }
         if (varDecl->initExpr) {
+            const auto actualRecord = resolveTargetClass(varDecl->initExpr.get(), env, currentClassName, currentBaseClassName);
+            if (varDecl->varType == ThavaType::CUSTOM && !actualRecord.empty() &&
+                (g_cRecordLayouts.count(actualRecord) || g_cRecordLayouts.count(varDecl->customTypeName)) &&
+                actualRecord != varDecl->customTypeName)
+                diag::fail("Cannot initialize <" + varDecl->customTypeName + "> with <" + actualRecord + ">.",
+                           varDecl->initExpr->span);
             if (varDecl->varType == ThavaType::DECIMAL) coerceDecimal(varDecl->initExpr, env);
             ThavaType exprType = ThavaType::MULTYPE;
             if (varDecl->unionTypes.empty()) exprType = checkValueContext(varDecl->initExpr, varDecl->varType, env);
@@ -7128,6 +7160,13 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
             if (elemT != ThavaType::UNKNOWN) env->defineListElem(assign->name, elemT);
         }
         ThavaType varType = env->get(assign->name);
+        if (varType == ThavaType::CUSTOM) {
+            const auto expected = env->getCustomType(assign->name);
+            const auto actual = resolveTargetClass(assign->expr.get(), env, currentClassName, currentBaseClassName);
+            if (!actual.empty() && (g_cRecordLayouts.count(expected) || g_cRecordLayouts.count(actual)) &&
+                expected != actual)
+                diag::fail("Cannot assign <" + actual + "> to <" + expected + ">.", assign->expr->span);
+        }
         if (varType == ThavaType::DECIMAL) {
             if (assign->op != "=") {
                 auto op = assign->op.substr(0, assign->op.size() - 1);
@@ -7872,6 +7911,7 @@ int main(int argc, char* argv[]) {
     g_cMetadataFunctions.clear();
     g_cMetadataConstants.clear();
     g_cMetadataColors.clear();
+    g_cRecordLayouts.clear();
     g_isCFunc.clear();
     g_classNames.clear();
     g_enums.clear();
@@ -7931,19 +7971,15 @@ int main(int argc, char* argv[]) {
         explicitNative = true;
         const std::string target = isWinArm64Mode ? "win-arm64" : "win-x64";
         for (const auto& file : g_cMetadataFiles) loadCAttachMetadata(file, target);
-        if (cAttachImportsVector2()) {
-            StructInfo layout;
+        for (const auto& [name, layout] : g_cRecordLayouts) {
             ClassMemberInfo members;
-            layout.name = members.className = "Vector2";
-            layout.totalSize = 8;
-            for (const auto* field : {"x", "y"}) {
-                layout.fieldIndex.emplace(field, layout.fields.size());
-                layout.fields.push_back({field, ThavaType::FLOAT, "", field[0] == 'x' ? 0 : 4});
-                members.fieldAccess[field] = AccessModifier::PUBLIC;
-                members.fieldTypes[field] = ThavaType::FLOAT;
+            members.className = name;
+            for (const auto& field : layout.fields) {
+                members.fieldAccess[field.name] = AccessModifier::PUBLIC;
+                members.fieldTypes[field.name] = field.type;
             }
-            g_structs.emplace("Vector2", std::move(layout));
-            g_classInfo.emplace("Vector2", std::move(members));
+            g_structs.emplace(name, layout);
+            g_classInfo.emplace(name, std::move(members));
         }
     }
 

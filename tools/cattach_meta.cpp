@@ -59,26 +59,33 @@ std::string abiType(CXType type, bool result) {
 
 constexpr const char* colorFields[] = {"r", "g", "b", "a"};
 
-bool vector2Result(CXType type) {
+std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) {
     type = clang_getCanonicalType(type);
-    if (type.kind != CXType_Record || clang_Type_getSizeOf(type) != 8 ||
-        clang_Type_getAlignOf(type) != 4 || !clang_isPODType(type)) return false;
+    if (type.kind != CXType_Record || !clang_isPODType(type)) return "";
     const auto record = clang_getTypeDeclaration(type);
-    if (clang_getCursorKind(record) != CXCursor_StructDecl ||
-        text(clang_getCursorSpelling(record)) != "Vector2") return false;
-    unsigned fields = 0;
+    const auto name = text(clang_getCursorSpelling(record));
+    if (clang_getCursorKind(record) != CXCursor_StructDecl || !identifier(name)) return "";
+    const auto size = clang_Type_getSizeOf(type);
+    const auto align = clang_Type_getAlignOf(type);
+    if (size <= 0 || size > 64 || align <= 0 || align > 16) return "";
+    std::string fields;
     const auto invalid = clang_visitChildren(record, [](CXCursor field, CXCursor, CXClientData data) {
         if (clang_getCursorKind(field) != CXCursor_FieldDecl) return CXChildVisit_Continue;
-        auto& index = *static_cast<unsigned*>(data);
-        constexpr const char* names[] = {"x", "y"};
-        if (index >= 2 || text(clang_getCursorSpelling(field)) != names[index] ||
-            clang_Cursor_isBitField(field) || clang_Cursor_getOffsetOfField(field) != 32 * index ||
-            clang_getCanonicalType(clang_getCursorType(field)).kind != CXType_Float)
-            return CXChildVisit_Break;
-        ++index;
+        const auto fieldName = text(clang_getCursorSpelling(field));
+        const auto encoding = abiType(clang_getCursorType(field), true);
+        const auto offset = clang_Cursor_getOffsetOfField(field);
+        if (!identifier(fieldName) || encoding.empty() || clang_Cursor_isBitField(field) ||
+            offset < 0 || offset % 8) return CXChildVisit_Break;
+        *static_cast<std::string*>(data) += " " + fieldName + " " + encoding +
+                                           " " + std::to_string(offset / 8);
         return CXChildVisit_Continue;
     }, &fields);
-    return !invalid && fields == 2;
+    if (invalid || fields.empty()) return "";
+    const auto layout = "record " + name + " " + std::to_string(size) + " " +
+                        std::to_string(align) + fields;
+    const auto [previous, fresh] = layouts.emplace(name, layout);
+    if (!fresh && previous->second != layout) return "";
+    return "record:" + name;
 }
 
 bool rgbaColor(CXType type) {
@@ -107,6 +114,7 @@ struct FunctionImport {
     std::string record;
     bool explicitlySelected = false;
     bool usesRecord = false;
+    std::map<std::string, std::string> layouts{};
 };
 
 struct ParseResult {
@@ -187,7 +195,8 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     const auto count = clang_Cursor_getNumArguments(cursor);
     const auto returnType = clang_getCursorResultType(cursor);
     auto returned = abiType(returnType, true);
-    if (returned.empty() && output.allowColor && vector2Result(returnType)) returned = "vector2f";
+    std::map<std::string, std::string> layouts;
+    if (returned.empty() && output.allowColor) returned = abiRecord(returnType, layouts);
     if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
         type.kind != CXType_FunctionProto || count < 0 || count > 32)
         return reject("expected an external C-ABI function with a supported fixed signature");
@@ -196,7 +205,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     if (returned.empty())
         return reject("unsupported return type " + text(clang_getTypeSpelling(returnType)));
     std::string record = "fn " + name + " " + selected.symbol + " " + returned;
-    bool usesRecord = returned == "vector2f";
+    bool usesRecord = false;
     for (int i = 0; i < count; ++i) {
         const auto arg = clang_getCursorType(clang_Cursor_getArgument(cursor, i));
         auto encoding = abiType(arg, false);
@@ -204,6 +213,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
             encoding = "rgba8";
             usesRecord = true;
         }
+        if (encoding.empty() && output.allowColor) encoding = abiRecord(arg, layouts);
         if (encoding.empty()) {
             return reject("unsupported parameter " + std::to_string(i + 1) +
                           " of type " + text(clang_getTypeSpelling(arg)));
@@ -213,6 +223,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     if (!selected.record.empty() && selected.record != record) return reject("ambiguous declarations");
     selected.record = std::move(record);
     selected.usesRecord = usesRecord;
+    selected.layouts = std::move(layouts);
     return CXChildVisit_Continue;
 }
 
@@ -464,7 +475,8 @@ void generate(int argc, char** argv) {
     }
     if (result.functions.empty() && result.constants.empty() && colors.empty())
         throw std::runtime_error("no supported functions remain");
-    bool usesRecords = !colors.empty();
+    bool usesColors = !colors.empty();
+    std::map<std::string, std::string> recordLayouts;
     for (const auto& [name, entry] : result.functions) {
         if (colors.count(name)) throw std::runtime_error(name + ": conflicts with a selected color");
         if (entry.record.empty())
@@ -472,15 +484,21 @@ void generate(int argc, char** argv) {
         if (verifyDll && !exports.count(entry.symbol))
             throw std::runtime_error(dllPath.string() + ": missing named export " + entry.symbol +
                                      (entry.symbol == name ? "" : " for " + name));
-        usesRecords = usesRecords || entry.usesRecord;
+        usesColors = usesColors || entry.usesRecord;
+        for (const auto& [typeName, layout] : entry.layouts) {
+            const auto [previous, fresh] = recordLayouts.emplace(typeName, layout);
+            if (!fresh && previous->second != layout)
+                throw std::runtime_error("conflicting C record layouts for " + typeName);
+        }
     }
     resolveMacroConstants(header, options, result);
     resolveColors(header, options, colors);
 
     std::ofstream file(output, std::ios::binary);
-    const int version = usesRecords ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = !recordLayouts.empty() ? 4 : usesColors ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
+    for (const auto& [name, layout] : recordLayouts) file << layout << '\n';
     for (const auto& [name, entry] : result.functions) file << entry.record << '\n';
     for (const auto& [name, value] : result.constants) file << "const " << name << ' ' << value << '\n';
     for (const auto& [name, value] : colors) file << "color " << name << ' ' << value << '\n';
