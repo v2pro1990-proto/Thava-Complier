@@ -4574,7 +4574,7 @@ public:
                                               (int64_t)dlinfo.libTextRva + (int64_t)dlinfo.funcOffset);
                         enc.call_r(x86::RAX);
                     } else {
-                        enc.call_iat_func(call->name);
+                        enc.call_iat_func(dlinfo.libBasename + ":" + dlinfo.name);
                     }
                     currentFrameOffset = savedOffset;
                     return dlinfo.retType;
@@ -5083,6 +5083,21 @@ public:
 
         // --- MemberAccessNode (Read struct/class field: obj.field) ---
         if (auto mem = dynamic_cast<MemberAccessNode*>(node)) {
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                if (auto* call = dynamic_cast<CCallNode*>(mem->target.get()); call && call->returnsVector2()) {
+                    if (mem->memberName != "x" && mem->memberName != "y")
+                        diag::fail("Vector2 has no member '" + mem->memberName + "'.", mem->span);
+                    emitCAttachCall(*call, *call->metadata(), false);
+                    if (mem->memberName == "y") enc.shr_ri(x86::RAX, 32);
+                    const auto saved = currentFrameOffset;
+                    const auto slot = allocateFrameSlot();
+                    enc.mov_mr_rbp(slot, x86::RAX);
+                    enc.movss_rm(x86::XMM0, x86::RBP, slot);
+                    enc.cvtss2sd(x86::XMM0, x86::XMM0);
+                    currentFrameOffset = saved;
+                    return ThavaType::FLOAT;
+                }
+            }
             std::string structName = structNameOfTarget(mem->target.get());
 
             auto sit = g_structs.find(structName);
@@ -6139,9 +6154,9 @@ public:
         return ThavaType::UNKNOWN;
     }
 
-    std::set<std::pair<std::string, std::string>> cMetadataImports;
+    std::set<std::pair<std::string, std::string>> qualifiedPEImports;
 
-    ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info) {
+    ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
         using namespace x86;
         const auto saved = currentFrameOffset;
         std::vector<int32_t> slots;
@@ -6179,11 +6194,22 @@ public:
             }
         }
         pe.addImport(info.dll, info.symbol);
-        cMetadataImports.emplace(info.dll, info.symbol);
+        qualifiedPEImports.emplace(info.dll, info.symbol);
         enc.call_iat_func(info.dll + ":" + info.symbol);
         enc.add_ri32(RSP, frame);
         currentFrameOffset = saved;
         const auto result = info.result;
+        if (result.vector2 && materialize) {
+            // Win64 returns this eight-byte aggregate in RAX. Store its bytes
+            // in the same representation as a Thava struct with two <fl> fields.
+            const auto slot = allocateFrameSlot();
+            enc.mov_mr_rbp(slot, RAX);
+            enc.mov_ri64(RCX, 8);
+            enc.call_iat_func("malloc");
+            enc.mov_rm_rbp(R10, slot);
+            enc.mov_mr(RAX, 0, R10);
+            currentFrameOffset = saved;
+        }
         if (result.bits > 0 && result.bits < 64) {
             const auto shift = static_cast<uint8_t>(64 - result.bits);
             enc.shl_ri(RAX, shift);
@@ -6939,7 +6965,20 @@ public:
             enc.mov_rm_rbp(x86::RCX, targetSlot);
 
             // 4. Perform assignment
-            if (fld.type == ThavaType::DOUBLE || fld.type == ThavaType::FLOAT) {
+            if (fld.type == ThavaType::FLOAT) {
+                if (exprType == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                if (massign->op != "=") {
+                    enc.movss_rm(x86::XMM1, x86::RCX, fld.offset);
+                    enc.cvtss2sd(x86::XMM1, x86::XMM1);
+                    if (massign->op == "+=") enc.addsd_rr(x86::XMM1, x86::XMM0);
+                    else if (massign->op == "-=") enc.subsd_rr(x86::XMM1, x86::XMM0);
+                    else if (massign->op == "*=") enc.mulsd_rr(x86::XMM1, x86::XMM0);
+                    else if (massign->op == "/=") enc.divsd_rr(x86::XMM1, x86::XMM0);
+                    enc.movsd_rr(x86::XMM0, x86::XMM1);
+                }
+                enc.cvtsd2ss(x86::XMM0, x86::XMM0);
+                enc.movss_mr(x86::RCX, fld.offset, x86::XMM0);
+            } else if (fld.type == ThavaType::DOUBLE) {
                 if (exprType == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
                 if (massign->op == "=") {
                     enc.movsd_mr(x86::RCX, fld.offset, x86::XMM0);
@@ -8454,7 +8493,8 @@ public:
         // 2.5. Register all dynamic library imported functions in PE
         if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
             for (const auto& [fname, info] : g_dlFunctions) {
-                pe.addImport(info.libBasename, fname);
+                pe.addImport(info.libBasename, info.name);
+                qualifiedPEImports.emplace(info.libBasename, info.name);
             }
         }
 
@@ -8810,7 +8850,7 @@ public:
         pe.layoutRdata();
         if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
             auto imports = pe.getFuncToIatMap();
-            for (const auto& [dll, symbol] : cMetadataImports)
+            for (const auto& [dll, symbol] : qualifiedPEImports)
                 imports.emplace(dll + ":" + symbol, pe.getRdataRva() + pe.getFuncIatOffsetInRdata(dll, symbol));
             enc.resolveFixups(pe.textRva, pe.getRdataRva(), imports);
         } else enc.resolveFixups(pe.textRva, pe.getRdataRva(), pe.getFuncToIatMap());

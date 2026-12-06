@@ -791,6 +791,24 @@ any symbols required by the loader are still present.
 
 ### C/C++ Interoperability (`@cattach`, `cfunc`, `c.`)
 
+#### Attachment namespaces
+
+Call an attached Thava source function, a Thava dynamic library export, or a C metadata function through the attachment's namespace:
+
+```thava
+@attach "helpers.thv"
+@dlattach "math.thdl" as "calc"
+@cattach "ray-vector.thdmeta" as "rv"
+
+cons.out(helpers.twice(21))
+cons.out(calc.add(20, 22))
+<Vector2> position = rv.GetMousePosition()
+```
+
+The default namespace is the filename stem. Use `as "name"` for a different name or when the stem contains a hyphen. Two different attachments cannot claim the same namespace. The source form qualifies top-level function calls. Source types and variables retain their existing names. Dynamic namespaces qualify exported functions, and C metadata namespaces qualify functions and constants. Raw C header attachments continue to use `c.`.
+
+Existing unqualified Thava calls and `c.` metadata calls still work when the name resolves uniquely. Use qualified calls to select among matching imports. Importing matching exports from two dynamic libraries into the same program requires a Native build.
+
 #### Native imports from C ABI metadata
 
 On native Windows x64 and ARM64, use `@cattach "vendor.thdmeta"` to call exported C ABI functions from a DLL. Build the optional generator once with the libclang development package. For example, on a host with LLVM in `/usr/lib/llvm-21`:
@@ -803,6 +821,13 @@ c++ -std=c++17 tools/cattach_meta.cpp -I/usr/lib/llvm-21/include -L/usr/lib/llvm
 The generator reads declarations for the explicit target and writes a versioned sidecar for the selected functions. It reads headers as C++ by default. For plain C headers, pass `-- -x c -std=c17` with any required include paths or preprocessor defines. Use the same relevant defines as the DLL build. Generate a separate sidecar per architecture.
 
 Pass a DLL path such as `./vendor.dll` to check its PE architecture and selected named exports before writing metadata. An existing DLL basename in the working directory is also checked. A basename without a local file keeps the header-only workflow. The sidecar always stores the runtime DLL basename. Export verification reads the file without loading it and does not validate the DLL's function signatures or resolve forwarded exports.
+
+With a local DLL, `--all-exports` selects functions whose external C declarations match DLL exports by name. A matching declaration with an unsupported signature stops conversion and names the function. Use an explicit list to select a subset. If a DLL exports a function under a different name than the header uses, pass `DECLARATION=EXPORT`. Thava uses the declaration name for the call and Windows looks up the export name. Both names must be identifiers, and the declaration must describe the actual exported function's ABI.
+
+```sh
+./cattach-meta win-x64 vendor.h ./vendor.dll vendor.thdmeta --all-exports
+./cattach-meta win-x64 vendor.h ./vendor.dll aliased.thdmeta vendor_add=Vendor_Add_v2
+```
 
 ```thava
 @cattach "vendor.thdmeta"
@@ -829,6 +854,17 @@ c.vendor_set_mode(c.VENDOR_FAST)
 Constants are compiled into the caller and do not need DLL exports. Sidecars containing constants use version 2. This compiler also accepts version 1 sidecars.
 
 `--constant` also accepts an object-like macro that expands to an integer constant expression, such as `#define VENDOR_FLAGS (0x10U | 0x04U)`. The generator evaluates it using the selected target, include paths and defines. The result must fit in a signed 64-bit integer. String and floating-point macros, function-like macros, and expressions requiring runtime values are outside this option.
+
+On Windows x64, `--color NAME` imports a constant Raylib `Color` macro. The generator checks that `Color` is a C struct with four unsigned byte fields `r`, `g`, `b`, and `a` at consecutive offsets. Windows x64 passes that value through an integer argument slot. Sidecars with these arguments or constants use version 3.
+
+```sh
+./cattach-meta win-x64 raylib.h ./raylib.dll raylib.thdmeta InitWindow BeginDrawing ClearBackground DrawText EndDrawing CloseWindow --color RAYWHITE --color BLACK -- -x c -std=c17
+```
+
+After `@cattach "raylib.thdmeta"`, use `c.RAYWHITE` directly in `c.ClearBackground(c.RAYWHITE)` or `c.BLACK` as the last argument to `c.DrawText`. Imported Color constants are supported as direct C arguments.
+
+Windows x64 also supports a C `Vector2` result with exactly two `float` fields named `x` and `y`. Select a function such as `GetMousePosition` in the generator to import the matching Thava struct type. Use `<Vector2> position = c.GetMousePosition()` and read `position.x`, or access `c.GetMousePosition().x` directly. Passing `Vector2` into C functions and returning other record layouts still require further ABI support.
+
 To call external C libraries or C++ headers, attach the header and declare signatures with `cfunc`:
 ```thava
 @cattach <math.h>

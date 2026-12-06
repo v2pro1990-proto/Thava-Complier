@@ -3391,8 +3391,8 @@ class Codegen {
         for (const auto& [name, import] : imports) {
             const auto slot = moduleSlots.at(import.info->libPath);
             if (windows) {
-                windowsExport(slot, name);
-                requireValue(("Cannot resolve library function '" + name + "'").c_str());
+                windowsExport(slot, import.info->name);
+                requireValue(("Cannot resolve library function '" + import.info->name + "'").c_str());
             } else {
                 dataAddress(ECX, slot);
                 enc.load(EAX, ECX);

@@ -44,12 +44,13 @@ def verify(compiler, metadata, dll, target, execute):
         enum_support = metadata_text.startswith("thava-c-abi 2\n")
         source.write_text(PROGRAM + (ENUM_PROGRAM if enum_support else ""), encoding="utf-8")
         program = work / "fixture.exe"
-        build = [compiler, source, "--target", target, "-o", program]
+        build = [compiler, source, "--target", target, "--native", "-o", program]
         for level in ("-O0", "-O3"):
-            result = run([*build, level], work)
+            level_program = work / f"fixture{level}.exe"
+            result = run([*build[:-1], level_program, level], work)
             assert "Native" in result.stdout and "Transpiler" not in result.stdout, result.stdout
             if execute:
-                result = run([program], work)
+                result = run([level_program], work)
                 expected = ["-2", "4000000000", "22.5", "true", "false", "-7"]
                 if enum_support:
                     expected.extend(["-9", "-9", "4000000000"])
@@ -60,9 +61,19 @@ def verify(compiler, metadata, dll, target, execute):
                               'cons.out(c.FIXTURE_FLAGS)\ncons.out(c.FIXTURE_NEGATIVE)\n'
                               '<int64> wide = c.FIXTURE_LARGE\ncons.out(wide)\n', encoding="utf-8")
             for level in ("-O0", "-O3"):
-                run([*build, level], work)
+                level_program = work / f"macro{level}.exe"
+                run([*build[:-1], level_program, level], work)
                 if execute:
-                    assert run([program], work).stdout.splitlines()[:3] == ["36", "-5", "1099511627776"]
+                    assert run([level_program], work).stdout.splitlines()[:3] == ["36", "-5", "1099511627776"]
+
+        if "fn fixture_alias " in metadata_text:
+            source.write_text('@cattach "fixture.thdmeta"\ncons.out(c.fixture_alias(9))\n', encoding="utf-8")
+            for level in ("-O0", "-O3"):
+                alias_program = work / f"alias{level}.exe"
+                result = run([compiler, source, "--target", target, "--native", level, "-o", alias_program], work)
+                assert "Native" in result.stdout and "Transpiler" not in result.stdout, result.stdout
+                if execute:
+                    assert run([alias_program], work).stdout.splitlines()[0] == "6"
 
         for bad, message in (
             ("c.fixture_mixed(1)", "Wrong argument count"),

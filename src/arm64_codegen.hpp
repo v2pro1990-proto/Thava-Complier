@@ -1824,7 +1824,7 @@ public:
                     return index < dlinfo.paramTypes.size() ? dlinfo.paramTypes[index] : ThavaType::UNKNOWN;
                 });
                 if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
-                    enc.bl(peLibraryThunks.at({dlinfo.libBasename, call->name}));
+                    enc.bl(peLibraryThunks.at({dlinfo.libBasename, dlinfo.name}));
                 } else {
                     const auto libBase = dlLoadBaseForPath(dlinfo.libPath);
                     enc.mov_ri64(arm64::X16, libBase + dlinfo.libTextRva + dlinfo.funcOffset);
@@ -4913,7 +4913,7 @@ public:
             peLibraryInitializers.push_back(registerPELibraryThunk(library->second.basename, peInitializerName));
         }
         for (const auto& [name, info] : g_dlFunctions)
-            registerPELibraryThunk(info.libBasename, name);
+            registerPELibraryThunk(info.libBasename, info.name);
     }
 
     void emitPELibraryThunks() {

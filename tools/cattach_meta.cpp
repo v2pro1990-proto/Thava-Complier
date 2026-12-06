@@ -8,7 +8,6 @@
 #include <limits>
 #include <map>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -58,11 +57,64 @@ std::string abiType(CXType type, bool result) {
     return std::string(signedInt ? "i" : "u") + std::to_string(bytes * 8);
 }
 
+constexpr const char* colorFields[] = {"r", "g", "b", "a"};
+
+bool vector2Result(CXType type) {
+    type = clang_getCanonicalType(type);
+    if (type.kind != CXType_Record || clang_Type_getSizeOf(type) != 8 ||
+        clang_Type_getAlignOf(type) != 4 || !clang_isPODType(type)) return false;
+    const auto record = clang_getTypeDeclaration(type);
+    if (clang_getCursorKind(record) != CXCursor_StructDecl ||
+        text(clang_getCursorSpelling(record)) != "Vector2") return false;
+    unsigned fields = 0;
+    const auto invalid = clang_visitChildren(record, [](CXCursor field, CXCursor, CXClientData data) {
+        if (clang_getCursorKind(field) != CXCursor_FieldDecl) return CXChildVisit_Continue;
+        auto& index = *static_cast<unsigned*>(data);
+        constexpr const char* names[] = {"x", "y"};
+        if (index >= 2 || text(clang_getCursorSpelling(field)) != names[index] ||
+            clang_Cursor_isBitField(field) || clang_Cursor_getOffsetOfField(field) != 32 * index ||
+            clang_getCanonicalType(clang_getCursorType(field)).kind != CXType_Float)
+            return CXChildVisit_Break;
+        ++index;
+        return CXChildVisit_Continue;
+    }, &fields);
+    return !invalid && fields == 2;
+}
+
+bool rgbaColor(CXType type) {
+    type = clang_getCanonicalType(type);
+    if (type.kind != CXType_Record || clang_Type_getSizeOf(type) != 4 || clang_Type_getAlignOf(type) != 1)
+        return false;
+    const auto record = clang_getTypeDeclaration(type);
+    if (clang_getCursorKind(record) != CXCursor_StructDecl || text(clang_getCursorSpelling(record)) != "Color")
+        return false;
+    unsigned fields = 0;
+    const auto invalid = clang_visitChildren(record, [](CXCursor field, CXCursor, CXClientData data) {
+        if (clang_getCursorKind(field) != CXCursor_FieldDecl) return CXChildVisit_Continue;
+        auto& index = *static_cast<unsigned*>(data);
+        if (index >= 4 || text(clang_getCursorSpelling(field)) != colorFields[index] ||
+            clang_Cursor_isBitField(field) || clang_Cursor_getOffsetOfField(field) != 8 * index ||
+            clang_getCanonicalType(clang_getCursorType(field)).kind != CXType_UChar)
+            return CXChildVisit_Break;
+        ++index;
+        return CXChildVisit_Continue;
+    }, &fields);
+    return !invalid && fields == 4;
+}
+
+struct FunctionImport {
+    std::string symbol;
+    std::string record;
+};
+
 struct ParseResult {
-    std::map<std::string, std::string> functions;
+    std::map<std::string, FunctionImport> functions;
     std::map<std::string, std::string> constants;
     std::map<std::string, std::string> constantDeclarations;
     std::string error;
+    const std::set<std::string>* discoverExports = nullptr;
+    bool allowColor = false;
+    bool usesRecords = false;
 };
 
 CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
@@ -103,24 +155,44 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     if (kind != CXCursor_FunctionDecl) return CXChildVisit_Continue;
     const auto name = text(clang_getCursorSpelling(cursor));
     auto found = output.functions.find(name);
-    if (found == output.functions.end()) return CXChildVisit_Continue;
+    if (found == output.functions.end() &&
+        (!output.discoverExports || !identifier(name) || !output.discoverExports->count(name)))
+        return CXChildVisit_Continue;
+    const auto linkage = clang_getCursorLinkage(cursor);
+    const auto symbol = text(clang_Cursor_getMangling(cursor));
+    if (symbol != name || linkage != CXLinkage_External) return CXChildVisit_Continue;
+    if (found == output.functions.end()) {
+        if (output.constants.count(name)) {
+            output.error = name + ": conflicts with a selected constant";
+            return CXChildVisit_Break;
+        }
+        found = output.functions.emplace(name, FunctionImport{name, ""}).first;
+    }
 
     const auto type = clang_getCursorType(cursor);
     const auto convention = clang_getFunctionTypeCallingConv(type);
-    const auto symbol = text(clang_Cursor_getMangling(cursor));
     const auto count = clang_Cursor_getNumArguments(cursor);
-    const auto returned = abiType(clang_getCursorResultType(cursor), true);
-    if (clang_getCursorLinkage(cursor) != CXLinkage_External || symbol != name ||
-        (convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
+    const auto returnType = clang_getCursorResultType(cursor);
+    auto returned = abiType(returnType, true);
+    if (returned.empty() && output.allowColor && vector2Result(returnType)) {
+        returned = "vector2f";
+        output.usesRecords = true;
+    }
+    if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
         type.kind != CXType_FunctionProto || clang_Cursor_isVariadic(cursor) ||
         count < 0 || count > 32 || returned.empty()) {
         output.error = name + ": expected an external C-ABI function with a supported fixed signature";
         return CXChildVisit_Break;
     }
-    std::string record = "fn " + name + " " + symbol + " " + returned;
+    auto& selected = found->second;
+    std::string record = "fn " + name + " " + selected.symbol + " " + returned;
     for (int i = 0; i < count; ++i) {
         const auto arg = clang_getCursorType(clang_Cursor_getArgument(cursor, i));
-        const auto encoding = abiType(arg, false);
+        auto encoding = abiType(arg, false);
+        if (encoding.empty() && output.allowColor && rgbaColor(arg)) {
+            encoding = "rgba8";
+            output.usesRecords = true;
+        }
         if (encoding.empty()) {
             output.error = name + ": unsupported parameter " + std::to_string(i + 1) +
                            " of type " + text(clang_getTypeSpelling(arg));
@@ -128,11 +200,11 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         }
         record += " " + encoding;
     }
-    if (!found->second.empty() && found->second != record) {
+    if (!selected.record.empty() && selected.record != record) {
         output.error = name + ": ambiguous declarations";
         return CXChildVisit_Break;
     }
-    found->second = std::move(record);
+    selected.record = std::move(record);
     return CXChildVisit_Continue;
 }
 
@@ -239,9 +311,66 @@ void resolveMacroConstants(const std::string& header, const std::vector<const ch
     }
 }
 
+struct ColorProbes {
+    ParseResult channels;
+    std::map<std::string, std::string> shapes;
+};
+
+CXChildVisitResult visitColorValue(CXCursor cursor, CXCursor parent, CXClientData data) {
+    if (clang_getCursorKind(cursor) != CXCursor_VarDecl) return CXChildVisit_Continue;
+    auto& probes = *static_cast<ColorProbes*>(data);
+    const auto shape = probes.shapes.find(text(clang_getCursorSpelling(cursor)));
+    if (shape == probes.shapes.end()) return visitMacroValue(cursor, parent, &probes.channels);
+    if (!rgbaColor(clang_getPointeeType(clang_getCanonicalType(clang_getCursorType(cursor))))) {
+        probes.channels.error = shape->second + ": expected a four-byte RGBA Color macro";
+        return CXChildVisit_Break;
+    }
+    return CXChildVisit_Continue;
+}
+
+void resolveColors(const std::string& header, const std::vector<const char*>& options,
+                   std::map<std::string, unsigned long>& colors) {
+    if (colors.empty()) return;
+    std::ifstream file(header, std::ios::binary);
+    if (!file) throw std::runtime_error("could not read " + header);
+    std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (file.bad()) throw std::runtime_error("could not read " + header);
+
+    ColorProbes probes;
+    std::map<std::string, std::string> prefixes;
+    for (const auto& [name, unused] : colors) {
+        const auto prefix = "__thava_rgba_" + std::to_string(prefixes.size());
+        prefixes.emplace(name, prefix);
+        const auto shape = prefix + "_shape";
+        probes.shapes.emplace(shape, name);
+        source += "\n#ifndef " + name + "\n#error color macro not found: " + name + "\n#endif\n";
+        source += "static __typeof__((" + name + ")) *" + shape + ";\n";
+        for (const auto* field : colorFields) {
+            const auto channel = prefix + '_' + field;
+            probes.channels.constants.emplace(channel, "");
+            source += "static const unsigned char " + channel + " = (" + name + ")." + field + ";\n";
+        }
+    }
+    CXUnsavedFile unsaved{header.c_str(), source.c_str(), static_cast<unsigned long>(source.size())};
+    TranslationUnit tu;
+    parseHeader(tu, header, options, &unsaved);
+    clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visitColorValue, &probes);
+    if (!probes.channels.error.empty()) throw std::runtime_error(probes.channels.error);
+    for (auto& [name, value] : colors) {
+        const auto& prefix = prefixes.at(name);
+        unsigned shift = 0;
+        for (const auto* field : colorFields) {
+            const auto& channel = probes.channels.constants.at(prefix + '_' + field);
+            if (channel.empty()) throw std::runtime_error("could not evaluate Color macro " + name);
+            value |= std::stoul(channel) << shift;
+            shift += 8;
+        }
+    }
+}
+
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION...] [--constant NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION[=EXPORT]...] [--all-exports] [--constant NAME]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -257,17 +386,46 @@ void generate(int argc, char** argv) {
     if (std::filesystem::exists(output)) throw std::runtime_error("output already exists");
 
     ParseResult result;
+    result.allowColor = target == "win-x64";
+    std::map<std::string, unsigned long> colors;
+    bool allExports = false;
     int i = 5;
     for (; i < argc && std::string(argv[i]) != "--"; ++i) {
+        if (std::string(argv[i]) == "--all-exports") {
+            if (allExports) throw std::runtime_error("duplicate --all-exports option");
+            allExports = true;
+            continue;
+        }
         const bool constant = std::string(argv[i]) == "--constant";
-        if (constant && ++i == argc) throw std::runtime_error("--constant requires a name");
-        const std::string name = argv[i];
-        if (!identifier(name) || result.functions.count(name) || result.constants.count(name))
+        const bool color = std::string(argv[i]) == "--color";
+        if (color && !result.allowColor) throw std::runtime_error("--color currently requires win-x64");
+        if ((constant || color) && ++i == argc)
+            throw std::runtime_error(color ? "--color requires a name" : "--constant requires a name");
+        const std::string argument = argv[i];
+        const auto separator = constant || color ? std::string::npos : argument.find('=');
+        const auto name = argument.substr(0, separator);
+        const auto symbol = separator == std::string::npos ? name : argument.substr(separator + 1);
+        if (!identifier(name) || result.functions.count(name) || result.constants.count(name) || colors.count(name))
             throw std::runtime_error("invalid or duplicate import name " + name);
-        (constant ? result.constants : result.functions).emplace(name, "");
+        if (color) colors.emplace(name, 0);
+        else if (constant) result.constants.emplace(name, "");
+        else {
+            if (!identifier(symbol)) throw std::runtime_error("invalid export name for " + name + ": " + symbol);
+            result.functions.emplace(name, FunctionImport{symbol, ""});
+        }
     }
-    if (result.functions.empty() && result.constants.empty())
+    if (!allExports && result.functions.empty() && result.constants.empty() && colors.empty())
         throw std::runtime_error("select at least one function or constant");
+    if (allExports && !verifyDll) throw std::runtime_error("--all-exports requires a local DLL");
+    std::set<std::string> exports;
+    if (verifyDll) {
+        try {
+            exports = CAttachPE{}.readExports(dllPath, target == "win-arm64");
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error(dllPath.string() + ": " + error.what());
+        }
+    }
+    if (allExports) result.discoverExports = &exports;
     std::string targetFlag = "--target=" + triple;
     std::vector<const char*> options{"-x", "c++", "-std=c++17"};
     for (++i; i < argc; ++i) options.push_back(argv[i]);
@@ -283,29 +441,26 @@ void generate(int argc, char** argv) {
         throw std::runtime_error("Clang target does not match " + target);
     clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visit, &result);
     if (!result.error.empty()) throw std::runtime_error(result.error);
-    for (const auto& [name, record] : result.functions)
-        if (record.empty()) throw std::runtime_error("function declaration not found: " + name);
-    resolveMacroConstants(header, options, result);
-
-    if (verifyDll) {
-        try {
-            const auto exports = CAttachPE{}.readExports(dllPath, target == "win-arm64");
-            for (const auto& [name, record] : result.functions) {
-                std::istringstream fields(record);
-                std::string kind, sourceName, symbol;
-                fields >> kind >> sourceName >> symbol;
-                if (!exports.count(symbol)) throw std::runtime_error("missing named export " + name);
-            }
-        } catch (const std::runtime_error& error) {
-            throw std::runtime_error(dllPath.string() + ": " + error.what());
-        }
+    if (allExports && result.functions.empty())
+        throw std::runtime_error("no DLL exports match external C declarations in the header");
+    for (const auto& [name, entry] : result.functions) {
+        if (colors.count(name)) throw std::runtime_error(name + ": conflicts with a selected color");
+        if (entry.record.empty())
+            throw std::runtime_error("function declaration not found: " + name + " (expected external C linkage)");
+        if (verifyDll && !exports.count(entry.symbol))
+            throw std::runtime_error(dllPath.string() + ": missing named export " + entry.symbol +
+                                     (entry.symbol == name ? "" : " for " + name));
     }
+    resolveMacroConstants(header, options, result);
+    resolveColors(header, options, colors);
 
     std::ofstream file(output, std::ios::binary);
-    file << "thava-c-abi " << (result.constants.empty() ? 1 : 2)
+    const int version = result.usesRecords || !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
-    for (const auto& [name, record] : result.functions) file << record << '\n';
+    for (const auto& [name, entry] : result.functions) file << entry.record << '\n';
     for (const auto& [name, value] : result.constants) file << "const " << name << ' ' << value << '\n';
+    for (const auto& [name, value] : colors) file << "color " << name << ' ' << value << '\n';
     file.close();
     if (!file) throw std::runtime_error("could not write " + output.string());
 }

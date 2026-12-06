@@ -589,10 +589,11 @@ inline void parseDLMetadata(const std::string& content, const std::string& libPa
             info.funcOffset = funcOffset;
             info.hasOffset = hasOffset;
 
-            g_dlFunctions[fname] = info;
-            g_funcReturnTypes[fname] = retType;
-            g_funcParamTypes[fname] = paramTypes;
-            g_funcMinArgs[fname] = paramTypes.size();
+            const auto name = "_thava_dl_" + std::to_string(g_dlLibraries.size()) + "_" + fname;
+            g_dlFunctions[name] = info;
+            g_funcReturnTypes[name] = retType;
+            g_funcParamTypes[name] = paramTypes;
+            g_funcMinArgs[name] = paramTypes.size();
         }
     }
 }
@@ -790,6 +791,50 @@ namespace diag {
 
 #include "cattach_metadata.hpp"
 
+enum class AttachmentKind { Source, Dynamic, CMetadata };
+struct AttachmentNamespace {
+    AttachmentKind kind;
+    std::string path;
+};
+inline std::map<std::string, AttachmentNamespace> g_attachmentNamespaces;
+inline std::map<std::string, std::map<std::string, std::string>> g_sourceExports;
+
+inline std::string sourceModulePath(size_t file) {
+    return file ? diag::sources.at(file - 1).path : std::string();
+}
+
+inline void collectSourceExports(std::vector<Token>& tokens) {
+    std::map<std::string, std::set<std::string>> owners;
+    std::vector<Token*> declarations;
+    int depth = 0;
+    for (size_t i = 0; i + 1 < tokens.size(); ++i) {
+        auto& token = tokens[i];
+        if (token.type == TokenType::LBRACE) ++depth;
+        if (token.type == TokenType::RBRACE) --depth;
+        if (depth || (token.type != TokenType::FUNC && token.type != TokenType::FDFUNC)) continue;
+        size_t next = i + 1;
+        if (tokens[next].type != TokenType::IDENTIFIER) ++next;
+        if (next + 1 >= tokens.size() || tokens[next].type != TokenType::IDENTIFIER ||
+            tokens[next + 1].type != TokenType::LPAREN) continue;
+        auto& name = tokens[next];
+        owners[name.lexeme].insert(sourceModulePath(name.span.file));
+        declarations.push_back(&name);
+    }
+    for (auto* token : declarations) {
+        const auto path = sourceModulePath(token->span.file);
+        const auto original = token->lexeme;
+        auto& exports = g_sourceExports[path];
+        auto found = exports.find(original);
+        if (found != exports.end()) {
+            token->lexeme = found->second;
+            continue;
+        }
+        if (owners.at(original).size() > 1)
+            token->lexeme = "_thava_src_" + std::to_string(token->span.file) + "_" + original;
+        exports.emplace(original, token->lexeme);
+    }
+}
+
 class Lexer {
     std::string source;
     std::string currentFilePath;
@@ -811,6 +856,35 @@ class Lexer {
     char advance() { return source[current++]; }
     char peek() { return isAtEnd() ? '\0' : source[current]; }
     char peekNext() { return (current + 1 >= source.length()) ? '\0' : source[current + 1]; }
+
+    std::optional<std::string> attachmentAlias() {
+        while (peek() == ' ' || peek() == '\t') ++current;
+        if (source.compare(current, 2, "as") != 0 ||
+            (current + 2 < source.size() && source[current + 2] != ' ' && source[current + 2] != '\t'))
+            return std::nullopt;
+        current += 2;
+        while (peek() == ' ' || peek() == '\t') ++current;
+        if (peek() != '"') diag::fail("Expected a quoted namespace after 'as'.", span(start, current));
+        const auto begin = ++current;
+        while (!isAtEnd() && peek() != '"' && peek() != '\n' && peek() != '\r') ++current;
+        if (peek() != '"') diag::fail("Unterminated attachment namespace.", span(begin, current));
+        auto alias = source.substr(begin, current++ - begin);
+        if (!cAttachIdentifier(alias)) diag::fail("Invalid attachment namespace '" + alias + "'.", span(begin, current));
+        return alias;
+    }
+
+    void registerAttachment(AttachmentKind kind, const std::string& path, const std::string& requested,
+                            const std::optional<std::string>& alias) {
+        const auto name = alias.value_or(std::filesystem::path(requested).stem().string());
+        if (!cAttachIdentifier(name)) return; // Existing unqualified imports with hyphens remain valid.
+        if (name == "c") {
+            if (alias) diag::fail("The attachment namespace 'c' is reserved.", span(start, current));
+            return;
+        }
+        const auto [it, fresh] = g_attachmentNamespaces.emplace(name, AttachmentNamespace{kind, path});
+        if (!fresh && (it->second.kind != kind || it->second.path != path))
+            diag::fail("Duplicate attachment namespace '" + name + "'. Use 'as' to choose a unique name.", span(start, current));
+    }
 
 public:
     Lexer(std::string src, std::string curPath, int startLine = 1,
@@ -1136,18 +1210,21 @@ public:
                                 exit(1);
                             }
 
+                            const auto alias = attachmentAlias();
                             if (!isSys && std::filesystem::path(cPath).extension() == ".thdmeta") {
                                 auto path = std::filesystem::path(currentFilePath).parent_path() / cPath;
                                 path = path.lexically_normal();
                                 std::error_code ec;
                                 auto canonical = std::filesystem::weakly_canonical(path, ec);
                                 if (!ec && !canonical.empty()) path = std::move(canonical);
+                                registerAttachment(AttachmentKind::CMetadata, path.generic_string(), cPath, alias);
                                 const auto known = std::find_if(g_cMetadataFiles.begin(), g_cMetadataFiles.end(),
                                     [&](const CAttachFile& file) { return file.path == path; });
                                 if (known == g_cMetadataFiles.end())
                                     g_cMetadataFiles.push_back({std::move(path), span(start, current)});
                                 continue;
                             }
+                            if (alias) diag::fail("An @cattach namespace requires a .thdmeta file.", span(start, current));
                             if (!isSys && !currentFilePath.empty()) {
                                 std::filesystem::path relP(cPath);
                                 if (relP.is_relative()) {
@@ -1198,7 +1275,9 @@ public:
                                 exit(1);
                             }
 
-                            resolveAndLoadDL(dlPath, currentFilePath, line);
+                            const auto alias = attachmentAlias();
+                            const auto path = resolveAndLoadDL(dlPath, currentFilePath, line);
+                            registerAttachment(AttachmentKind::Dynamic, path, dlPath, alias);
                         }
                         else if (source.compare(current, 6, "attach") == 0) {
                             current += 6; // Skip "attach"
@@ -1230,6 +1309,7 @@ public:
                                 exit(1);
                             }
 
+                            const auto alias = attachmentAlias();
                             std::filesystem::path target = attachPath;
                             if (!currentFilePath.empty() && target.is_relative()) {
                                 std::filesystem::path baseDir = std::filesystem::path(currentFilePath).parent_path();
@@ -1246,10 +1326,12 @@ public:
 
                             std::string attachExt = target.extension().string();
                             if (attachExt == ".thdl" || attachExt == ".so" || attachExt == ".dll") {
-                                resolveAndLoadDL(attachPath, currentFilePath, line);
+                                const auto path = resolveAndLoadDL(attachPath, currentFilePath, line);
+                                registerAttachment(AttachmentKind::Dynamic, path, attachPath, alias);
                                 break;
                             }
 
+                            registerAttachment(AttachmentKind::Source, normPath, attachPath, alias);
                             if (!g_attachedFiles.count(normPath)) {
                                 g_attachedFiles.insert(normPath);
                                 std::ifstream childFile(target);
@@ -2359,9 +2441,11 @@ public:
 class CCallNode : public ASTNode {
 public:
     std::string funcName;
+    std::string displayName;
     std::vector<ASTPtr> args;
-    CCallNode(std::string name, std::vector<ASTPtr> a)
-        : funcName(std::move(name)), args(std::move(a)) {}
+    CCallNode(std::string name, std::vector<ASTPtr> a, std::string display = "")
+        : funcName(std::move(name)), displayName(display.empty() ? "c." + funcName : std::move(display)),
+          args(std::move(a)) {}
 
     std::string generateCode() override {
         std::string code = funcName + "(";
@@ -2378,6 +2462,11 @@ public:
         return found == g_cMetadataFunctions.end() ? nullptr : &found->second;
     }
 
+    bool returnsVector2() const {
+        const auto* info = metadata();
+        return info && info->result.vector2;
+    }
+
     ThavaType getType(std::shared_ptr<Environment>) override {
         const auto* info = metadata();
         return info ? info->result.type : ThavaType::UNKNOWN;
@@ -2388,7 +2477,9 @@ public:
 class CVarNode : public ASTNode {
 public:
     std::string varName;
-    CVarNode(std::string name) : varName(std::move(name)) {}
+    std::string displayName;
+    CVarNode(std::string name, std::string display = "")
+        : varName(std::move(name)), displayName(display.empty() ? "c." + varName : std::move(display)) {}
 
     std::string generateCode() override {
         return varName;
@@ -3504,7 +3595,7 @@ public:
     std::string generateCode() override {
         if (g_dlFunctions.count(name)) {
             const auto& dlInfo = g_dlFunctions[name];
-            std::string code = name + "(";
+            std::string code = dlInfo.name + "(";
             for (size_t i = 0; i < args.size(); ++i) {
                 code += "_thava_c_arg(" + args[i]->generateCode() + ")";
                 if (i + 1 < args.size()) code += ", ";
@@ -4202,6 +4293,7 @@ inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environme
         return cls->className;
     }
     if (auto structure = dynamic_cast<StructInstantiateNode*>(target)) return structure->structName;
+    if (auto call = dynamic_cast<CCallNode*>(target); call && call->returnsVector2()) return "Vector2";
     if (auto call = dynamic_cast<CallNode*>(target); call && call->returnType == ThavaType::CUSTOM) {
         const auto imported = g_dlFunctions.find(call->name);
         if (imported != g_dlFunctions.end()) return imported->second.returnWidth;
@@ -4283,11 +4375,13 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     if (!expr) return;
     diag::Scope location(expr->span);
     if (!g_cMetadataFiles.empty()) {
+        if (const auto* color = dynamic_cast<CVarNode*>(expr))
+            diag::fail("Use " + color->displayName + " directly as a C Color argument.", expr->span);
         if (auto* call = dynamic_cast<CCallNode*>(expr)) {
             const auto* info = call->metadata();
-            if (!info) diag::fail("No C metadata declaration for c." + call->funcName + ".", expr->span);
+            if (!info) diag::fail("No C metadata declaration for " + call->displayName + ".", expr->span);
             if (call->args.size() != info->params.size())
-                diag::fail("Wrong argument count for c." + call->funcName + ".", expr->span);
+                diag::fail("Wrong argument count for " + call->displayName + ".", expr->span);
             for (size_t i = 0; i < call->args.size(); ++i) {
                 auto* arg = call->args[i].get();
                 checkExpr(arg, env, currentClassName, currentBaseClassName);
@@ -4297,7 +4391,7 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                 if (actual != expected &&
                     !((expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE) &&
                       (actualReal || actual == ThavaType::INT)))
-                    diag::fail("Invalid argument " + std::to_string(i + 1) + " for c." + call->funcName +
+                    diag::fail("Invalid argument " + std::to_string(i + 1) + " for " + call->displayName +
                                ". Expected <" + typeToString(expected) + ">.", arg->span);
             }
             return;
@@ -4747,6 +4841,56 @@ class Parser {
         return located(token.span, primaryImpl());
     }
 
+    ASTPtr finishAttachmentCall(const std::string& name, const std::string& label,
+                                std::vector<ASTPtr> args, SourceSpan location) {
+        const auto type = g_funcReturnTypes.find(name);
+        if (type == g_funcReturnTypes.end())
+            return std::make_unique<CallNode>(name, std::move(args), ThavaType::UNKNOWN);
+        const auto total = g_funcParamTypes[name].size();
+        const auto minimum = g_funcMinArgs.count(name) ? g_funcMinArgs[name] : total;
+        if (args.size() < minimum || args.size() > total)
+            diag::fail("Function '" + label + "' expects between " + std::to_string(minimum) + " and " +
+                       std::to_string(total) + " arguments, but got " + std::to_string(args.size()) + ".", location);
+        const auto defaults = g_funcDefaultArgTokens.find(name);
+        if (defaults != g_funcDefaultArgTokens.end()) {
+            for (size_t i = args.size(); i < total && i < defaults->second.size(); ++i) {
+                Parser parser(defaults->second[i]);
+                args.push_back(parser.parseExpressionPublic());
+            }
+        }
+        return std::make_unique<CallNode>(name, std::move(args), type->second);
+    }
+
+    std::string attachmentFunction(const std::string& name, SourceSpan location,
+                                   const AttachmentNamespace* module = nullptr) {
+        std::string result;
+        auto choose = [&](const std::string& item) {
+            if (!result.empty() && result != item)
+                diag::fail("Ambiguous attached function '" + name + "'. Use its namespace.", location);
+            result = item;
+        };
+        if (!module) {
+            const auto local = g_sourceExports.find(sourceModulePath(location.file));
+            if (local != g_sourceExports.end()) {
+                const auto symbol = local->second.find(name);
+                if (symbol != local->second.end()) return symbol->second;
+            }
+        }
+        if (!module || module->kind == AttachmentKind::Source) {
+            for (const auto& [path, exports] : g_sourceExports) {
+                if (module && path != module->path) continue;
+                const auto it = exports.find(name);
+                if (it != exports.end()) choose(it->second);
+            }
+        }
+        if (!module || module->kind == AttachmentKind::Dynamic) {
+            for (const auto& [key, info] : g_dlFunctions) {
+                if (info.name == name && (!module || info.libPath == module->path)) choose(key);
+            }
+        }
+        return result;
+    }
+
     ASTPtr primaryImpl() {
         if (check(TokenType::IDENTIFIER) && peek().lexeme == "type" &&
             peekAt(1).type == TokenType::LPAREN && !g_funcReturnTypes.count("type")) {
@@ -4791,36 +4935,76 @@ class Parser {
         if (match(TokenType::STR_LIT)) return parseStringLiteral(tokens[current - 1]);
         if (match(TokenType::NONE_LIT)) return std::make_unique<LiteralNode>("none", ThavaType::NONE);
         
-        // C namespace syntax: c.<func_name>(...) or c.<const_name>
-        if (check(TokenType::IDENTIFIER) && peek().lexeme == "c" && !g_cNameIsVariable &&
-            peekAt(1).type == TokenType::DOT && peekAt(2).type == TokenType::IDENTIFIER) {
-            advance(); // Skip "c"
-            advance(); // Skip "."
-            std::string cItem = advance().lexeme;
-            if (match(TokenType::LPAREN)) {
+        if (check(TokenType::IDENTIFIER) && peekAt(1).type == TokenType::DOT &&
+            peekAt(2).type == TokenType::IDENTIFIER) {
+            const auto module = g_attachmentNamespaces.find(peek().lexeme);
+            const bool legacyC = peek().lexeme == "c" && !g_cNameIsVariable;
+            if (module != g_attachmentNamespaces.end() || legacyC) {
+            const auto qualifier = advance();
+            advance();
+            const auto member = advance();
+            const auto label = qualifier.lexeme + "." + member.lexeme;
+            const bool isCall = match(TokenType::LPAREN);
+            std::string cItem = member.lexeme;
+            const bool cMetadata = legacyC ? !g_cMetadataFiles.empty() :
+                module->second.kind == AttachmentKind::CMetadata;
+            const bool thavaModule = !legacyC && !cMetadata;
+            if (thavaModule) {
+                cItem = attachmentFunction(member.lexeme, member.span, &module->second);
+                if (cItem.empty() || !isCall) diag::fail("No callable attachment member '" + label + "'.", member.span);
+            } else if (cMetadata && legacyC) {
+                std::string resolved;
+                for (const auto& file : g_cMetadataFiles) {
+                    const auto key = cAttachImportKey(file.path, member.lexeme);
+                    const bool found = isCall ? g_cMetadataFunctions.count(key) :
+                        g_cMetadataConstants.count(key) || g_cMetadataColors.count(key);
+                    if (!found) continue;
+                    if (!resolved.empty()) diag::fail("Ambiguous C metadata member '" + label +
+                                                       "'. Use its attachment namespace.", member.span);
+                    resolved = key;
+                }
+                cItem = resolved;
+            } else if (cMetadata) {
+                cItem = cAttachImportKey(module->second.path, member.lexeme);
+            }
+            if (isCall) {
                 std::vector<ASTPtr> args;
                 if (!check(TokenType::RPAREN)) {
                     do { args.push_back(expression()); } while (match(TokenType::COMMA));
                 }
                 if (!match(TokenType::RPAREN)) {
-                    diag::fail("Missing ')' after c." + cItem, previous().span.end());
+                    diag::fail("Missing ')' after " + label, previous().span.end());
                 }
-                if (!g_cMetadataFiles.empty()) {
+                if (thavaModule) return finishAttachmentCall(cItem, label, std::move(args), member.span);
+                if (cMetadata) {
                     const auto found = g_cMetadataFunctions.find(cItem);
                     if (found == g_cMetadataFunctions.end())
-                        diag::fail("No C metadata declaration for c." + cItem + ".", previous().span);
+                        diag::fail("No C metadata declaration for " + label + ".", previous().span);
                     if (found->second.params.size() != args.size())
-                        diag::fail("Wrong argument count for c." + cItem + ".", previous().span);
+                        diag::fail("Wrong argument count for " + label + ".", previous().span);
+                    for (size_t i = 0; i < args.size(); ++i) {
+                        if (!found->second.params[i].rgba) continue;
+                        const auto* color = dynamic_cast<CVarNode*>(args[i].get());
+                        const auto value = color ? g_cMetadataColors.find(color->varName) : g_cMetadataColors.end();
+                        if (value == g_cMetadataColors.end())
+                            diag::fail("Argument " + std::to_string(i + 1) + " for " + label +
+                                       " requires an imported C Color constant.", args[i]->span);
+                        auto packed = std::make_unique<LiteralNode>(value->second, ThavaType::INT);
+                        packed->span = args[i]->span;
+                        args[i] = std::move(packed);
+                    }
                 }
-                return std::make_unique<CCallNode>(cItem, std::move(args));
+                return std::make_unique<CCallNode>(cItem, std::move(args), label);
             } else {
-                if (!g_cMetadataFiles.empty()) {
+                if (cMetadata) {
+                    if (g_cMetadataColors.count(cItem)) return std::make_unique<CVarNode>(cItem, label);
                     const auto value = g_cMetadataConstants.find(cItem);
                     if (value == g_cMetadataConstants.end())
-                        diag::fail("No C metadata constant for c." + cItem + ".", previous().span);
+                        diag::fail("No C metadata constant for " + label + ".", previous().span);
                     return std::make_unique<LiteralNode>(value->second, ThavaType::INT);
                 }
                 return std::make_unique<CVarNode>(cItem);
+            }
             }
         }
 
@@ -4941,6 +5125,10 @@ class Parser {
 
             // Call user-defined function or callback/function pointer: func_name(a, b, ...)
             if (peekAt(1).type == TokenType::LPAREN) {
+                const auto original = name;
+                const auto location = peek().span;
+                const auto imported = attachmentFunction(name, location);
+                if (!imported.empty()) name = imported;
                 advance(); // Skip function name or callback variable
                 advance(); // Skip '('
                 std::vector<ASTPtr> args;
@@ -4950,26 +5138,7 @@ class Parser {
                 if (!match(TokenType::RPAREN)) {
                     diag::fail("Missing ')' after function call " + name, previous().span.end());
                 }
-                if (g_funcReturnTypes.count(name)) {
-                    size_t totalExpected = g_funcParamTypes[name].size();
-                    size_t minExpected = g_funcMinArgs.count(name) ? g_funcMinArgs[name] : totalExpected;
-                    if (args.size() < minExpected || args.size() > totalExpected) {
-                        std::cerr << "Parser Error: Function '" << name << "' expects between " << minExpected << " and " << totalExpected
-                                  << " arguments, but called with " << args.size() << " arguments, at line " << peek().line << "\n";
-                        exit(1);
-                    }
-                    // Supply missing default arguments
-                    for (size_t i = args.size(); i < totalExpected; ++i) {
-                        if (g_funcDefaultArgTokens.count(name) && i < g_funcDefaultArgTokens[name].size()) {
-                            const auto& defTokens = g_funcDefaultArgTokens[name][i];
-                            Parser defParser(defTokens);
-                            args.push_back(defParser.parseExpressionPublic());
-                        }
-                    }
-                    return std::make_unique<CallNode>(name, std::move(args), g_funcReturnTypes[name]);
-                }
-                // If not in g_funcReturnTypes, this is an indirect call via callback variable
-                return std::make_unique<CallNode>(name, std::move(args), ThavaType::UNKNOWN);
+                return finishAttachmentCall(name, original, std::move(args), location);
             }
         }
 
@@ -6097,6 +6266,8 @@ class Parser {
             exit(1);
         }
         std::string className = advance().lexeme;
+        if (className == "Vector2" && cAttachImportsVector2())
+            diag::fail("Vector2 is already declared by C metadata.", previous().span);
         g_classNames.insert(className);
 
         std::string baseClassName = "";
@@ -6292,6 +6463,8 @@ class Parser {
             exit(1);
         }
         std::string structName = advance().lexeme;
+        if (structName == "Vector2" && cAttachImportsVector2())
+            diag::fail("Vector2 is already declared by C metadata.", previous().span);
         g_classNames.insert(structName);
 
         if (!match(TokenType::LBRACE)) {
@@ -6381,6 +6554,8 @@ class Parser {
             exit(1);
         }
         std::string enumName = advance().lexeme;
+        if (enumName == "Vector2" && cAttachImportsVector2())
+            diag::fail("Vector2 is already declared by C metadata.", previous().span);
         g_classNames.insert(enumName);
 
         if (!match(TokenType::LBRACE)) {
@@ -7688,12 +7863,15 @@ int main(int argc, char* argv[]) {
     // 1. Initialize global tables & include guard for @attach, @cattach & @dlattach
     g_dlPreferSo = isElfMode;
     g_attachedFiles.clear();
+    g_attachmentNamespaces.clear();
+    g_sourceExports.clear();
     g_cAttachedHeaders.clear();
     g_cAttachedSet.clear();
     g_hasCAttach = false;
     g_cMetadataFiles.clear();
     g_cMetadataFunctions.clear();
     g_cMetadataConstants.clear();
+    g_cMetadataColors.clear();
     g_isCFunc.clear();
     g_classNames.clear();
     g_enums.clear();
@@ -7737,6 +7915,7 @@ int main(int argc, char* argv[]) {
         tokens.insert(tokens.end(), fileTokens.begin(), fileTokens.end());
     }
     tokens.push_back(std::move(eof));
+    collectSourceExports(tokens);
 
     // A program may declare its own variable named `c`; then `c.<name>` is member
     // access, not the C-interop namespace (also honoured by @{...} snippets).
@@ -7752,6 +7931,20 @@ int main(int argc, char* argv[]) {
         explicitNative = true;
         const std::string target = isWinArm64Mode ? "win-arm64" : "win-x64";
         for (const auto& file : g_cMetadataFiles) loadCAttachMetadata(file, target);
+        if (cAttachImportsVector2()) {
+            StructInfo layout;
+            ClassMemberInfo members;
+            layout.name = members.className = "Vector2";
+            layout.totalSize = 8;
+            for (const auto* field : {"x", "y"}) {
+                layout.fieldIndex.emplace(field, layout.fields.size());
+                layout.fields.push_back({field, ThavaType::FLOAT, "", field[0] == 'x' ? 0 : 4});
+                members.fieldAccess[field] = AccessModifier::PUBLIC;
+                members.fieldTypes[field] = ThavaType::FLOAT;
+            }
+            g_structs.emplace("Vector2", std::move(layout));
+            g_classInfo.emplace("Vector2", std::move(members));
+        }
     }
 
     // Dynamic Library Mode (--lib): fallback to C++ transpiler only when @cattach or explicitCpp is specified
@@ -9432,12 +9625,15 @@ inline std::string _thava_read_console_line() {
     if (!g_dlFunctions.empty()) {
         cppOutput << "// Dynamic Library Imported Functions (@dlattach):\n"
                   << "extern \"C\" {\n";
-        for (const auto& [fname, info] : g_dlFunctions) {
+        std::set<std::string> symbols;
+        for (const auto& [key, info] : g_dlFunctions) {
+            if (!symbols.insert(info.name).second)
+                diag::fail("Duplicate dynamic export '" + info.name + "' requires a Native build.", {});
             std::string retCpp;
             if (info.retType == ThavaType::STRING) retCpp = "const char*";
             else retCpp = cppTypeNameFor(info.retType);
 
-            cppOutput << "    " << retCpp << " " << fname << "(";
+            cppOutput << "    " << retCpp << " " << info.name << "(";
             for (size_t i = 0; i < info.paramTypes.size(); ++i) {
                 if (info.paramTypes[i] == ThavaType::STRING) {
                     cppOutput << "const char*";
