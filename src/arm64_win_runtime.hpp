@@ -600,6 +600,12 @@ public:
         // ==========================================
         {
             enc.bindLabel(lblStrMul);
+            const auto positive = enc.createLabel();
+            enc.cmp_ri(arm64::X1, 0);
+            enc.b_cond(arm64::GT, positive);
+            enc.adr_data(arm64::X0, offEmptyStr);
+            enc.ret();
+            enc.bindLabel(positive);
             enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -96);
             enc.mov_rr(arm64::FP, arm64::SP);
             enc.str_imm(arm64::X0, arm64::FP, 16);

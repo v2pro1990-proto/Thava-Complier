@@ -766,6 +766,13 @@ public:
         enc.bl(runtime.lblExit);
     }
 
+    void checkIntegerDivisor(arm64::Reg divisor) {
+        const auto nonzero = enc.createLabel();
+        enc.cbnz(divisor, nonzero);
+        emitThrowCall(nullptr, nullptr, "Division by zero");
+        enc.bindLabel(nonzero);
+    }
+
     void emitThrowCall(ASTNode* msgExpr, ASTNode* typeExpr, const std::string& defaultMsg) {
         if (msgExpr) compileExpression(msgExpr);
         else enc.adr_data(arm64::X0, emitter.addStringLiteralOffset(defaultMsg));
@@ -1575,6 +1582,10 @@ public:
                 else if (op == "-") enc.fsub_ddd(arm64::D0, arm64::D0, arm64::D1);
                 else if (op == "*") enc.fmul_ddd(arm64::D0, arm64::D0, arm64::D1);
                 else enc.fdiv_ddd(arm64::D0, arm64::D0, arm64::D1);
+                if (op == "//") {
+                    enc.fcvtzs_rd(arm64::X0, arm64::D0);
+                    return ThavaType::INT;
+                }
                 d0BitsToX0();
                 return ThavaType::DOUBLE;
             }
@@ -1622,9 +1633,11 @@ public:
                 enc.mul_rrr(arm64::X0, arm64::X1, arm64::X0);
                 return ThavaType::INT;
             } else if (op == "/" || op == "//") {
+                checkIntegerDivisor(arm64::X0);
                 enc.sdiv_rrr(arm64::X0, arm64::X1, arm64::X0);
                 return ThavaType::INT;
             } else if (op == "%") {
+                checkIntegerDivisor(arm64::X0);
                 enc.sdiv_rrr(arm64::X2, arm64::X1, arm64::X0);
                 enc.mul_rrr(arm64::X2, arm64::X2, arm64::X0);
                 enc.sub_rrr(arm64::X0, arm64::X1, arm64::X2);
@@ -4065,10 +4078,12 @@ public:
                 storeIntVar(v->offset, v);
             } else if (assign->op == "/=") {
                 enc.ldr_imm(arm64::X1, arm64::FP, v->offset);
+                checkIntegerDivisor(arm64::X0);
                 enc.sdiv_rrr(arm64::X0, arm64::X1, arm64::X0);
                 storeIntVar(v->offset, v);
             } else if (assign->op == "%=") {
                 enc.ldr_imm(arm64::X1, arm64::FP, v->offset);
+                checkIntegerDivisor(arm64::X0);
                 enc.sdiv_rrr(arm64::X2, arm64::X1, arm64::X0);
                 enc.mul_rrr(arm64::X2, arm64::X2, arm64::X0);
                 enc.sub_rrr(arm64::X0, arm64::X1, arm64::X2);
@@ -4221,7 +4236,16 @@ public:
                     if (ia->op == "+=") enc.add_rrr(arm64::X0, arm64::X0, arm64::X2);
                     else if (ia->op == "-=") enc.sub_rrr(arm64::X0, arm64::X0, arm64::X2);
                     else if (ia->op == "*=") enc.mul_rrr(arm64::X0, arm64::X0, arm64::X2);
-                    else if (ia->op == "/=") enc.sdiv_rrr(arm64::X0, arm64::X0, arm64::X2);
+                    else if (ia->op == "/=" || ia->op == "%=") {
+                        checkIntegerDivisor(arm64::X2);
+                        if (ia->op == "/=") {
+                            enc.sdiv_rrr(arm64::X0, arm64::X0, arm64::X2);
+                        } else {
+                            enc.sdiv_rrr(arm64::X3, arm64::X0, arm64::X2);
+                            enc.mul_rrr(arm64::X3, arm64::X3, arm64::X2);
+                            enc.sub_rrr(arm64::X0, arm64::X0, arm64::X3);
+                        }
+                    }
                     enc.str_imm(arm64::X0, arm64::X1, 8);
                 }
             }

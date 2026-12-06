@@ -1,0 +1,24 @@
+<int> numerator = -7
+<int> denominator = 3
+<dbl> real = -7.5
+<int> one = 1
+cons.out("@{numerator / denominator} @{numerator // denominator} @{numerator % denominator}")
+cons.out("@{real // denominator} @{real // one} @{real // 1}")
+
+<str> letter = "ệ"
+cons.out((letter * 2) + (3 * "🙂") + (letter * -1))
+letter = letter * 2
+cons.out(letter)
+
+<int> zero = 0
+<int> number = 19
+<lst> values = [19]
+try { cons.out(numerator / zero) } except Exception { cons.out("caught /") }
+try { cons.out(numerator // zero) } except Exception { cons.out("caught //") }
+try { cons.out(numerator % zero) } except Exception { cons.out("caught %") }
+try { number /= zero } except Exception { cons.out("caught /=") }
+try { number %= zero } except Exception { cons.out("caught %=") }
+try { values[0] /= zero } except Exception { cons.out("caught index /=") }
+try { values[0] %= zero } except Exception { cons.out("caught index %=") }
+values[0] %= denominator
+cons.out("@{number} @{values[0]}")

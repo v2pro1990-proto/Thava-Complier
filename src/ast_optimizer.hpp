@@ -364,7 +364,7 @@ public:
             if (litR && litR->getLitType() == ThavaType::INT) {
                 const auto value = litR->getVal();
                 if ((op == "+" || op == "-") && value == "0") return std::move(bin->left);
-                if ((op == "*" || op == "/" || op == "//") && value == "1") return std::move(bin->left);
+                if ((op == "*" || op == "/") && value == "1") return std::move(bin->left);
             }
             if (litL && litL->getLitType() == ThavaType::INT) {
                 const auto value = litL->getVal();

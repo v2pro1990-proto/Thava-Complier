@@ -4245,7 +4245,14 @@ public:
                 if (op == "+") { enc.addsd_rr(x86::XMM0, x86::XMM1); return ThavaType::DOUBLE; }
                 if (op == "-") { enc.subsd_rr(x86::XMM0, x86::XMM1); return ThavaType::DOUBLE; }
                 if (op == "*") { enc.mulsd_rr(x86::XMM0, x86::XMM1); return ThavaType::DOUBLE; }
-                if (op == "/") { enc.divsd_rr(x86::XMM0, x86::XMM1); return ThavaType::DOUBLE; }
+                if (op == "/" || op == "//") {
+                    enc.divsd_rr(x86::XMM0, x86::XMM1);
+                    if (op == "//") {
+                        enc.cvttsd2si(x86::RAX, x86::XMM0);
+                        return ThavaType::INT;
+                    }
+                    return ThavaType::DOUBLE;
+                }
                 if (op == "**") {
                     enc.call_iat_func("pow");
                     return ThavaType::DOUBLE;
@@ -4274,15 +4281,8 @@ public:
             if (op == "+") { enc.add_rr(x86::RAX, x86::R10); return ThavaType::INT; }
             if (op == "-") { enc.sub_rr(x86::RAX, x86::R10); return ThavaType::INT; }
             if (op == "*") { enc.imul_rr(x86::RAX, x86::R10); return ThavaType::INT; }
-            if (op == "//" || op == "/") {
-                enc.cqo();
-                enc.idiv_r(x86::R10);
-                return ThavaType::INT;
-            }
-            if (op == "%") {
-                enc.cqo();
-                enc.idiv_r(x86::R10);
-                enc.mov_rr(x86::RAX, x86::RDX);
+            if (op == "//" || op == "/" || op == "%") {
+                emitIntegerDivision(x86::R10, op == "%");
                 return ThavaType::INT;
             }
             if (op == "band") { enc.and_rr(x86::RAX, x86::R10); return ThavaType::INT; }
@@ -6194,6 +6194,19 @@ public:
 
     std::set<std::pair<std::string, std::string>> qualifiedPEImports;
 
+    void emitIntegerDivision(x86::Reg divisor, bool remainder = false) {
+        const auto nonzero = enc.createLabel();
+        enc.test_rr(divisor, divisor);
+        enc.jne(nonzero);
+        const auto saved = currentFrameOffset;
+        emitThrowCall(nullptr, nullptr, "Division by zero");
+        currentFrameOffset = saved;
+        enc.bindLabel(nonzero);
+        enc.cqo();
+        enc.idiv_r(divisor);
+        if (remainder) enc.mov_rr(x86::RAX, x86::RDX);
+    }
+
     static bool cRecordInRegister(int size) {
         return size == 1 || size == 2 || size == 4 || size == 8;
     }
@@ -7405,8 +7418,7 @@ public:
                 } else {
                     enc.mov_rr(x86::R10, x86::RAX);
                     enc.mov_rm_rbp(x86::RAX, vi->offset);
-                    enc.cqo();
-                    enc.idiv_r(x86::R10);
+                    emitIntegerDivision(x86::R10);
                     storeVarFromReg(vi->offset, x86::RAX, vi);
                     invalidateRegCache();
                 }
@@ -7418,9 +7430,8 @@ public:
                 }
                 enc.mov_rr(x86::R10, x86::RAX);
                 enc.mov_rm_rbp(x86::RAX, vi->offset);
-                enc.cqo();
-                enc.idiv_r(x86::R10);
-                storeVarFromReg(vi->offset, x86::RDX, vi);
+                emitIntegerDivision(x86::R10, true);
+                storeVarFromReg(vi->offset, x86::RAX, vi);
                 invalidateRegCache();
             } else if (assign->op == "**=") {
                 enc.mov_rr(x86::R10, x86::RAX);
@@ -7653,15 +7664,13 @@ public:
                 } else if (idxAssign->op == "/=") {
                     enc.mov_rr(x86::R11, x86::RAX);
                     enc.mov_rm(x86::RAX, x86::R10, 8);
-                    enc.cqo();
-                    enc.idiv_r(x86::R11);
+                    emitIntegerDivision(x86::R11);
                     enc.mov_mr(x86::R10, 8, x86::RAX);
                 } else if (idxAssign->op == "%=") {
                     enc.mov_rr(x86::R11, x86::RAX);
                     enc.mov_rm(x86::RAX, x86::R10, 8);
-                    enc.cqo();
-                    enc.idiv_r(x86::R11);
-                    enc.mov_mr(x86::R10, 8, x86::RDX);
+                    emitIntegerDivision(x86::R11, true);
+                    enc.mov_mr(x86::R10, 8, x86::RAX);
                 } else {
                     enc.mov_mr(x86::R10, 8, x86::RAX);    // [list + 8 + idx * 8] = val
                 }

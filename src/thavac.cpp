@@ -1926,7 +1926,10 @@ public:
                    "; auto _thava_decimal_right = " + right->generateCode() + "; return " + helper +
                    "(" + std::to_string(decimalOp) + ", _thava_decimal_left, _thava_decimal_right); }())";
         }
-        if (op == "/" || op == "//") {
+        if (op == "//") {
+            return "(static_cast<long long>(_thava_div(" + left->generateCode() + ", " + right->generateCode() + ")))";
+        }
+        if (op == "/") {
             return "(_thava_div(" + left->generateCode() + ", " + right->generateCode() + "))";
         }
         if (op == "%") {
@@ -9630,6 +9633,18 @@ inline std::string _thava_read_console_line() {
               << "inline T operator*(const ThavaValue& a, T b) { return _thava_mixed_mul(a, b); }\n"
               << "template<typename T, typename std::enable_if<std::is_arithmetic<T>::value, int>::type = 0>\n"
               << "inline T operator*(T a, const ThavaValue& b) { return _thava_mixed_mul(b, a); }\n\n"
+              << "template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>\n"
+              << "inline std::string operator*(const std::string& text, T count) {\n"
+              << "    if (count <= 0 || text.empty()) return {};\n"
+              << "    std::string result;\n"
+              << "    if (static_cast<unsigned long long>(count) > result.max_size() / text.size())\n"
+              << "        throw ThavaException(\"RuntimeError\", \"Repeated string is too large\");\n"
+              << "    result.reserve(text.size() * static_cast<size_t>(count));\n"
+              << "    for (T i = 0; i < count; ++i) result += text;\n"
+              << "    return result;\n"
+              << "}\n"
+              << "template<typename T, std::enable_if_t<std::is_integral_v<T>, int> = 0>\n"
+              << "inline std::string operator*(T count, const std::string& text) { return text * count; }\n\n"
               << "inline long long _thava_len(const std::vector<ThavaValue>& vec) {\n"
               << "    if (_thava_scalar_box(vec)) throw ThavaException(\"RuntimeError\", \"Cannot take the length of a scalar <multype>\");\n"
               << "    return (long long)vec.size();\n"

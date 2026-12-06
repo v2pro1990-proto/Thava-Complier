@@ -74,6 +74,10 @@ unicode_output = (
     "HÔM NAY TRỜI ĐẸP QUÁ",
 )
 expected["unicode_case"] = "\n".join(unicode_output)
+expected["core_arithmetic"] = (
+    "-2 -2 -1\n-2 -7 -7\nệệ🙂🙂🙂\nệệ\ncaught /\ncaught //\ncaught %\n"
+    "caught /=\ncaught %=\ncaught index /=\ncaught index %=\n19 1"
+)
 unicode_input = "HÔM NAY TRỜI ĐẸP QUÁ\nhôm nay trời đẹp quá\n"
 
 if run_windows_arm64:
@@ -157,9 +161,13 @@ assert b'machine:arm64-pe\\npe-dll:1\\n' in metadata()
                 levels.append("-O3")
             if case == "optimizer":
                 levels += ["-O1", "-O2", "-O3"]
+            if case == "core_arithmetic":
+                levels.append("-O3")
             if case in ("const_variables", "real_output", "multype_return", "multype_scalar", "multype_dynamic", "multype_mutation", "flr", "skip"):
                 levels.append("-O2")
             for opt in levels:
+                if case == "core_arithmetic":
+                    output = Path(tmp) / (case + opt + (".exe" if windows else ""))
                 source = (Path(tmp) if case == "stack_arm64" else fixtures) / (case + ".thv")
                 toolchain = ["--cxx", "missing-compiler"] if case in ("multype_return", "multype_scalar", "multype_dynamic", "multype_mutation", "flr") and target != "cpp" else []
                 subprocess.run([str(compiler), str(source), "--backend",

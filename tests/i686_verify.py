@@ -170,6 +170,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 "Amount: 9007199254740992.99",
             ], "9007199254740993.99\n"),
             ("skip.thv", ["0", "1", "done"], None),
+            ("core_arithmetic.thv", [
+                "-2 -2 -1", "-2 -7 -7", "ệệ🙂🙂🙂", "ệệ", "caught /", "caught //", "caught %",
+                "caught /=", "caught %=", "caught index /=", "caught index %=", "19 1",
+            ], None),
             ("multype_dynamic.thv", [
                 "1", "1", "xin chào", "2.5", "true", "9007199254740993.123456789012345679",
                 "[1, ok, false]", "ok", "5", "2", "none", "7", "zero",
