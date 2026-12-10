@@ -9,6 +9,9 @@ A systems programming language with direct PE and ELF machine code generation fo
 
 ---
 
+> [!NOTE]
+> The `main` branch is reserved for stable versions of Thava. For the latest updates or to contribute, visit the active development branch, [`codex/optimizer`](https://github.com/v2pro1990-proto/Thava-Complier/tree/codex/optimizer).
+
 ## Table of Contents
 
 - [Overview](#overview)
