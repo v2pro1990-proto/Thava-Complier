@@ -5,6 +5,88 @@
 
 namespace arm64 {
 
+// X0 = UTF-8 string, X1/X2 = one-based inclusive bounds, X3 = use code points.
+// The byte mode preserves the existing native bracket indexing behavior.
+inline void emitSubstringRange(Encoder& enc, size_t entry, size_t allocate,
+                               size_t copy, uint32_t emptyString) {
+    const auto clampDone = enc.createLabel(), scan = enc.createLabel(), advance = enc.createLabel();
+    const auto continuation = enc.createLabel(), three = enc.createLabel(), four = enc.createLabel();
+    const auto next = enc.createLabel(), finish = enc.createLabel(), empty = enc.createLabel();
+    enc.bindLabel(entry);
+    enc.stp_pre(FP, LR, SP, -48);
+    enc.mov_rr(FP, SP);
+    enc.cbz(X0, empty);
+    enc.cmp_ri(X1, 1);
+    enc.b_cond(GE, clampDone);
+    enc.movz(X1, 1, 0);
+    enc.bindLabel(clampDone);
+    enc.cmp_rr(X2, X1);
+    enc.b_cond(LT, empty);
+    enc.movz(X4, 0, 0); // first byte of result, once reached
+
+    enc.bindLabel(scan);
+    enc.ldrb_imm(X5, X0, 0);
+    enc.cbz(X5, finish);
+    enc.cmp_ri(X1, 1);
+    enc.b_cond(NE, advance);
+    enc.mov_rr(X4, X0);
+    enc.bindLabel(advance);
+    enc.sub_rri(X1, X1, 1);
+    enc.add_rri(X0, X0, 1);
+    enc.cbz(X3, next);
+    enc.cmp_ri(X5, 0xc2);
+    enc.b_cond(CC, next);
+    enc.cmp_ri(X5, 0xf4);
+    enc.b_cond(HI, next);
+    enc.movz(X6, 1, 0);
+    enc.cmp_ri(X5, 0xe0);
+    enc.b_cond(CS, three);
+    enc.b(continuation);
+    enc.bindLabel(three);
+    enc.movz(X6, 2, 0);
+    enc.cmp_ri(X5, 0xf0);
+    enc.b_cond(CS, four);
+    enc.b(continuation);
+    enc.bindLabel(four);
+    enc.movz(X6, 3, 0);
+    enc.bindLabel(continuation);
+    enc.ldrb_imm(X5, X0, 0);
+    enc.cmp_ri(X5, 0x80);
+    enc.b_cond(CC, next);
+    enc.cmp_ri(X5, 0xc0);
+    enc.b_cond(CS, next);
+    enc.add_rri(X0, X0, 1);
+    enc.sub_rri(X6, X6, 1);
+    enc.cbnz(X6, continuation);
+    enc.bindLabel(next);
+    enc.sub_rri(X2, X2, 1);
+    enc.cbnz(X2, scan);
+
+    enc.bindLabel(finish);
+    enc.cbz(X4, empty);
+    enc.sub_rrr(X2, X0, X4);
+    enc.str_imm(X4, FP, 16);
+    enc.str_imm(X2, FP, 24);
+    enc.add_rri(X0, X2, 1);
+    enc.bl(allocate);
+    enc.cbz(X0, empty);
+    enc.str_imm(X0, FP, 32);
+    enc.ldr_imm(X1, FP, 16);
+    enc.ldr_imm(X2, FP, 24);
+    enc.bl(copy);
+    enc.ldr_imm(X0, FP, 32);
+    enc.ldr_imm(X2, FP, 24);
+    enc.add_rrr(X2, X0, X2);
+    enc.strb_imm(XZR, X2, 0);
+    enc.ldp_post(FP, LR, SP, 48);
+    enc.ret();
+
+    enc.bindLabel(empty);
+    enc.adr_data(X0, emptyString);
+    enc.ldp_post(FP, LR, SP, 48);
+    enc.ret();
+}
+
 inline void emitCaseConversion(Encoder& enc, size_t lowerEntry, size_t upperEntry,
                                size_t titleEntry, size_t length, size_t allocate,
                                uint32_t emptyString, uint32_t table) {

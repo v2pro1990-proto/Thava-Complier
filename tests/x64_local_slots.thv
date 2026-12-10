@@ -1,0 +1,47 @@
+<str> func describe(<int16> count) {
+    return "tick @{count}"
+}
+
+func check_function() {
+    <int16> count = 0
+    <bl> initialized = false
+    while count < 23 {
+        while not initialized {
+            <int16> route = 5
+            cons.out("initial @{route}")
+            initialized = true
+        }
+        <str> message = describe(count)
+        count += 2
+        if count == 24 { cons.out(message) }
+    }
+    if route >= 7 { exit(1) }
+    cons.out("function @{route}")
+}
+
+class CheckMethod {
+    <int> unused = 0
+
+    <int> func check() {
+        <int> turn = 0
+        while turn < 3 {
+            if turn == 0 { <int> saved = 9 }
+            turn += 1
+        }
+        return saved
+    }
+}
+
+check_function()
+<CheckMethod> checker = CheckMethod()
+<int> method_value = checker.check()
+if method_value != 9 { exit(2) }
+cons.out("method @{method_value}")
+
+<int> turn = 0
+while turn < 3 {
+    if turn == 0 { <int> saved = 11 }
+    turn += 1
+}
+if saved != 11 { exit(3) }
+cons.out("program @{saved}")

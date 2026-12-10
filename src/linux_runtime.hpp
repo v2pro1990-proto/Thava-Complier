@@ -484,10 +484,15 @@ public:
         enc.bindLabel(loopSkipWhite);
         enc.movzx_rm8(x86::RDX, x86::RCX, 0);
         enc.cmp_ri32(x86::RDX, ' ');
-        enc.je(checkSign);
-        enc.cmp_ri32(x86::RDX, '\t');
-        enc.je(checkSign);
-        enc.jmp(checkSign);
+        size_t skipWhite = enc.createLabel();
+        enc.je(skipWhite);
+        enc.cmp_ri32(x86::RDX, 9);
+        enc.jl(checkSign);
+        enc.cmp_ri32(x86::RDX, 13);
+        enc.jg(checkSign);
+        enc.bindLabel(skipWhite);
+        enc.inc_r(x86::RCX);
+        enc.jmp(loopSkipWhite);
 
         enc.bindLabel(checkSign);
         enc.cmp_ri32(x86::RDX, '-');
@@ -1280,8 +1285,11 @@ public:
         enc.mov_rr(x86::RAX, x86::R8);
         enc.mov_rr(x86::RDI, x86::RCX);
 
-        enc.test_rr(x86::RAX, x86::RAX);
         size_t spNotNeg = enc.createLabel();
+        enc.movzx_rm8(x86::R10, x86::RDX, 3);
+        enc.cmp_ri32(x86::R10, 'u');
+        enc.je(spNotNeg);
+        enc.test_rr(x86::RAX, x86::RAX);
         enc.jns(spNotNeg);
         enc.mov_ri64(x86::R10, '-');
         enc.mov_mr8(x86::RDI, 0, x86::R10);
@@ -1410,41 +1418,25 @@ public:
         enc.test_rr(x86::R9, x86::R9);
         enc.je(dtNoFrac);
 
-        // XMM1 = 10^N
-        enc.mov_ri64(x86::R10, 0x3FF0000000000000LL); // 1.0
-        enc.mov_mr_rbp(-64, x86::R10);
-        enc.movsd_rm_rbp(x86::XMM1, -64);
-        enc.mov_rm_rbp(x86::R11, -24);
-        size_t dtPowD = enc.createLabel();
-        enc.bindLabel(dtPowD);
-        enc.mov_ri64(x86::R10, 0x4024000000000000LL); // 10.0
-        enc.mov_mr_rbp(-64, x86::R10);
-        enc.movsd_rm_rbp(x86::XMM2, -64);
-        enc.mulsd_rr(x86::XMM1, x86::XMM2);
-        enc.dec_r(x86::R11);
-        enc.jne(dtPowD);
-
-        // scaled = trunc(|v| * 10^N + 0.5)
+        // Scale the fractional part separately so large integer parts do not
+        // consume the precision needed for the decimal digits.
+        enc.cvtsi2sd(x86::XMM2, x86::RAX);
+        enc.subsd_rr(x86::XMM0, x86::XMM2);
+        enc.lea_rip_rdata(x86::R10, offDoubleMillion);
+        enc.movsd_rm(x86::XMM1, x86::R10, 0);
         enc.mulsd_rr(x86::XMM0, x86::XMM1);
-        enc.mov_ri64(x86::R10, 0x3FE0000000000000LL); // 0.5
-        enc.mov_mr_rbp(-64, x86::R10);
-        enc.movsd_rm_rbp(x86::XMM2, -64);
+        enc.lea_rip_rdata(x86::R10, offDoubleHalf);
+        enc.movsd_rm(x86::XMM2, x86::R10, 0);
         enc.addsd_rr(x86::XMM0, x86::XMM2);
-        enc.cvttsd2si(x86::RAX, x86::XMM0);
-
-        // pow10 = 10^N as an integer, then split scaled into int part / fraction.
-        enc.mov_ri64(x86::R10, 1);
-        enc.mov_ri64(x86::R11, 10);
-        enc.mov_rm_rbp(x86::R9, -24);
-        size_t dtPowI = enc.createLabel();
-        enc.bindLabel(dtPowI);
-        enc.imul_rr(x86::R10, x86::R11);
-        enc.dec_r(x86::R9);
-        enc.jne(dtPowI);
+        enc.cvttsd2si(x86::RDX, x86::XMM0);
+        const auto dtNoCarry = enc.createLabel();
+        enc.cmp_ri32(x86::RDX, 1000000);
+        enc.jne(dtNoCarry);
         enc.xor_r32(x86::RDX, x86::RDX);
-        enc.div_r(x86::R10);
-        enc.mov_mr_rbp(-40, x86::RDX); // fraction
-        enc.mov_mr_rbp(-32, x86::RAX); // integer part (rounded)
+        enc.inc_r(x86::RAX);
+        enc.mov_mr_rbp(-32, x86::RAX);
+        enc.bindLabel(dtNoCarry);
+        enc.mov_mr_rbp(-40, x86::RDX);
         enc.bindLabel(dtNoFrac);
 
         // Emit the integer part.
@@ -1919,92 +1911,6 @@ public:
         enc.xor_r32(x86::RAX, x86::RAX);
         enc.ret();
         elf.registerFuncPointer("getenv", rvaGetenv);
-
-        // --- MessageBoxA (hWnd in RCX, text in RDX, caption in R8, uType in R9) -> RAX ---
-        size_t lblMsgBox = enc.createLabel();
-        enc.bindLabel(lblMsgBox);
-        uint32_t rvaMsgBox = elf.textRva + (uint32_t)enc.code.size();
-        enc.push(x86::RBP);
-        enc.mov_rr(x86::RBP, x86::RSP);
-        enc.sub_rsp(64);
-
-        enc.mov_mr_rbp(-8, x86::RDX);  // text
-        enc.mov_mr_rbp(-16, x86::R8);  // caption
-        enc.mov_mr_rbp(-24, x86::R9);  // uType
-
-        // 1. Print caption: "\n[ " + caption + " ]\n"
-        uint32_t offMsgOpen = elf.addStringLiteralOffset("\n[ ");
-        enc.lea_rip_rdata(x86::RCX, offMsgOpen);
-        enc.call_iat_func("printf");
-
-        enc.mov_rm_rbp(x86::RCX, -16);
-        enc.call_iat_func("printf");
-
-        uint32_t offMsgClose = elf.addStringLiteralOffset(" ]\n");
-        enc.lea_rip_rdata(x86::RCX, offMsgClose);
-        enc.call_iat_func("printf");
-
-        // Print text + "\n"
-        enc.mov_rm_rbp(x86::RCX, -8);
-        enc.call_iat_func("printf");
-        uint32_t offNL = elf.addStringLiteralOffset("\n");
-        enc.lea_rip_rdata(x86::RCX, offNL);
-        enc.call_iat_func("printf");
-
-        // 2. Check uType for buttons (uType & 0x0F)
-        enc.mov_rm_rbp(x86::RAX, -24);
-        enc.mov_ri64(x86::R10, 0x0F);
-        enc.and_rr(x86::RAX, x86::R10);
-
-        size_t lblIsYesNo = enc.createLabel();
-        size_t lblMsgDone = enc.createLabel();
-
-        // cmp rax, 4 (MB_YESNO) or 3 (MB_YESNOCANCEL)
-        enc.cmp_ri32(x86::RAX, 4);
-        enc.je(lblIsYesNo);
-        enc.cmp_ri32(x86::RAX, 3);
-        enc.je(lblIsYesNo);
-
-        // Default: MB_OK
-        uint32_t offOkPrompt = elf.addStringLiteralOffset("[Press Enter to continue...]\n");
-        enc.lea_rip_rdata(x86::RCX, offOkPrompt);
-        enc.call_iat_func("printf");
-        enc.xor_r32(x86::RDI, x86::RDI); // fd = 0 (stdin)
-        enc.lea_rip_rdata(x86::RSI, offReadBuf);
-        enc.mov_ri64(x86::RDX, 1);
-        enc.mov_ri64(x86::RAX, 0); // sys_read = 0
-        enc.syscall();
-        enc.mov_ri64(x86::RAX, 1); // IDOK = 1
-        enc.jmp(lblMsgDone);
-
-        // Yes/No prompt
-        enc.bindLabel(lblIsYesNo);
-        uint32_t offYnPrompt = elf.addStringLiteralOffset("[Yes/No] (y/n): ");
-        enc.lea_rip_rdata(x86::RCX, offYnPrompt);
-        enc.call_iat_func("printf");
-        enc.xor_r32(x86::RDI, x86::RDI); // fd = 0
-        enc.lea_rip_rdata(x86::RSI, offReadBuf);
-        enc.mov_ri64(x86::RDX, 1);
-        enc.mov_ri64(x86::RAX, 0); // sys_read = 0
-        enc.syscall();
-        enc.lea_rip_rdata(x86::RSI, offReadBuf);
-        enc.movzx_rm8(x86::RAX, x86::RSI, 0);
-
-        size_t lblSaidYes = enc.createLabel();
-        enc.cmp_ri32(x86::RAX, 'y');
-        enc.je(lblSaidYes);
-        enc.cmp_ri32(x86::RAX, 'Y');
-        enc.je(lblSaidYes);
-        enc.mov_ri64(x86::RAX, 7); // IDNO = 7
-        enc.jmp(lblMsgDone);
-
-        enc.bindLabel(lblSaidYes);
-        enc.mov_ri64(x86::RAX, 6); // IDYES = 6
-
-        enc.bindLabel(lblMsgDone);
-        enc.add_rsp(64);
-        enc.pop(x86::RBP);
-        elf.registerFuncPointer("MessageBoxA", rvaMsgBox);
 
         // --- GetLocalTime (st pointer in RCX) ---
         size_t lblGetLocalTime = enc.createLabel();

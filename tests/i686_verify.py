@@ -8,6 +8,15 @@ import subprocess
 import sys
 import tempfile
 
+from exit_verify import verify_exit
+from hex_verify import verify_hex
+from substring_verify import verify_substring
+from float_storage_verify import verify_float_storage
+from key_press_verify import verify_key_press
+from random_verify import verify_random
+from union_verify import verify_union
+from messagebox_verify import verify_messagebox
+
 
 compiler = Path(sys.argv[1]).resolve()
 source = Path(__file__).with_name("i686.thv").resolve()
@@ -22,10 +31,24 @@ def assert_native_output(output, expected_lines):
 
 
 with tempfile.TemporaryDirectory() as tmp:
+    if not arm64:
+        verify_hex(compiler, tmp, "pe-i686" if windows else "elf-i686",
+                   [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
+        verify_substring(compiler, tmp, "pe-i686" if windows else "elf-i686",
+                         [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
+        verify_float_storage(compiler, tmp, "pe-i686" if windows else "elf-i686",
+                             [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
+        verify_union(compiler, tmp, "pe-i686" if windows else "elf-i686",
+                     [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
+        verify_random(compiler, tmp, "pe-i686" if windows else "elf-i686",
+                      [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
+    if not windows:
+        verify_messagebox(compiler, tmp, "elf-i686", ["qemu-i386", "-r", "4.20.69-ish"])
     output = Path(tmp) / ("smoke.exe" if windows else "smoke")
-    backend = ["--cpp"] if arm64 else []
-    subprocess.run([str(compiler), str(source), "--target", target, *backend,
-                    "-O2", "-o", str(output)], cwd=tmp, check=True)
+    build = subprocess.run([str(compiler), str(source), "--target", target, "--cpp",
+                            "-O2", "-o", str(output)], cwd=tmp, check=True,
+                           stdout=subprocess.PIPE, text=True)
+    assert "Using detected C++ compiler" in build.stdout, build.stdout
     data = output.read_bytes()
     if windows:
         pe = struct.unpack_from("<I", data, 0x3C)[0]
@@ -42,6 +65,29 @@ with tempfile.TemporaryDirectory() as tmp:
     print(target, "executable format and runtime output OK")
 
     if not arm64:
+        verify_exit(compiler, tmp, "pe-i686" if windows else "elf-i686")
+        dialog = Path(tmp, "messagebox.thv")
+        dialog.write_text(
+            'if false {\n'
+            '    os.showmessageboxtop(Warning, "Thava", "Tiếng Việt", YesNoCancel, W, E)\n'
+            '    os.showmessagebox(None, "Thava", "ANSI", "RetryCancel", A, "D")\n'
+            '    os.showmessagebox("Information", "Thava", "ANSI", OKCancel)\n'
+            '    os.showmessagebox("info", "Thava", "Tiếng Việt", "ok", "W")\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        dialog_binary = Path(tmp, "messagebox.exe" if windows else "messagebox")
+        subprocess.run([str(compiler), str(dialog), "--target", target, "--native", "-O0",
+                        "-o", str(dialog_binary)], cwd=tmp, check=True)
+        if windows:
+            image = dialog_binary.read_bytes()
+            assert b"MessageBoxW\x00" in image
+            assert b"Microsoft.Windows.Common-Controls" in image
+            subprocess.run([str(dialog_binary)], cwd=tmp, check=True, timeout=10)
+
+        verify_key_press(compiler, tmp, "pe-i686" if windows else "elf-i686",
+                         [] if windows else ["qemu-i386", "-r", "4.20.69-ish"])
+
         fixture = source.with_name("i686_native.thv")
         # Keep Windows PATH for thavac's own DLLs, but pass an invalid --cxx.
         env = dict(os.environ)
@@ -49,6 +95,8 @@ with tempfile.TemporaryDirectory() as tmp:
             env["PATH"] = ""
         env.pop("CXX", None)
         for switches, opt in [
+            (["--target", target], "-O2"),
+            (["--arch", "i686"], "-O0"),
             (["--target", target, "--native"], "-O0"),
             (["--backend", "pe-i686" if windows else "elf-i686"], "-O2"),
         ]:
@@ -79,9 +127,74 @@ with tempfile.TemporaryDirectory() as tmp:
             ])
         print(target, "native code generation and runtime output OK")
 
+        cattach = Path(tmp) / "i686_cattach.thv"
+        cattach.write_text('@cattach <stddef.h>\ncons.out("cattach")\n', encoding="utf-8")
+        cattach_output = Path(tmp) / ("cattach.exe" if windows else "cattach")
+        build = subprocess.run([str(compiler), str(cattach), "--target", target, "-o", str(cattach_output)],
+                               cwd=tmp, check=True, capture_output=True, text=True, timeout=60)
+        assert "Switching to C++ Transpiler" in build.stdout, build.stdout
+        output = subprocess.check_output([str(cattach_output)], cwd=tmp, encoding="utf-8", timeout=10)
+        assert_native_output(output, ["cattach"])
+        rejected = subprocess.run([str(compiler), str(cattach), "--target", target, "--native",
+                                   "-o", str(cattach_output)], cwd=tmp, capture_output=True, text=True, timeout=30)
+        assert rejected.returncode != 0 and "Cannot compile directly via --backend native" in rejected.stderr
+
+        fixture = source.with_name("optimizer.thv")
+        native = Path(tmp) / ("optimizer.exe" if windows else "optimizer")
+        for opt in ("-O1", "-O2"):
+            subprocess.run([str(compiler), str(fixture), "--target", target, "--native",
+                            opt, "-o", str(native)], cwd=tmp, env=env, check=True, timeout=30)
+            dead_branch = b"optimizer should eliminate this branch entirely"
+            assert (dead_branch in native.read_bytes()) == (opt == "-O1"), (target, opt)
+            result = subprocess.run([str(native)], cwd=tmp, check=True,
+                                    stdout=subprocess.PIPE, encoding="utf-8", timeout=10)
+            assert_native_output(result.stdout, ["42", "19", "6", "9", "4"])
+
         unicode_input = "HÔM NAY TRỜI ĐẸP QUÁ\nhôm nay trời đẹp quá\n"
         for filename, expected, input_data in [
             ("gw.thv", ["4 3 AB new 9"], None),
+            ("const_variables.thv", ["10 2.4 12 const 4 15"], None),
+            ("multype_return.thv", [
+                "[42, ok, true, 2.5]", "ok", "[wait, 3]", "50", "true 2.5 4",
+                "[1, [nested, false], none]", "nested", "out of range",
+            ], None),
+            ("flr.thv", [
+                "0.3 true 0",
+                "246913578024691357802469135780.24",
+                "2.25000000000000000001",
+                "0.33333333333333333333333333333333 -0.66666666666666666666666666666666",
+                "12.34000000000000000056 true true",
+                "Invalid decimal value",
+                "Decimal division by zero",
+                "Decimal precision overflow",
+                "Amount: 9007199254740992.99",
+            ], "9007199254740993.99\n"),
+            ("skip.thv", ["0", "1", "done"], None),
+            ("core_arithmetic.thv", [
+                "-2 -2 -1", "-2 -7 -7", "ệệ🙂🙂🙂", "ệệ", "caught /", "caught //", "caught %",
+                "caught /=", "caught %=", "caught index /=", "caught index %=", "19 1",
+                "[ệ][🙂][][]", "-12345 678 0", "42",
+            ], None),
+            ("multype_dynamic.thv", [
+                "1", "1", "xin chào", "2.5", "true", "9007199254740993.123456789012345679",
+                "[1, ok, false]", "ok", "5", "2", "none", "7", "zero",
+            ], None),
+            ("multype_mutation.thv", [
+                "[7, 99, old text, 5]", "4", "5", "boxed", "[]", "[4]", "scalar rejected", "42",
+                "[7]", "out of range", "[7]", "true", "false",
+            ], None),
+            ("multype_scalar.thv", [
+                "7", "Không thể chia cho 0", "1.5", "5.5", "Incompatible <multype> element type",
+                "Expected exactly one <multype> element", "Expected exactly one <multype> element",
+            ], None),
+            ("real_output.thv", [
+                "1000000", "1000000.25", "999999999999.25", "-12345678.125",
+                "1000001 -12345678.125", "1000000 999999999999.25", "2.5",
+            ], None),
+            ("interpolation.thv", [
+                "Trần Minh có 42 điểm", "thứ 1", "2 / 3", "[đúng] true, 2.5",
+                "@{name}", "Trần? Nhập: chào",
+            ], "chào\n"),
             ("i686_class.thv", [
                 "true 5000000021 boxed 3.75 5000000003", "Cannot access a member of none",
                 "5000000012", "int string",
@@ -186,12 +299,17 @@ with tempfile.TemporaryDirectory() as tmp:
                    ("thdl_arm64_dependency", "dependent_arm64.thdl", "from_dependency")]
         for fixture, name, exported in modules:
             library = module_build / name
+            secure = ["--secure"] if fixture == "thdl_arm64_dependency" else []
             subprocess.run([str(compiler), str(source.with_name(fixture + ".thv")),
-                            "--target", target, "--native", "--lib", "-O2", "-o", str(library)],
+                            "--target", target, "--native", "--lib", *secure, "-O2", "-o", str(library)],
                            cwd=module_build, env=env, check=True, timeout=30)
+            data = library.read_bytes()
+            if secure:
+                assert b"__THAVA_METADATA_START__" not in data
+                data = library.with_suffix(".thdmeta").read_bytes()
             info = subprocess.run([str(compiler), "--info", str(library)], cwd=module_build,
                                   env=env, check=True, stdout=subprocess.PIPE, encoding="utf-8", timeout=10)
-            assert (b"machine:i686-pe-v2\n" if windows else b"machine:i686-elf-v2\n") in library.read_bytes()
+            assert (b"machine:i686-pe-v2\n" if windows else b"machine:i686-elf-v2\n") in data
             assert exported in info.stdout, info.stdout
         consumer = module_run / ("consumer.exe" if windows else "consumer")
         subprocess.run([str(compiler), str(source.with_name("thdl_arm64_consumer.thv")),

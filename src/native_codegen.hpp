@@ -1,5 +1,12 @@
 #pragma once
 
+#include "random_runtime_data.hpp"
+
+#include "linux_message_box_data.hpp"
+
+#include <optional>
+#include "windows_message_box_codegen.hpp"
+
 #include "unicode_case.hpp"
 
 #include "pe_emitter.hpp"
@@ -15,7 +22,6 @@
 #include <type_traits>
 
 // Forward declaration
-ASTPtr parseThavaExpression(const std::string& src);
 class OsMethodNode;
 class TimeMethodNode;
 class CLibMethodNode;
@@ -38,7 +44,7 @@ public:
     };
 
     static bool isCollectionType(ThavaType t) {
-        return t == ThavaType::LIST || t == ThavaType::TUPLE || t == ThavaType::DICT;
+        return t == ThavaType::LIST || t == ThavaType::TUPLE || t == ThavaType::DICT || t == ThavaType::MULTYPE;
     }
 
     struct FuncInfo {
@@ -49,6 +55,8 @@ public:
 
     std::map<std::string, FuncInfo> functions;
     std::vector<std::map<std::string, VarInfo>> scopeStack;
+    std::map<const ASTNode*, int32_t> localSlots;
+    std::map<const ExceptClause*, int32_t> exceptionSlots;
     int32_t currentFrameOffset = -32;
     int32_t maxFrameOffset = -32;
     size_t currentFuncRetLabel = 0;
@@ -104,6 +112,14 @@ public:
     size_t lblFileReadLine = 0;
     size_t lblFileReadLines = 0;
     size_t lblThrow = 0;
+    std::optional<size_t> decimalEntry;
+    std::optional<size_t> keyPressEntry;
+    size_t keyReadEvent = 0;
+    std::optional<size_t> mutationEntry;
+    size_t mutationAllocator = 0;
+    size_t lblBoxedToString = 0;
+    size_t lblMultypeToString = 0;
+    bool usesMultypeFormatting = false;
 
     std::map<std::string, ThavaType> listElemTypes;
     ThavaType lastCollectionElemType = ThavaType::UNKNOWN;
@@ -113,15 +129,23 @@ public:
 
     void setOptLevel(int level) { optLevel = level; }
 
+    void roundFloat(x86::Xmm reg) {
+        enc.cvtsd2ss(reg, reg);
+        enc.cvtss2sd(reg, reg);
+    }
+
     // Truncates a 64-bit value in `r` to the declared integer width and
     // sign-extends it back: <int> = 32-bit, <int16> = 16-bit, <int64> = 64-bit.
     void narrowIntReg(x86::Reg r, const std::string& width) {
         if (width == "int64") return;
-        uint8_t bits = (width == "int16") ? 16 : 32;
+        const auto unsignedBits = unsignedWidth(width);
+        if (unsignedBits == 64) return;
+        const uint8_t bits = unsignedBits ? unsignedBits : (width == "int16" ? 16 : 32);
         // Shift the whole 64-bit register so the sign bit of the target width
         // lands in bit 63, then shift back to sign-extend.
         enc.shl_ri(r, 64 - bits);
-        enc.sar_ri(r, 64 - bits);
+        if (unsignedBits) enc.shr_ri(r, 64 - bits);
+        else enc.sar_ri(r, 64 - bits);
     }
 
     // Top-level variables (globals) live in the program frame. A data cell holds
@@ -145,8 +169,16 @@ public:
     // First free frame slot of the program body (after the globals).
     int32_t programFrameBase = -32;
 
-    // dst = address of a global slot: the program frame pointer plus the slot
-    // offset (globals live in the frame of the program body).
+    std::optional<uint32_t> randomState;
+    size_t randomIntEntry = 0;
+    size_t randomRealEntry = 0;
+    size_t randomSecureEntry = 0;
+
+    std::optional<size_t> linuxMessageBoxEntry;
+    std::optional<size_t> messageBoxEntry;
+    std::optional<size_t> messageBoxHook;
+
+    // dst = address of a global slot in the program frame.
     void emitGlobalBase(x86::Reg dst, int32_t slotOffset = 0) {
         enc.lea_rip_rdata(dst, globalBaseCell);
         enc.mov_rm(dst, dst, 0);
@@ -199,6 +231,8 @@ public:
     void enterFunctionScope() {
         invalidateRegCache();
         scopeStack.push_back({});
+        localSlots.clear();
+        exceptionSlots.clear();
     }
 
     void exitFunctionScope() {
@@ -220,12 +254,64 @@ public:
         return nullptr;
     }
 
-    int32_t declareVar(const std::string& name, ThavaType type, const std::string& customType = "") {
+    int32_t allocateFrameSlot() {
         currentFrameOffset -= 8;
-        if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-        VarInfo info{ currentFrameOffset, type, customType };
-        scopeStack.back()[name] = info;
+        maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
         return currentFrameOffset;
+    }
+
+    int32_t declareVar(const std::string& name, ThavaType type, const std::string& customType = "",
+                       std::optional<int32_t> reserved = std::nullopt) {
+        const auto offset = reserved ? *reserved : allocateFrameSlot();
+        scopeStack.back()[name] = VarInfo{offset, type, customType};
+        return offset;
+    }
+
+    void reserveLocalSlots(const std::vector<ASTPtr>& statements, bool programBody = false) {
+        for (const auto& stmt : statements) {
+            if (programBody) {
+                const auto* decl = dynamic_cast<const VarDeclNode*>(stmt.get());
+                if (decl && globalVarSlots.count(decl->varName)) continue;
+            }
+            reserveLocalSlots(stmt.get());
+        }
+    }
+
+    // A condition emitted before a loop body can execute again after the body's
+    // declarations. Keep all named locals above the reusable expression slots.
+    // Names still become visible, and values still initialize, at the declaration.
+    void reserveLocalSlots(const ASTNode* node) {
+        if (dynamic_cast<const VarDeclNode*>(node)) {
+            localSlots.emplace(node, allocateFrameSlot());
+        } else if (const auto* block = dynamic_cast<const BlockNode*>(node)) {
+            reserveLocalSlots(block->statements);
+        } else if (const auto* branch = dynamic_cast<const IfNode*>(node)) {
+            reserveLocalSlots(branch->thenBranch.get());
+            reserveLocalSlots(branch->elseBranch.get());
+        } else if (const auto* loop = dynamic_cast<const WhileNode*>(node)) {
+            reserveLocalSlots(loop->body.get());
+        } else if (const auto* loop = dynamic_cast<const ForNode*>(node)) {
+            reserveLocalSlots(loop->init.get());
+            reserveLocalSlots(loop->body.get());
+            reserveLocalSlots(loop->update.get());
+        } else if (const auto* loop = dynamic_cast<const RangeForNode*>(node)) {
+            localSlots.emplace(node, allocateFrameSlot());
+            reserveLocalSlots(loop->body.get());
+        } else if (const auto* loop = dynamic_cast<const ForEachNode*>(node)) {
+            localSlots.emplace(node, allocateFrameSlot());
+            reserveLocalSlots(loop->body.get());
+        } else if (const auto* file = dynamic_cast<const FileOpenBlockNode*>(node)) {
+            localSlots.emplace(node, allocateFrameSlot());
+            reserveLocalSlots(file->body);
+        } else if (const auto* handler = dynamic_cast<const TryExceptNode*>(node)) {
+            reserveLocalSlots(handler->tryBody);
+            for (const auto& clause : handler->exceptClauses) {
+                if (!clause.varName.empty()) exceptionSlots.emplace(&clause, allocateFrameSlot());
+                reserveLocalSlots(clause.body);
+            }
+        } else if (const auto* deferred = dynamic_cast<const DeferNode*>(node)) {
+            reserveLocalSlots(deferred->stmt.get());
+        }
     }
 
     void initFormats() {
@@ -260,11 +346,32 @@ public:
 
     void emitCallPrintfFloat(uint32_t fmtOffsetInRdata, x86::Xmm argXmm) {
         if (argXmm != x86::XMM1) enc.movsd_rr(x86::XMM1, argXmm);
-        enc.movsd_mr_rbp(-8, x86::XMM1);
-        enc.mov_rm_rbp(x86::RDX, -8);
+        const auto savedOffset = currentFrameOffset;
+        currentFrameOffset -= 8;
+        if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
+        enc.movsd_mr_rbp(currentFrameOffset, x86::XMM1);
+        enc.mov_rm_rbp(x86::RDX, currentFrameOffset);
+        const auto general = enc.createLabel();
+        const auto done = enc.createLabel();
+        enc.mov_rr(x86::RAX, x86::RDX);
+        enc.mov_ri64(x86::R10, 0x7FFFFFFFFFFFFFFFLL);
+        enc.and_rr(x86::RAX, x86::R10);
+        enc.mov_ri64(x86::R10, 0x412E848000000000LL); // 1e6
+        enc.cmp_rr(x86::RAX, x86::R10);
+        enc.jcc(x86::Cond::B, general);
+        enc.mov_ri64(x86::R10, 0x426D1A94A2000000LL); // 1e12
+        enc.cmp_rr(x86::RAX, x86::R10);
+        enc.jcc(x86::Cond::AE, general);
+        enc.movsd_rr(x86::XMM0, x86::XMM1);
+        emitStringCast(ThavaType::DOUBLE);
+        emitCallPrintf(fmtOffsetInRdata == offFmtFloatNL ? offFmtStrNL : offFmtStr, x86::RAX, true);
+        enc.jmp(done);
 
+        enc.bindLabel(general);
         enc.lea_rip_rdata(x86::RCX, fmtOffsetInRdata);
         enc.call_iat_func("printf");
+        enc.bindLabel(done);
+        currentFrameOffset = savedOffset;
     }
 
     void emitUnicodeCaseHelpers() {
@@ -1710,100 +1817,98 @@ public:
         enc.pop(x86::RBP);
         enc.ret();
 
-        // --- 8.5 _thava_str_substring(s in RCX, start in RDX, end in R8) -> RAX (heap string) ---
+        // 8.5: RCX = string, RDX/R8 = one-based inclusive bounds, R9 = UTF-8 mode.
         lblStrSubstring = enc.createLabel();
         enc.bindLabel(lblStrSubstring);
         enc.push(x86::RBP);
         enc.mov_rr(x86::RBP, x86::RSP);
-        enc.sub_rsp(128);
+        enc.sub_rsp(64);
+        {
+            using namespace x86;
+            const auto clampDone = enc.createLabel(), scan = enc.createLabel(), advance = enc.createLabel();
+            const auto three = enc.createLabel(), four = enc.createLabel(), continuation = enc.createLabel();
+            const auto next = enc.createLabel(), finish = enc.createLabel();
+            const auto empty = enc.createLabel(), done = enc.createLabel();
 
-        enc.mov_mr_rbp(-8, x86::RCX);  // s
-        enc.mov_mr_rbp(-16, x86::RDX); // start
-        enc.mov_mr_rbp(-24, x86::R8);  // end
+            enc.test_rr(RCX, RCX);
+            enc.je(empty);
+            enc.mov_rr(R10, RCX); // byte cursor
+            enc.cmp_ri32(RDX, 1);
+            enc.jge(clampDone);
+            enc.mov_ri64(RDX, 1);
+            enc.bindLabel(clampDone);
+            enc.cmp_rr(R8, RDX);
+            enc.jl(empty);
+            enc.xor_r32(R11, R11); // first result byte, once reached
 
-        size_t emptySubstr = enc.createLabel();
-        size_t exitSubstr = enc.createLabel();
+            enc.bindLabel(scan);
+            enc.movzx_rm8(RAX, R10);
+            enc.test_rr(RAX, RAX);
+            enc.je(finish);
+            enc.cmp_ri32(RDX, 1);
+            enc.jne(advance);
+            enc.mov_rr(R11, R10);
+            enc.bindLabel(advance);
+            enc.sub_ri32(RDX, 1);
+            enc.add_ri32(R10, 1);
+            enc.test_rr(R9, R9);
+            enc.je(next);
+            enc.cmp_ri32(RAX, 0xc2);
+            enc.jcc(Cond::B, next);
+            enc.cmp_ri32(RAX, 0xf4);
+            enc.jcc(Cond::A, next);
+            enc.mov_ri64(RCX, 1);
+            enc.cmp_ri32(RAX, 0xe0);
+            enc.jcc(Cond::AE, three);
+            enc.jmp(continuation);
+            enc.bindLabel(three);
+            enc.mov_ri64(RCX, 2);
+            enc.cmp_ri32(RAX, 0xf0);
+            enc.jcc(Cond::AE, four);
+            enc.jmp(continuation);
+            enc.bindLabel(four);
+            enc.mov_ri64(RCX, 3);
+            enc.bindLabel(continuation);
+            enc.movzx_rm8(RAX, R10);
+            enc.cmp_ri32(RAX, 0x80);
+            enc.jcc(Cond::B, next);
+            enc.cmp_ri32(RAX, 0xc0);
+            enc.jcc(Cond::AE, next);
+            enc.add_ri32(R10, 1);
+            enc.sub_ri32(RCX, 1);
+            enc.jne(continuation);
+            enc.bindLabel(next);
+            enc.sub_ri32(R8, 1);
+            enc.jne(scan);
 
-        // if (s == null) goto emptySubstr
-        enc.test_rr(x86::RCX, x86::RCX);
-        enc.je(emptySubstr);
+            enc.bindLabel(finish);
+            enc.test_rr(R11, R11);
+            enc.je(empty);
+            enc.sub_rr(R10, R11);
+            enc.mov_mr_rbp(-8, R11);
+            enc.mov_mr_rbp(-16, R10);
+            enc.mov_rr(RCX, R10);
+            enc.add_ri32(RCX, 1);
+            enc.call_iat_func("malloc");
+            enc.test_rr(RAX, RAX);
+            enc.je(empty);
+            enc.mov_mr_rbp(-24, RAX);
+            enc.mov_rr(RCX, RAX);
+            enc.mov_rm_rbp(RDX, -8);
+            enc.mov_rm_rbp(R8, -16);
+            enc.call_iat_func("memcpy");
+            enc.mov_rm_rbp(RAX, -24);
+            enc.mov_rm_rbp(R10, -16);
+            enc.add_rr(R10, RAX);
+            enc.xor_r32(R11, R11);
+            enc.mov_mr8(R10, 0, R11);
+            enc.jmp(done);
 
-        // n = strlen(s)
-        enc.call_iat_func("strlen");
-        enc.mov_mr_rbp(-32, x86::RAX); // n
-
-        // if (n == 0) goto emptySubstr
-        enc.test_rr(x86::RAX, x86::RAX);
-        enc.je(emptySubstr);
-
-        // a = start, b = end
-        // if (a < 1) a = 1;
-        enc.mov_rm_rbp(x86::RAX, -16);
-        enc.mov_ri64(x86::R10, 1);
-        enc.cmp_rr(x86::RAX, x86::R10);
-        size_t aOk = enc.createLabel();
-        enc.jge(aOk);
-        enc.mov_mr_rbp(-16, x86::R10);
-        enc.bindLabel(aOk);
-
-        // if (b > n) b = n;
-        enc.mov_rm_rbp(x86::RAX, -24);
-        enc.mov_rm_rbp(x86::R10, -32);
-        enc.cmp_rr(x86::RAX, x86::R10);
-        size_t bOk = enc.createLabel();
-        enc.jle(bOk);
-        enc.mov_mr_rbp(-24, x86::R10);
-        enc.bindLabel(bOk);
-
-        // if (a > b) goto emptySubstr
-        enc.mov_rm_rbp(x86::RAX, -16);
-        enc.mov_rm_rbp(x86::R10, -24);
-        enc.cmp_rr(x86::RAX, x86::R10);
-        enc.jg(emptySubstr);
-
-        // len = b - a + 1
-        enc.mov_rm_rbp(x86::RAX, -24);
-        enc.mov_rm_rbp(x86::R10, -16);
-        enc.sub_rr(x86::RAX, x86::R10);
-        enc.mov_ri64(x86::R10, 1);
-        enc.add_rr(x86::RAX, x86::R10);
-        enc.mov_mr_rbp(-40, x86::RAX); // len
-
-        // malloc(len + 1)
-        enc.mov_rm_rbp(x86::RCX, -40);
-        enc.mov_ri64(x86::R10, 1);
-        enc.add_rr(x86::RCX, x86::R10);
-        enc.call_iat_func("malloc");
-        enc.mov_mr_rbp(-48, x86::RAX); // dst
-
-        // memcpy(dst, s + a - 1, len)
-        enc.mov_rm_rbp(x86::RCX, -48); // dst
-        enc.mov_rm_rbp(x86::RDX, -8);  // s
-        enc.mov_rm_rbp(x86::R10, -16); // a
-        enc.mov_ri64(x86::R11, 1);
-        enc.sub_rr(x86::R10, x86::R11); // a - 1
-        enc.add_rr(x86::RDX, x86::R10); // s + a - 1
-        enc.mov_rm_rbp(x86::R8, -40);  // len
-        enc.call_iat_func("memcpy");
-
-        // dst[len] = 0
-        enc.mov_rm_rbp(x86::RAX, -48);
-        enc.mov_rm_rbp(x86::R10, -40);
-        enc.add_rr(x86::RAX, x86::R10);
-        enc.mov_ri64(x86::R11, 0);
-        enc.mov_mr8(x86::RAX, 0, x86::R11);
-
-        enc.mov_rm_rbp(x86::RAX, -48);
-        enc.jmp(exitSubstr);
-
-        enc.bindLabel(emptySubstr);
-        enc.mov_ri64(x86::RCX, 1);
-        enc.call_iat_func("malloc");
-        enc.mov_ri64(x86::R10, 0);
-        enc.mov_mr8(x86::RAX, 0, x86::R10);
-
-        enc.bindLabel(exitSubstr);
-        enc.add_rsp(128);
+            enc.bindLabel(empty);
+            enc.lea_rip_rdata(RAX, offEmptyStr);
+            enc.bindLabel(done);
+        }
+        enc.add_rsp(64);
         enc.pop(x86::RBP);
         enc.ret();
 
@@ -2146,9 +2251,16 @@ public:
         enc.jne(hasMsg);
         enc.lea_rip_rdata(x86::RAX, pe.addStringLiteralOffset("Runtime Error!"));
         enc.bindLabel(hasMsg);
-        enc.mov_rr(x86::RDX, x86::RAX);
-        enc.lea_rip_rdata(x86::RCX, pe.addStringLiteralOffset("[Runtime Exception]: %s\n"));
-        enc.call_iat_func("printf");
+        // This path never returns. Realign the stack for the Windows CRT and
+        // use single-argument string formats supported by the Linux runtime.
+        enc.and_ri(x86::RSP, -16);
+        enc.sub_rsp(48);
+        enc.mov_rr(x86::RBP, x86::RSP);
+        enc.mov_mr_rbp(32, x86::RAX);
+        enc.lea_rip_rdata(x86::RDX, pe.addStringLiteralOffset("[Runtime Exception]: "));
+        emitCallPrintf(offFmtStr, x86::RDX, true);
+        enc.mov_rm_rbp(x86::RDX, 32);
+        emitCallPrintf(offFmtStrNL, x86::RDX, true);
         enc.mov_ri64(x86::RCX, 1);
         enc.call_iat_func("exit");
     }
@@ -2228,7 +2340,13 @@ public:
     }
 
     ThavaType getStaticExprType(ASTNode* n) {
+        if (dynamic_cast<DecimalParseNode*>(n)) return ThavaType::DECIMAL;
+        if (auto minus = dynamic_cast<UnaryMinusNode*>(n); minus && minus->decimalArithmetic)
+            return ThavaType::DECIMAL;
+        if (auto binary = dynamic_cast<BinaryOpNode*>(n); binary && binary->decimalOp >= 0)
+            return decimalComparison(binary->decimalOp) ? ThavaType::BOOL : ThavaType::DECIMAL;
         if (!n) return ThavaType::UNKNOWN;
+        if (dynamic_cast<InterpolatedStringNode*>(n)) return ThavaType::STRING;
         if (auto lit = dynamic_cast<LiteralNode*>(n)) return lit->getLitType();
         if (auto v = dynamic_cast<VarNode*>(n)) {
             VarInfo* vi = lookupVar(v->getName());
@@ -2271,8 +2389,707 @@ public:
     // ==========================================
     // EXPRESSION CODE GENERATION
     // ==========================================
-    ThavaType emitExpr(ASTNode* node) {
+    ThavaType emitStringCast(ThavaType srcType, bool unsignedValue = false) {
+        if (srcType == ThavaType::STRING || srcType == ThavaType::DECIMAL) return ThavaType::STRING;
+        if (srcType == ThavaType::NONE) {
+            uint32_t offNone = pe.addStringLiteralOffset("none");
+            enc.lea_rip_rdata(x86::RAX, offNone);
+            return ThavaType::STRING;
+        }
+        currentFrameOffset -= 8;
+        if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
+        int32_t valSlot = currentFrameOffset;
+
+        currentFrameOffset -= 8;
+        if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
+        int32_t bufSlot = currentFrameOffset;
+
+        if (srcType == ThavaType::INT) {
+            enc.mov_mr_rbp(valSlot, x86::RAX);
+            enc.mov_ri64(x86::RCX, 64);
+            enc.call_iat_func("malloc");
+            enc.mov_mr_rbp(bufSlot, x86::RAX);
+
+            enc.mov_rr(x86::RCX, x86::RAX);
+            enc.lea_rip_rdata(x86::RDX, unsignedValue ? pe.addStringLiteralOffset("%llu") : offFmtInt);
+            enc.mov_rm_rbp(x86::R8, valSlot);
+            enc.call_iat_func("sprintf");
+
+            enc.mov_rm_rbp(x86::RAX, bufSlot);
+            return ThavaType::STRING;
+        }
+        if (srcType == ThavaType::FLOAT || srcType == ThavaType::DOUBLE) {
+            enc.movsd_mr_rbp(valSlot, x86::XMM0);
+            enc.mov_ri64(x86::RCX, 384);
+            enc.call_iat_func("malloc");
+            enc.mov_mr_rbp(bufSlot, x86::RAX);
+
+            enc.mov_rr(x86::RCX, x86::RAX);
+            if constexpr (std::is_same_v<TEmitter, ElfEmitter>) {
+                // The zero-libc Linux runtime formats doubles itself.
+                enc.mov_rm_rbp(x86::R8, valSlot);
+                enc.call_iat_func("sprintf_d");
+            } else {
+                enc.lea_rip_rdata(x86::RDX, offFmtFloat6);
+                enc.movsd_rm_rbp(x86::XMM2, valSlot);
+                enc.mov_rm_rbp(x86::R8, valSlot);
+                enc.call_iat_func("sprintf");
+                enc.mov_rm_rbp(x86::RDI, bufSlot);
+                emitTrimTrailingZeros(x86::RDI);
+            }
+
+            enc.mov_rm_rbp(x86::RAX, bufSlot);
+            return ThavaType::STRING;
+        }
+        if (srcType == ThavaType::BOOL) {
+            size_t trueLbl = enc.createLabel();
+            size_t endLbl = enc.createLabel();
+            enc.test_rr(x86::RAX, x86::RAX);
+            enc.jne(trueLbl);
+            enc.lea_rip_rdata(x86::RAX, offStrFalse);
+            enc.jmp(endLbl);
+            enc.bindLabel(trueLbl);
+            enc.lea_rip_rdata(x86::RAX, offStrTrue);
+            enc.bindLabel(endLbl);
+            return ThavaType::STRING;
+        }
+        return ThavaType::STRING;
+    }
+
+    void emitInterpolationPart(ASTNode* part) {
+        const auto type = emitExpr(part);
+        if (type == ThavaType::BOXED) {
+            emitBoxedString();
+        } else if (type == ThavaType::MULTYPE) {
+            emitMultypeString();
+        } else if (type == ThavaType::CUSTOM) {
+            enc.lea_rip_rdata(x86::RAX, pe.addStringLiteralOffset("<struct object>"));
+        } else if (type == ThavaType::INT || type == ThavaType::FLOAT || type == ThavaType::DOUBLE ||
+                   type == ThavaType::BOOL || type == ThavaType::STRING || type == ThavaType::DECIMAL || type == ThavaType::NONE) {
+            const auto savedOffset = currentFrameOffset;
+            emitStringCast(type, part->unsignedBits != 0);
+            currentFrameOffset = savedOffset;
+        } else {
+            std::cerr << "[Native Codegen Error]: This value cannot be interpolated as a string on x86-64.\n";
+            exit(1);
+        }
+    }
+
+    void emitMultypeError(const char* message) {
+        emitThrowCall(nullptr, nullptr, message);
+    }
+
+    void loadMultypeBlock(x86::Reg reg) {
+        using namespace x86;
+        const auto ready = enc.createLabel();
+        enc.test_rr(reg, reg);
+        enc.je(ready);
+        enc.mov_rm(R11, reg, 0);
+        enc.cmp_ri32(R11, THAVA_SEQUENCE_HANDLE);
+        enc.jne(ready);
+        enc.mov_rm(reg, reg, 8);
+        enc.bindLabel(ready);
+    }
+
+    void initMultypeHandle(x86::Reg handle, x86::Reg capacity) {
+        using namespace x86;
+        enc.mov_ri64(R11, THAVA_SEQUENCE_HANDLE);
+        enc.mov_mr(handle, 0, R11);
+        enc.mov_rr(R11, handle);
+        enc.add_ri32(R11, native_multype::handleSize);
+        enc.mov_mr(handle, 8, R11);
+        enc.mov_mr(handle, 16, capacity);
+    }
+
+    void ensureMultypeMutation() {
+        if (!mutationEntry) {
+            mutationEntry = enc.createLabel();
+            mutationAllocator = enc.createLabel();
+        }
+    }
+
+    void mutateMultype(const std::string& name, ListMutation mutation) {
+        using namespace x86;
+        ensureMultypeMutation();
+        const auto saved = currentFrameOffset;
+        currentFrameOffset -= 64;
+        const auto request = currentFrameOffset;
+        maxFrameOffset = std::min(maxFrameOffset, request);
+        loadCollectionPtr(name, lookupVar(name), RAX);
+        enc.mov_mr_rbp(request, RAX);
+        if (mutation.index) {
+            if (emitExpr(mutation.index, ThavaType::INT) != ThavaType::INT)
+                diag::fail("A <multype> list index must be an integer.", mutation.index->span);
+        }
+        else enc.xor_rr(RAX, RAX);
+        enc.mov_mr_rbp(request + 16, RAX);
+        if (mutation.op >= THAVA_LIST_ADD) emitMultypeMutationCall(request, THAVA_LIST_READ);
+        if (mutation.value) {
+            const auto type = emitExpr(mutation.value, dynamic_cast<CollectionNode*>(mutation.value)
+                                       ? ThavaType::MULTYPE : ThavaType::UNKNOWN);
+            if (type == ThavaType::VOID || type == ThavaType::UNKNOWN || type == ThavaType::FILE)
+                diag::fail("This value cannot be stored in a <multype> list.", mutation.value->span);
+            if (type == ThavaType::BOXED) {
+                enc.mov_rm(R10, RAX, 8);
+                enc.mov_rm(RAX, RAX, 0);
+                enc.mov_mr_rbp(request + 24, RAX);
+            } else {
+                if (type == ThavaType::LIST || type == ThavaType::TUPLE) {
+                    const auto element = elemTypeOfIndexedList(mutation.value);
+                    boxPlainSequence(element == ThavaType::UNKNOWN ? ThavaType::INT : element);
+                }
+                if (type == ThavaType::FLOAT || type == ThavaType::DOUBLE) enc.movsd_mr_rbp(request + 24, XMM0);
+                else enc.mov_mr_rbp(request + 24, RAX);
+                enc.mov_ri64(R10, native_multype::tagFor(type == ThavaType::LIST || type == ThavaType::TUPLE
+                                                         ? ThavaType::MULTYPE : type));
+            }
+            enc.mov_mr_rbp(request + 32, R10);
+        } else {
+            enc.xor_rr(RAX, RAX);
+            enc.mov_mr_rbp(request + 24, RAX);
+            enc.mov_mr_rbp(request + 32, RAX);
+        }
+        emitMultypeMutationCall(request, mutation.op);
+        currentFrameOffset = saved;
+    }
+
+    void emitMultypeMutationCall(int32_t request, int op) {
+        using namespace x86;
+        enc.mov_ri64(RAX, op);
+        enc.mov_mr_rbp(request + 8, RAX);
+        enc.lea_rip_label(RAX, mutationAllocator);
+        enc.mov_mr_rbp(request + 40, RAX);
+        enc.lea_rm_rbp(RCX, request);
+        enc.call_label(*mutationEntry);
+        const auto done = enc.createLabel();
+        enc.test_rr(RAX, RAX);
+        enc.je(done);
+        for (size_t i = 1; i < std::size(native_multype::mutationErrors); ++i) {
+            const auto next = enc.createLabel();
+            enc.cmp_ri32(RAX, i);
+            enc.jne(next);
+            emitMultypeError(native_multype::mutationErrors[i]);
+            enc.bindLabel(next);
+        }
+        enc.bindLabel(done);
+    }
+
+    void emitBoxedString() {
+        usesMultypeFormatting = true;
+        enc.call_label(lblBoxedToString);
+    }
+
+    void emitMultypeString() {
+        usesMultypeFormatting = true;
+        enc.call_label(lblMultypeToString);
+    }
+
+    void emitMultypeHelpers() {
+        if (!usesMultypeFormatting) return;
+        using namespace x86;
+        using namespace native_multype;
+        const auto savedOffset = currentFrameOffset;
+        const auto savedMax = maxFrameOffset;
+        const auto done = enc.createLabel();
+        const auto text = enc.createLabel();
+        const auto whole = enc.createLabel();
+        const auto real = enc.createLabel();
+        const auto boolean = enc.createLabel();
+        const auto sequence = enc.createLabel();
+        const auto dictionary = enc.createLabel();
+        const auto function = enc.createLabel();
+        const auto object = enc.createLabel();
+
+        enc.bindLabel(lblBoxedToString);
+        enc.push(RBP);
+        enc.mov_rr(RBP, RSP);
+        enc.sub_rsp(96);
+        enc.mov_mr_rbp(-8, RDI);
+        currentFrameOffset = -32;
+        maxFrameOffset = -32;
+        enc.mov_rm(R10, RAX, tagOffset);
+        for (const auto& [tag, label] : {
+                 std::pair<Tag, size_t>{String, text}, {Integer, whole}, {Real, real},
+                 {Boolean, boolean}, {Decimal, text}, {Sequence, sequence}, {Dictionary, dictionary},
+                 {Function, function}, {Object, object}}) {
+            enc.cmp_ri32(R10, tag);
+            enc.je(label);
+        }
+        auto literal = [&](const char* value) { enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset(value)); };
+        literal("none");
+        enc.jmp(done);
+        enc.bindLabel(dictionary);
+        literal("<dict>");
+        enc.jmp(done);
+        enc.bindLabel(function);
+        literal("<func>");
+        enc.jmp(done);
+        enc.bindLabel(object);
+        literal("<object>");
+        enc.jmp(done);
+        enc.bindLabel(text);
+        enc.mov_rm(RAX, RAX, 0);
+        enc.jmp(done);
+        enc.bindLabel(whole);
+        enc.mov_rm(RAX, RAX, 0);
+        emitStringCast(ThavaType::INT);
+        enc.jmp(done);
+        enc.bindLabel(real);
+        const auto finite = enc.createLabel();
+        const auto infinity = enc.createLabel();
+        const auto positiveInfinity = enc.createLabel();
+        enc.mov_rm(R10, RAX, 0);
+        enc.mov_rr(R11, R10);
+        enc.mov_ri64(RDX, 0x7FFFFFFFFFFFFFFFLL);
+        enc.and_rr(R11, RDX);
+        enc.mov_ri64(RDX, 0x7FF0000000000000LL);
+        enc.cmp_rr(R11, RDX);
+        enc.jcc(Cond::B, finite);
+        enc.je(infinity);
+        literal("nan");
+        enc.jmp(done);
+        enc.bindLabel(infinity);
+        enc.test_rr(R10, R10);
+        enc.jns(positiveInfinity);
+        literal("-inf");
+        enc.jmp(done);
+        enc.bindLabel(positiveInfinity);
+        literal("inf");
+        enc.jmp(done);
+        enc.bindLabel(finite);
+        enc.movsd_rm(XMM0, RAX, 0);
+        emitStringCast(ThavaType::DOUBLE);
+        enc.jmp(done);
+        enc.bindLabel(boolean);
+        enc.mov_rm(RAX, RAX, 0);
+        emitStringCast(ThavaType::BOOL);
+        enc.jmp(done);
+        enc.bindLabel(sequence);
+        enc.mov_rm(RAX, RAX, 0);
+        enc.call_label(lblMultypeToString);
+        enc.bindLabel(done);
+        enc.mov_rm_rbp(RDI, -8);
+        enc.add_rsp(96);
+        enc.pop(RBP);
+        enc.ret();
+
+        // Locals survive calls to the scalar formatters and nested sequences.
+        enc.bindLabel(lblMultypeToString);
+        loadMultypeBlock(RAX);
+        enc.push(RBP);
+        enc.mov_rr(RBP, RSP);
+        enc.sub_rsp(80);
+        enc.mov_mr_rbp(-8, RAX); // source
+        const auto loop = enc.createLabel();
+        const auto append = enc.createLabel();
+        const auto close = enc.createLabel();
+        const auto empty = enc.createLabel();
+        const auto finish = enc.createLabel();
+        enc.test_rr(RAX, RAX);
+        enc.je(empty);
+        enc.mov_rm(R10, RAX, 0);
+        const auto collection = enc.createLabel();
+        enc.cmp_ri32(R10, scalarHeader);
+        enc.jne(collection);
+        enc.add_ri32(RAX, countSize);
+        enc.call_label(lblBoxedToString);
+        enc.jmp(finish);
+        enc.bindLabel(collection);
+        enc.xor_r32(R10, R10);
+        enc.mov_mr_rbp(-16, R10); // index
+        literal("[");
+        enc.mov_mr_rbp(-24, RAX); // output
+        enc.bindLabel(loop);
+        enc.mov_rm_rbp(R10, -8);
+        enc.mov_rm(R11, R10, 0);
+        enc.mov_rm_rbp(RAX, -16);
+        enc.cmp_rr(RAX, R11);
+        enc.jge(close);
+        enc.test_rr(RAX, RAX);
+        enc.je(append);
+        enc.mov_rm_rbp(RCX, -24);
+        enc.lea_rip_rdata(RDX, offListComma);
+        enc.call_label(lblStrConcat);
+        enc.mov_mr_rbp(-24, RAX);
+        enc.bindLabel(append);
+        enc.mov_rm_rbp(RAX, -16);
+        enc.mov_ri64(R11, entrySize);
+        enc.imul_rr(RAX, R11);
+        enc.mov_rm_rbp(R10, -8);
+        enc.add_rr(RAX, R10);
+        enc.add_ri32(RAX, countSize);
+        enc.call_label(lblBoxedToString);
+        enc.mov_rr(RDX, RAX);
+        enc.mov_rm_rbp(RCX, -24);
+        enc.call_label(lblStrConcat);
+        enc.mov_mr_rbp(-24, RAX);
+        enc.mov_rm_rbp(RAX, -16);
+        enc.inc_r(RAX);
+        enc.mov_mr_rbp(-16, RAX);
+        enc.jmp(loop);
+        enc.bindLabel(close);
+        enc.mov_rm_rbp(RCX, -24);
+        enc.lea_rip_rdata(RDX, pe.addStringLiteralOffset("]"));
+        enc.call_label(lblStrConcat);
+        enc.jmp(finish);
+        enc.bindLabel(empty);
+        literal("[]");
+        enc.bindLabel(finish);
+        enc.add_rsp(80);
+        enc.pop(RBP);
+        enc.ret();
+        currentFrameOffset = savedOffset;
+        maxFrameOffset = savedMax;
+    }
+
+    [[noreturn]] static void rejectMixedOperand() {
+        std::cerr << "[Native Codegen Error]: Cast a <multype> element before using it in this operation.\n";
+        exit(1);
+    }
+
+    ThavaType emitUnbox(ThavaType expected, bool strictString = false) {
+        // A pointer tag alone cannot establish a class/struct's nominal type
+        // or turn tagged entries into the plain list/tuple representation.
+        if (expected == ThavaType::CUSTOM || expected == ThavaType::LIST ||
+            expected == ThavaType::TUPLE || expected == ThavaType::FILE ||
+            expected == ThavaType::VOID) {
+            std::cerr << "Codegen Error: Cannot extract <" << typeToString(expected)
+                      << "> directly from a <multype> element.\n";
+            exit(1);
+        }
+        using namespace x86;
+        using namespace native_multype;
+        if (expected == ThavaType::STRING && !strictString) {
+            emitBoxedString();
+            return expected;
+        }
+        const auto payload = enc.createLabel();
+        const auto failure = enc.createLabel();
+        const auto done = enc.createLabel();
+        enc.mov_rm(R10, RAX, tagOffset);
+        enc.cmp_ri32(R10, tagFor(expected));
+        enc.je(payload);
+        if (expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE || expected == ThavaType::INT) {
+            enc.cmp_ri32(R10, expected == ThavaType::INT ? Real : Integer);
+            enc.jne(failure);
+            if (expected == ThavaType::INT) {
+                enc.movsd_rm(XMM0, RAX, 0);
+                enc.cvttsd2si(RAX, XMM0);
+            } else {
+                enc.mov_rm(RAX, RAX, 0);
+                enc.cvtsi2sd(XMM0, RAX);
+            }
+            enc.jmp(done);
+        } else {
+            enc.jmp(failure);
+        }
+        enc.bindLabel(failure);
+        emitMultypeError("Incompatible <multype> element type");
+        enc.bindLabel(payload);
+        if (expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE) enc.movsd_rm(XMM0, RAX, 0);
+        else enc.mov_rm(RAX, RAX, 0);
+        enc.bindLabel(done);
+        return expected;
+    }
+
+    ThavaType emitMultypeLiteral(CollectionNode& collection) {
+        using namespace x86;
+        using namespace native_multype;
+        const auto& elements = collection.getElements();
+        const auto savedOffset = currentFrameOffset;
+        currentFrameOffset -= 8;
+        const auto slot = currentFrameOffset;
+        if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
+        const bool sequence = collection.scalarPayload == ThavaType::UNKNOWN;
+        enc.mov_ri64(RCX, (sequence ? handleSize : 0) + countSize + elements.size() * entrySize);
+        enc.call_iat_func("malloc");
+        enc.mov_mr_rbp(slot, RAX);
+        enc.mov_ri64(R10, sequence ? int64_t(elements.size()) : scalarHeader);
+        if (sequence) initMultypeHandle(RAX, R10);
+        enc.mov_mr(RAX, sequence ? handleSize : 0, R10);
+        for (size_t i = 0; i < elements.size(); ++i) {
+            const bool tuplePayload = i == 1 && collection.unionTypes.count(ThavaType::TUPLE);
+            const auto type = emitExpr(elements[i].get(),
+                tuplePayload || dynamic_cast<CollectionNode*>(elements[i].get()) ? ThavaType::MULTYPE : ThavaType::UNKNOWN);
+            const auto offset = static_cast<int32_t>((sequence ? handleSize : 0) + countSize + i * entrySize);
+            enc.mov_rm_rbp(R11, slot);
+            if (type == ThavaType::BOXED) {
+                enc.mov_rm(R10, RAX, 0);
+                enc.mov_mr(R11, offset, R10);
+                enc.mov_rm(R10, RAX, tagOffset);
+            } else {
+                if (type == ThavaType::UNKNOWN || type == ThavaType::VOID ||
+                    type == ThavaType::LIST || type == ThavaType::TUPLE) {
+                    std::cerr << "[Native Codegen Error]: Use a <multype> value or literal for a nested collection.\n";
+                    exit(1);
+                }
+                if (type == ThavaType::DOUBLE || type == ThavaType::FLOAT) enc.movsd_mr(R11, offset, XMM0);
+                else enc.mov_mr(R11, offset, RAX);
+                enc.mov_ri64(R10, tagFor(type));
+            }
+            enc.mov_mr(R11, offset + tagOffset, R10);
+        }
+        enc.mov_rm_rbp(RAX, slot);
+        currentFrameOffset = savedOffset;
+        return ThavaType::MULTYPE;
+    }
+
+    void boxPlainSequence(ThavaType element) {
+        using namespace x86;
+        using namespace native_multype;
+        const auto done = enc.createLabel();
+        const auto loop = enc.createLabel();
+        enc.test_rr(RAX, RAX);
+        enc.je(done);
+        const auto saved = currentFrameOffset;
+        currentFrameOffset -= 8;
+        maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+        enc.mov_mr_rbp(currentFrameOffset, RAX);
+        enc.mov_rm(RCX, RAX, 0);
+        enc.imul_ri(RCX, entrySize);
+        enc.add_ri32(RCX, handleSize + countSize);
+        enc.call_iat_func("malloc");
+        enc.mov_rm_rbp(R8, currentFrameOffset);
+        enc.mov_rm(R10, R8, 0);
+        initMultypeHandle(RAX, R10);
+        enc.mov_mr(RAX, handleSize, R10);
+        enc.add_ri32(R8, 8);
+        enc.mov_rr(R9, RAX);
+        enc.add_ri32(R9, handleSize + countSize);
+        enc.mov_ri64(RDX, tagFor(element));
+        enc.bindLabel(loop);
+        enc.test_rr(R10, R10);
+        enc.je(done);
+        enc.mov_rm(R11, R8, 0);
+        enc.mov_mr(R9, 0, R11);
+        enc.mov_mr(R9, tagOffset, RDX);
+        enc.add_ri32(R8, 8);
+        enc.add_ri32(R9, entrySize);
+        enc.sub_ri32(R10, 1);
+        enc.jmp(loop);
+        enc.bindLabel(done);
+        currentFrameOffset = saved;
+    }
+
+    ThavaType emitUnionAccess(ASTNode* value, ThavaType member, bool test, const UnionTypes* names = nullptr) {
+        using namespace x86;
+        using namespace native_multype;
+        emitExpr(value);
+        loadMultypeBlock(RAX);
+        const auto invalid = enc.createLabel();
+        const auto done = enc.createLabel();
+        enc.test_rr(RAX, RAX);
+        enc.je(invalid);
+        enc.mov_rm(R10, RAX, 0);
+        enc.cmp_ri32(R10, 2);
+        enc.jne(invalid);
+        enc.mov_rm(R10, RAX, countSize);
+        if (names) {
+            for (auto type : *names) {
+                const auto next = enc.createLabel();
+                enc.cmp_ri32(R10, static_cast<int>(type));
+                enc.jne(next);
+                enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("<" + typeToString(type) + ">"));
+                enc.jmp(done);
+                enc.bindLabel(next);
+            }
+            enc.bindLabel(invalid);
+            enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("<unknown>"));
+            enc.bindLabel(done);
+            return ThavaType::STRING;
+        }
+        enc.cmp_ri32(R10, static_cast<int>(member));
+        enc.jne(invalid);
+        if (!test) {
+            enc.add_ri32(RAX, countSize + entrySize);
+            enc.jmp(done);
+            enc.bindLabel(invalid);
+            emitMultypeError("Union member changed before use");
+            enc.bindLabel(done);
+            return emitUnbox(member == ThavaType::TUPLE ? ThavaType::MULTYPE : member, true);
+        }
+        enc.mov_ri64(RAX, 1);
+        enc.jmp(done);
+        enc.bindLabel(invalid);
+        enc.xor_r32(RAX, RAX);
+        enc.bindLabel(done);
+        return ThavaType::BOOL;
+    }
+
+    ThavaType emitExpr(ASTNode* node, ThavaType expected = ThavaType::UNKNOWN) {
+        if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
+            const bool names = test->tested == ThavaType::UNKNOWN;
+            if (!test->members.empty())
+                return emitUnionAccess(test->base.get(), test->tested, true, names ? &test->members : nullptr);
+            emitExpr(test->base.get());
+            LiteralNode result(names ? test->staticName : (test->staticName == test->testedName ? "true" : "false"),
+                               names ? ThavaType::STRING : ThavaType::BOOL);
+            return emitExpr(&result);
+        }
+        if (auto* var = dynamic_cast<VarNode*>(node); var && var->narrowedType != ThavaType::UNKNOWN) {
+            VarNode storage(var->getName());
+            return emitUnionAccess(&storage, var->narrowedType, false);
+        }
+
+        diag::Scope location(node ? node->span : SourceSpan{});
+        const auto actual = emitExprRaw(node, expected);
+        if (actual == ThavaType::BOXED && expected != ThavaType::UNKNOWN) return emitUnbox(expected);
+        if (expected == ThavaType::MULTYPE && (actual == ThavaType::LIST || actual == ThavaType::TUPLE)) {
+            const auto element = elemTypeOfIndexedList(node);
+            boxPlainSequence(element == ThavaType::UNKNOWN ? ThavaType::INT : element);
+            return ThavaType::MULTYPE;
+        }
+        if ((expected == ThavaType::MULTYPE && actual != ThavaType::MULTYPE) ||
+            (actual == ThavaType::MULTYPE && (expected == ThavaType::LIST || expected == ThavaType::TUPLE))) {
+            std::cerr << "[Native Codegen Error]: Keep mixed collections declared as <multype>.\n";
+            exit(1);
+        }
+        return actual;
+    }
+
+    ThavaType emitKeyPress(KeyPressNode& node) {
+        using namespace x86;
+        constexpr bool windows = std::is_same_v<TEmitter, PeEmitter>;
+        if (!keyPressEntry) {
+            keyPressEntry = enc.createLabel();
+            keyReadEvent = enc.createLabel();
+            if constexpr (windows) pe.addImport("kernel32.dll", "ReadConsoleInputW");
+        }
+
+        const auto saved = currentFrameOffset;
+        currentFrameOffset -= 40;
+        const auto request = currentFrameOffset;
+        maxFrameOffset = std::min(maxFrameOffset, request);
+        if (node.filter)
+            emitExpr(node.filter.get(), node.listFilter ? ThavaType::MULTYPE : ThavaType::STRING);
+        else enc.xor_rr(RAX, RAX);
+        enc.mov_mr_rbp(request, RAX);
+        if (node.prompt) {
+            emitExpr(node.prompt.get(), ThavaType::STRING);
+            emitCallPrintf(offFmtStr, RAX, true);
+            enc.xor_r32(RCX, RCX);
+            enc.call_iat_func("fflush");
+        }
+        enc.mov_ri64(RCX, THAVA_KEY_BUFFER);
+        enc.call_iat_func("malloc");
+        enc.mov_mr_rbp(request + 8, RAX);
+        if constexpr (windows) {
+            enc.mov_ri64(RCX, -10);
+            enc.call_iat_func("GetStdHandle");
+            enc.mov_mr_rbp(request + 16, RAX);
+            enc.mov_rr(RCX, RAX);
+            enc.lea_rm_rbp(RDX, request + 24);
+            enc.call_iat_func("GetConsoleMode");
+            const auto console = enc.createLabel();
+            enc.test_rr(RAX, RAX);
+            enc.jne(console);
+            emitThrowCall(nullptr, nullptr, keyPressErrors[THAVA_KEY_TERMINAL]);
+            enc.bindLabel(console);
+            enc.lea_rip_label(RAX, keyReadEvent);
+            enc.mov_mr_rbp(request + 24, RAX);
+        }
+        enc.mov_ri64(RAX, node.filterKind());
+        enc.mov_mr_rbp(request + 32, RAX);
+        enc.lea_rm_rbp(RCX, request);
+        enc.call_label(*keyPressEntry);
+
+        const auto success = enc.createLabel();
+        enc.test_rr(RAX, RAX);
+        enc.je(success);
+        for (size_t i = 1; i < std::size(keyPressErrors); ++i) {
+            const auto next = enc.createLabel();
+            enc.cmp_ri32(RAX, i);
+            enc.jne(next);
+            emitThrowCall(nullptr, nullptr, keyPressErrors[i]);
+            enc.bindLabel(next);
+        }
+        enc.bindLabel(success);
+        enc.mov_rm_rbp(RAX, request + 8);
+        currentFrameOffset = saved;
+        return ThavaType::STRING;
+    }
+
+    ThavaType emitDecimalOperation(int op, ASTNode* left, ASTNode* right = nullptr) {
+        using namespace x86;
+        if (!decimalEntry) decimalEntry = enc.createLabel();
+        const bool comparison = decimalComparison(op);
+        const auto savedOffset = currentFrameOffset;
+        const auto leftSlot = savedOffset - 8;
+        const auto rightSlot = savedOffset - 16;
+        const auto resultSlot = savedOffset - 24;
+        currentFrameOffset = resultSlot;
+        maxFrameOffset = std::min(maxFrameOffset, resultSlot);
+
+        emitExpr(left);
+        enc.mov_mr_rbp(leftSlot, RAX);
+        if (right) {
+            emitExpr(right);
+            enc.mov_mr_rbp(rightSlot, RAX);
+        }
+        if (!comparison) {
+            enc.mov_ri64(RCX, THAVA_DECIMAL_BUFFER);
+            enc.call_iat_func("malloc");
+            enc.mov_mr_rbp(resultSlot, RAX);
+        }
+
+        enc.mov_ri64(RCX, op);
+        enc.mov_rm_rbp(RDX, leftSlot);
+        if (right) enc.mov_rm_rbp(R8, rightSlot);
+        else enc.xor_rr(R8, R8);
+        if (comparison) enc.xor_rr(R9, R9);
+        else enc.mov_rm_rbp(R9, resultSlot);
+        enc.call_label(*decimalEntry);
+
+        // The runtime returns a signed 32-bit status in EAX.
+        const auto done = enc.createLabel();
+        enc.mov_ri64(R10, 0xffffffff);
+        enc.and_rr(RAX, R10);
+        enc.cmp_ri(RAX, 0);
+        enc.jcc(Cond::E, done);
+        if (comparison) {
+            enc.cmp_ri(RAX, 1);
+            enc.jcc(Cond::E, done);
+        }
+        for (const auto& error : decimalErrors) {
+            const auto next = enc.createLabel();
+            enc.mov_ri64(R10, static_cast<uint32_t>(error.first));
+            enc.cmp_rr(RAX, R10);
+            enc.jcc(Cond::NE, next);
+            emitThrowCall(nullptr, nullptr, error.second);
+            enc.bindLabel(next);
+        }
+        enc.bindLabel(done);
+        if (!comparison) enc.mov_rm_rbp(RAX, resultSlot);
+        currentFrameOffset = savedOffset;
+        return comparison ? ThavaType::BOOL : ThavaType::DECIMAL;
+    }
+
+    ThavaType emitExprRaw(ASTNode* node, ThavaType expected, bool temporaryCRecord = false) {
+        if (auto literal = dynamic_cast<DecimalParseNode*>(node))
+            return emitDecimalOperation(THAVA_DECIMAL_PARSE, literal->text.get());
+        if (auto minus = dynamic_cast<UnaryMinusNode*>(node); minus && minus->decimalArithmetic)
+            return emitDecimalOperation(THAVA_DECIMAL_NEGATE, minus->expr.get());
+        if (auto binary = dynamic_cast<BinaryOpNode*>(node); binary && binary->decimalOp >= 0)
+            return emitDecimalOperation(binary->decimalOp, binary->left.get(), binary->right.get());
         if (!node) return ThavaType::UNKNOWN;
+
+        if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(node)) {
+            emitInterpolationPart(interpolation->parts.front().get());
+            if (interpolation->parts.size() == 1) return ThavaType::STRING;
+            const auto savedOffset = currentFrameOffset;
+            currentFrameOffset -= 8;
+            const auto prefixSlot = currentFrameOffset;
+            if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
+            for (size_t i = 1; i < interpolation->parts.size(); ++i) {
+                enc.mov_mr_rbp(prefixSlot, x86::RAX);
+                emitInterpolationPart(interpolation->parts[i].get());
+                enc.mov_rr(x86::RDX, x86::RAX);
+                enc.mov_rm_rbp(x86::RCX, prefixSlot);
+                enc.call_label(lblStrConcat);
+            }
+            currentFrameOffset = savedOffset;
+            return ThavaType::STRING;
+        }
 
         if (auto lit = dynamic_cast<LiteralNode*>(node)) {
             ThavaType t = lit->getLitType();
@@ -2283,7 +3100,7 @@ public:
             }
             if (t == ThavaType::INT) {
                 try {
-                    int64_t iVal = std::stoll(val);
+                    auto iVal = lit->unsignedBits ? std::stoull(val) : uint64_t(std::stoll(val));
                     if (optLevel >= 1 && iVal == 0) {
                         enc.xor_r32(x86::RAX, x86::RAX);
                     } else {
@@ -2320,8 +3137,22 @@ public:
         }
 
         if (auto cast = dynamic_cast<CastNode*>(node)) {
+            if (cast->targetType == ThavaType::MULTYPE)
+                return emitExpr(cast->expr.get(), ThavaType::MULTYPE);
             ThavaType srcType = emitExpr(cast->expr.get());
-            if (cast->targetType == srcType) return srcType;
+            if (cast->targetType == ThavaType::STRING && srcType == ThavaType::MULTYPE) {
+                emitMultypeString();
+                return ThavaType::STRING;
+            }
+            if (srcType == ThavaType::BOXED) {
+                auto type = emitUnbox(cast->targetType);
+                if (type == ThavaType::INT) narrowIntReg(x86::RAX, cast->customTarget);
+                return type;
+            }
+            if (cast->targetType == srcType) {
+                if (srcType == ThavaType::INT) narrowIntReg(x86::RAX, cast->customTarget);
+                return srcType;
+            }
 
             // A cast to a collection type is only a type annotation (e.g. <lst>[...]);
             // anything else would silently produce a bogus pointer.
@@ -2381,71 +3212,7 @@ public:
             }
 
             // Target: STRING
-            if (cast->targetType == ThavaType::STRING) {
-                if (srcType == ThavaType::NONE) {
-                    uint32_t offNone = pe.addStringLiteralOffset("none");
-                    enc.lea_rip_rdata(x86::RAX, offNone);
-                    return ThavaType::STRING;
-                }
-                currentFrameOffset -= 8;
-                if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-                int32_t valSlot = currentFrameOffset;
-
-                currentFrameOffset -= 8;
-                if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-                int32_t bufSlot = currentFrameOffset;
-
-                if (srcType == ThavaType::INT) {
-                    enc.mov_mr_rbp(valSlot, x86::RAX);
-                    enc.mov_ri64(x86::RCX, 64);
-                    enc.call_iat_func("malloc");
-                    enc.mov_mr_rbp(bufSlot, x86::RAX);
-
-                    enc.mov_rr(x86::RCX, x86::RAX);
-                    enc.lea_rip_rdata(x86::RDX, offFmtInt);
-                    enc.mov_rm_rbp(x86::R8, valSlot);
-                    enc.call_iat_func("sprintf");
-
-                    enc.mov_rm_rbp(x86::RAX, bufSlot);
-                    return ThavaType::STRING;
-                }
-                if (srcType == ThavaType::FLOAT || srcType == ThavaType::DOUBLE) {
-                    enc.movsd_mr_rbp(valSlot, x86::XMM0);
-                    enc.mov_ri64(x86::RCX, 64);
-                    enc.call_iat_func("malloc");
-                    enc.mov_mr_rbp(bufSlot, x86::RAX);
-
-                    enc.mov_rr(x86::RCX, x86::RAX);
-                    if constexpr (std::is_same_v<TEmitter, ElfEmitter>) {
-                        // The zero-libc Linux runtime formats doubles itself.
-                        enc.mov_rm_rbp(x86::R8, valSlot);
-                        enc.call_iat_func("sprintf_d");
-                    } else {
-                        enc.lea_rip_rdata(x86::RDX, offFmtFloat6);
-                        enc.movsd_rm_rbp(x86::XMM2, valSlot);
-                        enc.mov_rm_rbp(x86::R8, valSlot);
-                        enc.call_iat_func("sprintf");
-                        enc.mov_rm_rbp(x86::RDI, bufSlot);
-                        emitTrimTrailingZeros(x86::RDI);
-                    }
-
-                    enc.mov_rm_rbp(x86::RAX, bufSlot);
-                    return ThavaType::STRING;
-                }
-                if (srcType == ThavaType::BOOL) {
-                    size_t trueLbl = enc.createLabel();
-                    size_t endLbl = enc.createLabel();
-                    enc.test_rr(x86::RAX, x86::RAX);
-                    enc.jne(trueLbl);
-                    enc.lea_rip_rdata(x86::RAX, offStrFalse);
-                    enc.jmp(endLbl);
-                    enc.bindLabel(trueLbl);
-                    enc.lea_rip_rdata(x86::RAX, offStrTrue);
-                    enc.bindLabel(endLbl);
-                    return ThavaType::STRING;
-                }
-                return ThavaType::STRING;
-            }
+            if (cast->targetType == ThavaType::STRING) return emitStringCast(srcType, cast->expr->unsignedBits != 0);
 
             // Target: BOOL
             if (cast->targetType == ThavaType::BOOL) {
@@ -2509,6 +3276,7 @@ public:
         }
 
         if (auto coll = dynamic_cast<CollectionNode*>(node)) {
+            if (expected == ThavaType::MULTYPE) return emitMultypeLiteral(*coll);
             size_t n = coll->getElements().size();
             enc.mov_ri64(x86::RCX, (n + 1) * 8);
             enc.call_iat_func("malloc");
@@ -2583,7 +3351,7 @@ public:
         }
 
         if (auto dictM = dynamic_cast<DictMethodNode*>(node)) {
-            ThavaType baseT = emitExpr(dictM->base.get());
+            emitExpr(dictM->base.get());
             currentFrameOffset -= 8;
             if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
             int32_t dictSlot = currentFrameOffset;
@@ -2943,13 +3711,35 @@ public:
         }
 
         if (auto inNode = dynamic_cast<InNode*>(node)) {
+            using namespace x86;
+            const auto saved = currentFrameOffset;
             ThavaType itemType = emitExpr(inNode->left.get());
-            currentFrameOffset -= 8;
-            if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-            int32_t itemSlot = currentFrameOffset;
-            enc.mov_mr_rbp(itemSlot, x86::RAX);
-
+            currentFrameOffset -= 64;
+            const auto request = currentFrameOffset;
+            maxFrameOffset = std::min(maxFrameOffset, request);
+            const auto itemSlot = request + 24;
+            if (itemType == ThavaType::BOXED) {
+                enc.mov_rm(R10, RAX, 8);
+                enc.mov_rm(RAX, RAX, 0);
+                enc.mov_mr_rbp(itemSlot, RAX);
+            } else {
+                if (itemType == ThavaType::FLOAT || itemType == ThavaType::DOUBLE)
+                    enc.movsd_mr_rbp(itemSlot, XMM0);
+                else enc.mov_mr_rbp(itemSlot, RAX);
+                enc.mov_ri64(R10, native_multype::tagFor(itemType));
+            }
+            enc.mov_mr_rbp(request + 32, R10);
             ThavaType contType = emitExpr(inNode->listExpr.get());
+            if (contType == ThavaType::MULTYPE) {
+                ensureMultypeMutation();
+                enc.mov_mr_rbp(request, RAX);
+                enc.xor_rr(R10, R10);
+                enc.mov_mr_rbp(request + 16, R10);
+                emitMultypeMutationCall(request, THAVA_LIST_CONTAINS);
+                enc.mov_rm_rbp(RAX, request + 48);
+                currentFrameOffset = saved;
+                return ThavaType::BOOL;
+            }
             if (contType == ThavaType::DICT) {
                 currentFrameOffset -= 8;
                 if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
@@ -3025,8 +3815,8 @@ public:
         }
 
         if (auto inpCase = dynamic_cast<InputCaseNode*>(node)) {
-            uint32_t promptOff = pe.addStringLiteralOffset(inpCase->prompt);
-            enc.lea_rip_rdata(x86::RCX, promptOff);
+            emitExpr(inpCase->prompt.get());
+            enc.mov_rr(x86::RCX, x86::RAX);
             enc.mov_ri64(x86::RDX, inpCase->mode == "lower" ? 1 : (inpCase->mode == "upper" ? 2 : 0));
             enc.call_label(lblInputLine);
             return ThavaType::STRING;
@@ -3192,6 +3982,7 @@ public:
             enc.mov_rr(x86::R8, x86::RAX); // end
             enc.mov_rm_rbp(x86::RDX, startSlot); // start
             enc.mov_rm_rbp(x86::RCX, baseSlot);  // s
+            enc.mov_ri64(x86::R9, 1);
             enc.call_label(lblStrSubstring);
             currentFrameOffset = savedOffset;
             return ThavaType::STRING;
@@ -3232,18 +4023,18 @@ public:
             bool isDouble = (tType == ThavaType::DOUBLE || tType == ThavaType::FLOAT ||
                              fType == ThavaType::DOUBLE || fType == ThavaType::FLOAT);
 
-            emitExpr(condExpr->condition.get());
+            emitExpr(condExpr->condition.get(), ThavaType::BOOL);
             enc.test_rr(x86::RAX, x86::RAX);
             enc.je(falseLbl);
 
-            ThavaType tt = emitExpr(condExpr->trueExpr.get());
+            ThavaType tt = emitExpr(condExpr->trueExpr.get(), expected);
             if (isDouble && tt == ThavaType::INT) {
                 enc.cvtsi2sd(x86::XMM0, x86::RAX);
             }
             enc.jmp(endLbl);
 
             enc.bindLabel(falseLbl);
-            ThavaType ft = emitExpr(condExpr->falseExpr.get());
+            ThavaType ft = emitExpr(condExpr->falseExpr.get(), expected);
             if (isDouble && ft == ThavaType::INT) {
                 enc.cvtsi2sd(x86::XMM0, x86::RAX);
             }
@@ -3256,7 +4047,7 @@ public:
             std::string op = bin->op;
 
             // --- OPTIMIZATION (optLevel >= 1): Immediate & Direct Local Variable Operations ---
-            if (optLevel >= 1) {
+            if (optLevel >= 1 && !bin->unsignedOperands) {
                 // 1. Right operand is an integer literal
                 if (auto litR = dynamic_cast<LiteralNode*>(bin->right.get())) {
                     if (litR->getLitType() == ThavaType::INT) {
@@ -3266,6 +4057,7 @@ public:
                         if (op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" ||
                             op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") {
                             ThavaType lt = emitExpr(bin->left.get());
+                            if (lt == ThavaType::BOXED || lt == ThavaType::MULTYPE) rejectMixedOperand();
                             if (lt == ThavaType::INT) {
                                 if (op == "+") {
                                     if (imm == 1) enc.inc_r(x86::RAX);
@@ -3337,6 +4129,7 @@ public:
                     if (viR && viR->type == ThavaType::INT) {
                         if (op == "+" || op == "-" || op == "*") {
                             ThavaType lt = emitExpr(bin->left.get());
+                            if (lt == ThavaType::BOXED || lt == ThavaType::MULTYPE) rejectMixedOperand();
                             if (lt == ThavaType::INT) {
                                 enc.mov_rm_rbp(x86::R10, viR->offset);
                                 if (op == "+") enc.add_rr(x86::RAX, x86::R10);
@@ -3355,6 +4148,7 @@ public:
                         int64_t imm = 0;
                         try { imm = std::stoll(litL->getVal()); } catch (...) {}
                         ThavaType rt = emitExpr(bin->right.get());
+                        if (rt == ThavaType::BOXED || rt == ThavaType::MULTYPE) rejectMixedOperand();
                         if (rt == ThavaType::INT) {
                             if (op == "+") {
                                 if (imm == 1) enc.inc_r(x86::RAX);
@@ -3381,6 +4175,7 @@ public:
 
             int32_t savedOffset = currentFrameOffset;
             ThavaType lt = emitExpr(bin->left.get());
+            if (lt == ThavaType::BOXED || lt == ThavaType::MULTYPE) rejectMixedOperand();
 
             currentFrameOffset -= 8;
             if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
@@ -3393,6 +4188,7 @@ public:
             }
 
             ThavaType rt = emitExpr(bin->right.get());
+            if (rt == ThavaType::BOXED || rt == ThavaType::MULTYPE) rejectMixedOperand();
 
             // String concat
             if (op == "+" && lt == ThavaType::STRING && rt == ThavaType::STRING) {
@@ -3456,7 +4252,14 @@ public:
                 if (op == "+") { enc.addsd_rr(x86::XMM0, x86::XMM1); return ThavaType::DOUBLE; }
                 if (op == "-") { enc.subsd_rr(x86::XMM0, x86::XMM1); return ThavaType::DOUBLE; }
                 if (op == "*") { enc.mulsd_rr(x86::XMM0, x86::XMM1); return ThavaType::DOUBLE; }
-                if (op == "/") { enc.divsd_rr(x86::XMM0, x86::XMM1); return ThavaType::DOUBLE; }
+                if (op == "/" || op == "//") {
+                    enc.divsd_rr(x86::XMM0, x86::XMM1);
+                    if (op == "//") {
+                        enc.cvttsd2si(x86::RAX, x86::XMM0);
+                        return ThavaType::INT;
+                    }
+                    return ThavaType::DOUBLE;
+                }
                 if (op == "**") {
                     enc.call_iat_func("pow");
                     return ThavaType::DOUBLE;
@@ -3485,15 +4288,8 @@ public:
             if (op == "+") { enc.add_rr(x86::RAX, x86::R10); return ThavaType::INT; }
             if (op == "-") { enc.sub_rr(x86::RAX, x86::R10); return ThavaType::INT; }
             if (op == "*") { enc.imul_rr(x86::RAX, x86::R10); return ThavaType::INT; }
-            if (op == "//" || op == "/") {
-                enc.cqo();
-                enc.idiv_r(x86::R10);
-                return ThavaType::INT;
-            }
-            if (op == "%") {
-                enc.cqo();
-                enc.idiv_r(x86::R10);
-                enc.mov_rr(x86::RAX, x86::RDX);
+            if (op == "//" || op == "/" || op == "%") {
+                emitIntegerDivision(x86::R10, op == "%", bin->unsignedOperands);
                 return ThavaType::INT;
             }
             if (op == "band") { enc.and_rr(x86::RAX, x86::R10); return ThavaType::INT; }
@@ -3506,7 +4302,8 @@ public:
             }
             if (op == "bshr") {
                 enc.mov_rr(x86::RCX, x86::R10);
-                enc.sar_cl(x86::RAX);
+                if (bin->unsignedOperands) enc.shr_cl(x86::RAX);
+                else enc.sar_cl(x86::RAX);
                 return ThavaType::INT;
             }
             if (op == "**") {
@@ -3564,10 +4361,10 @@ public:
             }
             if (op == "==") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::E); return ThavaType::BOOL; }
             if (op == "!=") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::NE); return ThavaType::BOOL; }
-            if (op == "<")  { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::L); return ThavaType::BOOL; }
-            if (op == "<=") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::LE); return ThavaType::BOOL; }
-            if (op == ">")  { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::G); return ThavaType::BOOL; }
-            if (op == ">=") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::GE); return ThavaType::BOOL; }
+            if (op == "<")  { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(bin->unsignedOperands ? x86::Cond::B : x86::Cond::L); return ThavaType::BOOL; }
+            if (op == "<=") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(bin->unsignedOperands ? x86::Cond::BE : x86::Cond::LE); return ThavaType::BOOL; }
+            if (op == ">")  { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(bin->unsignedOperands ? x86::Cond::A : x86::Cond::G); return ThavaType::BOOL; }
+            if (op == ">=") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(bin->unsignedOperands ? x86::Cond::AE : x86::Cond::GE); return ThavaType::BOOL; }
             if (op == "and") {
                 enc.test_rr(x86::RAX, x86::RAX);
                 enc.setcc_to_rax(x86::Cond::NE);
@@ -3593,47 +4390,79 @@ public:
                 enc.mov_rr(x86::RCX, x86::RAX);
                 enc.call_label(lblRandChoice);
                 return ThavaType::STRING;
-            } else if (randCall->funcName == "randint") {
-                if (randCall->args.size() == 2) {
-                    emitExpr(randCall->args[0].get());
-                    currentFrameOffset -= 8;
-                    if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-                    int32_t aSlot = currentFrameOffset;
-                    enc.mov_mr_rbp(aSlot, x86::RAX);
-
-                    emitExpr(randCall->args[1].get());
-                    enc.mov_rm_rbp(x86::R10, aSlot);
-                    enc.sub_rr(x86::RAX, x86::R10);
-                    enc.mov_ri64(x86::R11, 1);
-                    enc.add_rr(x86::RAX, x86::R11);
-                    currentFrameOffset -= 8;
-                    if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-                    int32_t rangeSlot = currentFrameOffset;
-                    enc.mov_mr_rbp(rangeSlot, x86::RAX);
-
-                    enc.call_iat_func("rand");
-                    enc.mov_rm_rbp(x86::R10, rangeSlot);
-                    enc.cqo();
-                    enc.idiv_r(x86::R10);
-                    enc.mov_rm_rbp(x86::RAX, aSlot);
-                    enc.add_rr(x86::RAX, x86::RDX);
-                    return ThavaType::INT;
-                } else {
-                    enc.call_iat_func("rand");
-                    enc.mov_ri64(x86::R10, 11);
-                    enc.cqo();
-                    enc.idiv_r(x86::R10);
-                    enc.mov_rr(x86::RAX, x86::RDX);
-                    return ThavaType::INT;
-                }
-            } else { // rand()
-                enc.call_iat_func("rand");
-                enc.cvtsi2sd(x86::XMM0, x86::RAX);
-                uint32_t cOff = pe.addDoubleLiteralOffset(std::is_same_v<TEmitter, ElfEmitter> ? 2147483647.0 : 32767.0);
-                enc.movsd_rip_rdata(x86::XMM1, cOff);
-                enc.divsd_rr(x86::XMM0, x86::XMM1);
-                return ThavaType::DOUBLE;
             }
+
+            using namespace x86;
+            const bool real = randCall->funcName == "rand";
+            const bool secure = randCall->funcName == "randsecint";
+            if (!randomState) {
+                randomState = pe.addDataSlot(16);
+                randomIntEntry = enc.createLabel();
+                randomRealEntry = enc.createLabel();
+                randomSecureEntry = enc.createLabel();
+            }
+            const auto entry = secure ? randomSecureEntry : (real ? randomRealEntry : randomIntEntry);
+            const auto savedFrame = currentFrameOffset;
+            currentFrameOffset -= 16;
+            maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+            const int32_t first = currentFrameOffset;
+            const int32_t last = first + 8;
+            if (randCall->args.size() == 2) {
+                for (int i = 0; i < 2; ++i) {
+                    const auto type = emitExpr(randCall->args[i].get());
+                    const auto slot = first + i * 8;
+                    if (real) {
+                        if (type != ThavaType::FLOAT && type != ThavaType::DOUBLE)
+                            enc.cvtsi2sd(XMM0, RAX);
+                        enc.movsd_mr_rbp(slot, XMM0);
+                    } else {
+                        if (type == ThavaType::FLOAT || type == ThavaType::DOUBLE)
+                            enc.cvttsd2si(RAX, XMM0);
+                        enc.mov_mr_rbp(slot, RAX);
+                    }
+                }
+                enc.mov_rm_rbp(R8, first);
+                enc.mov_rm_rbp(R9, last);
+            } else {
+                if (secure) {
+                    enc.mov_ri64(R8, INT64_MIN);
+                    enc.mov_ri64(R9, INT64_MAX);
+                } else {
+                    enc.xor_r32(R8, R8);
+                    enc.mov_ri64(R9, real ? 0x3ff0000000000000ULL : 10);
+                }
+            }
+            if (secure) enc.lea_rm_rbp(RCX, first);
+            else enc.lea_rip_rdata(RCX, *randomState);
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                pe.addImport("bcrypt.dll", "BCryptGenRandom");
+                enc.load_iat_func(RDX, "BCryptGenRandom");
+                enc.call_label(entry);
+            } else {
+                // The ELF entry stack may differ from Win64's call alignment.
+                enc.xor_r32(RDX, RDX);
+                currentFrameOffset -= 8;
+                maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+                enc.mov_mr_rbp(currentFrameOffset, RSP);
+                enc.mov_ri64(R11, -16);
+                enc.and_rr(RSP, R11);
+                enc.sub_rsp(32); // Win64 shadow space for the embedded helper.
+                enc.call_label(entry);
+                enc.mov_rm_rbp(RSP, currentFrameOffset);
+            }
+            if (secure) {
+                const auto success = enc.createLabel();
+                enc.test_rr(RAX, RAX);
+                enc.jne(success);
+                emitThrowCall(nullptr, nullptr, "randsecint(): system randomness unavailable");
+                enc.bindLabel(success);
+                enc.mov_rm_rbp(RAX, first);
+            } else if (real) {
+                enc.mov_mr_rbp(first, RAX);
+                enc.movsd_rm_rbp(XMM0, first);
+            }
+            currentFrameOffset = savedFrame;
+            return real ? ThavaType::DOUBLE : ThavaType::INT;
         }
 
         if (auto call = dynamic_cast<CallNode*>(node)) {
@@ -3655,7 +4484,7 @@ public:
                 return ThavaType::INT;
             }
 
-            // Built-in min()/max() — unless the program defines its own function with that name
+            // Built-in min()/max() â€” unless the program defines its own function with that name
             if ((call->name == "min" || call->name == "max") && functions.find(call->name) == functions.end()) {
                 if (call->args.size() != 2) {
                     std::cerr << "[Native Codegen Error]: " << call->name
@@ -3712,8 +4541,8 @@ public:
                     const auto& dlinfo = dlit->second;
                     std::vector<int32_t> argSlots;
                     for (size_t i = 0; i < call->args.size(); ++i) {
-                        ThavaType argType = emitExpr(call->args[i].get());
                         ThavaType pt = (i < dlinfo.paramTypes.size()) ? dlinfo.paramTypes[i] : ThavaType::INT;
+                        ThavaType argType = emitExpr(call->args[i].get(), pt);
                         if ((pt == ThavaType::FLOAT || pt == ThavaType::DOUBLE) && argType == ThavaType::INT) {
                             enc.cvtsi2sd(x86::XMM0, x86::RAX);
                             argType = ThavaType::DOUBLE;
@@ -3770,7 +4599,7 @@ public:
                                               (int64_t)dlinfo.libTextRva + (int64_t)dlinfo.funcOffset);
                         enc.call_r(x86::RAX);
                     } else {
-                        enc.call_iat_func(call->name);
+                        enc.call_iat_func(dlinfo.libBasename + ":" + dlinfo.name);
                     }
                     currentFrameOffset = savedOffset;
                     return dlinfo.retType;
@@ -3778,6 +4607,8 @@ public:
 
                 // Check if call->name is a function pointer / callback variable!
                 VarInfo* vi = lookupVar(call->name);
+                if (vi && vi->type != ThavaType::FUNC)
+                    diag::fail("Cannot call non-function variable '" + call->name + "'.", call->span);
                 if (vi) {
                     int32_t savedOffset = currentFrameOffset;
                     std::vector<int32_t> argSlots;
@@ -3822,8 +4653,8 @@ public:
             int32_t savedOffset = currentFrameOffset;
             std::vector<int32_t> argSlots;
             for (size_t i = 0; i < call->args.size(); ++i) {
-                ThavaType argType = emitExpr(call->args[i].get());
                 ThavaType pt = (i < fi.params.size()) ? fi.params[i].first : ThavaType::UNKNOWN;
+                ThavaType argType = emitExpr(call->args[i].get(), pt);
                 if ((pt == ThavaType::FLOAT || pt == ThavaType::DOUBLE) && argType == ThavaType::INT) {
                     enc.cvtsi2sd(x86::XMM0, x86::RAX);
                     argType = ThavaType::DOUBLE;
@@ -3889,26 +4720,13 @@ public:
             return fi.returnType;
         }
 
+        if (auto press = dynamic_cast<KeyPressNode*>(node)) return emitKeyPress(*press);
         if (auto inp = dynamic_cast<InputNode*>(node)) {
-            if (inp->inputType == ThavaType::STRING) {
-                uint32_t promptOff = pe.addStringLiteralOffset(inp->prompt);
-                enc.lea_rip_rdata(x86::RCX, promptOff);
-                enc.mov_ri64(x86::RDX, 0); // mode = 0 (none)
-                enc.call_label(lblInputLine);
-                return ThavaType::STRING;
-            }
-
-            // Read a whole line for every non-string type. Using scanf("%d")
-            // left invalid input (e.g. "abc") in the stream, which made the
-            // next key.input read the same garbage and never consume a line.
-            if (!inp->prompt.empty()) {
-                uint32_t off = pe.addStringLiteralOffset(inp->prompt);
-                enc.lea_rip_rdata(x86::RCX, off);
-            } else {
-                enc.xor_r32(x86::RCX, x86::RCX);
-            }
+            emitExpr(inp->prompt.get());
+            enc.mov_rr(x86::RCX, x86::RAX);
             enc.mov_ri64(x86::RDX, inp->inputType == ThavaType::BOOL ? 1 : 0);
             enc.call_label(lblInputLine);
+            if (inp->inputType == ThavaType::STRING) return ThavaType::STRING;
 
             currentFrameOffset -= 8;
             if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
@@ -3953,7 +4771,85 @@ public:
         }
 
         if (auto idxNode = dynamic_cast<IndexNode*>(node)) {
+            if (const auto* field = idxNode->cArrayField) {
+                const auto* member = static_cast<MemberAccessNode*>(idxNode->base.get());
+                const auto saved = currentFrameOffset;
+                emitExpr(member->target.get());
+                const auto slot = allocateFrameSlot();
+                enc.mov_mr_rbp(slot, x86::RAX);
+                emitExpr(idxNode->indexExpr.get(), ThavaType::INT);
+                auto bad = enc.createLabel();
+                auto inside = enc.createLabel();
+                enc.cmp_ri(x86::RAX, 0);
+                enc.jl(bad);
+                enc.cmp_ri(x86::RAX, field->arrayCount);
+                enc.jl(inside);
+                enc.bindLabel(bad);
+                emitThrowCall(nullptr, nullptr, "C array index out of bounds.");
+                enc.bindLabel(inside);
+                enc.mov_ri64(x86::R10, field->cBytes);
+                enc.imul_rr(x86::RAX, x86::R10);
+                enc.mov_rm_rbp(x86::R10, slot);
+                enc.add_rr(x86::RAX, x86::R10);
+                currentFrameOffset = saved;
+                return readCField(*field);
+            }
+            using namespace x86;
+            using namespace native_multype;
             ThavaType baseT = emitExpr(idxNode->base.get());
+            if (baseT == ThavaType::BOXED) baseT = emitUnbox(ThavaType::MULTYPE);
+            if (baseT == ThavaType::MULTYPE) {
+                loadMultypeBlock(RAX);
+                if (idxNode->singletonType != ThavaType::UNKNOWN) {
+                    const auto invalid = enc.createLabel();
+                    const auto single = enc.createLabel();
+                    enc.test_rr(RAX, RAX);
+                    enc.je(invalid);
+                    enc.mov_rm(R10, RAX, 0);
+                    enc.cmp_ri32(R10, 1);
+                    enc.je(single);
+                    enc.cmp_ri32(R10, scalarHeader);
+                    enc.je(single);
+                    enc.bindLabel(invalid);
+                    emitMultypeError("Expected exactly one <multype> element");
+                    enc.bindLabel(single);
+                    enc.add_ri32(RAX, countSize);
+                    return emitUnbox(idxNode->singletonType, true);
+                }
+                const auto saved = currentFrameOffset;
+                currentFrameOffset -= 8;
+                const auto slot = currentFrameOffset;
+                if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
+                enc.mov_mr_rbp(slot, RAX);
+                if (emitExpr(idxNode->indexExpr.get(), ThavaType::INT) != ThavaType::INT) {
+                    std::cerr << "[Native Codegen Error]: A <multype> index must be an integer.\n";
+                    exit(1);
+                }
+                const auto valid = enc.createLabel();
+                const auto nonnegative = enc.createLabel();
+                const auto outOfRange = enc.createLabel();
+                enc.mov_rm_rbp(R10, slot);
+                enc.test_rr(R10, R10);
+                enc.je(outOfRange);
+                enc.mov_rm(R11, R10, 0);
+                enc.test_rr(R11, R11);
+                enc.jcc(Cond::L, outOfRange);
+                enc.test_rr(RAX, RAX);
+                enc.jns(nonnegative);
+                enc.add_rr(RAX, R11);
+                enc.bindLabel(nonnegative);
+                enc.cmp_rr(RAX, R11);
+                enc.jcc(Cond::B, valid); // unsigned, so a remaining negative index fails too
+                enc.bindLabel(outOfRange);
+                emitMultypeError("<multype> index out of range");
+                enc.bindLabel(valid);
+                enc.mov_ri64(R11, entrySize);
+                enc.imul_rr(RAX, R11);
+                enc.add_rr(RAX, R10);
+                enc.add_ri32(RAX, countSize);
+                currentFrameOffset = saved;
+                return ThavaType::BOXED;
+            }
             currentFrameOffset -= 8;
             if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
             int32_t baseSlot = currentFrameOffset;
@@ -3966,7 +4862,9 @@ public:
                 enc.mov_rr(x86::RDX, x86::RAX);
                 enc.mov_rr(x86::R8, x86::RAX);  // 1-based end
                 enc.mov_rm_rbp(x86::RCX, baseSlot);
+                enc.mov_ri64(x86::R9, 1);
                 enc.call_label(lblStrSubstring);
+                currentFrameOffset = baseSlot + 8;
                 return ThavaType::STRING;
             }
 
@@ -4051,9 +4949,20 @@ public:
 
         if (auto lenNode = dynamic_cast<LenNode*>(node)) {
             ThavaType argT = emitExpr(lenNode->arg.get());
+            if (argT == ThavaType::BOXED) argT = emitUnbox(ThavaType::MULTYPE);
             if (argT == ThavaType::STRING) {
                 enc.mov_rr(x86::RCX, x86::RAX);
                 enc.call_iat_func("strlen");
+            } else if (argT == ThavaType::MULTYPE) {
+                loadMultypeBlock(x86::RAX);
+                const auto zero = enc.createLabel();
+                enc.test_rr(x86::RAX, x86::RAX);
+                enc.je(zero);
+                enc.mov_rm(x86::RAX, x86::RAX, 0);
+                enc.test_rr(x86::RAX, x86::RAX);
+                enc.jns(zero);
+                emitMultypeError("Cannot take the length of a scalar <multype>");
+                enc.bindLabel(zero);
             } else {
                 enc.mov_rm(x86::RAX, x86::RAX, 0); // count is at offset 0
             }
@@ -4078,6 +4987,12 @@ public:
 
         if (auto clibNode = dynamic_cast<CLibMethodNode*>(node)) {
             return emitCLibMethod(clibNode);
+        }
+        if (auto* call = dynamic_cast<CCallNode*>(node)) {
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                if (const auto* info = call->metadata()) return emitCAttachCall(*call, *info);
+            }
+            diag::fail("Native c." + call->funcName + " requires C ABI metadata on this target.", node->span);
         }
 
         // --- LocVar / ParVar: the current object / the parent sub-object ---
@@ -4206,6 +5121,7 @@ public:
                     argTypes.push_back(at);
                 }
                 emitClassCallArgs(lbl, key, mc->args, thisSlot, argSlots, argTypes);
+                if (ret == ThavaType::FLOAT) roundFloat(x86::XMM0);
                 if (ret == ThavaType::INT) narrowIntReg(x86::RAX, currentFuncRetWidth);
                 return ret;
             }
@@ -4242,7 +5158,25 @@ public:
             }
             const auto& fld = sinfo.fields[fit->second];
 
-            emitExpr(mem->target.get());
+            bool emitted = false;
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                if (const auto* call = dynamic_cast<CCallNode*>(mem->target.get());
+                    call && sinfo.cAlignment && fld.customType.empty()) {
+                    if (const auto* info = call->metadata(); info && !info->result.recordName.empty()) {
+                        emitCAttachCall(*call, *info, false);
+                        if (cRecordInRegister(sinfo.totalSize)) {
+                            const auto saved = currentFrameOffset;
+                            const auto slot = allocateFrameSlot();
+                            enc.mov_mr_rbp(slot, x86::RAX);
+                            enc.lea_rm_rbp(x86::RAX, slot);
+                            currentFrameOffset = saved;
+                        }
+                        emitted = true;
+                    }
+                }
+            }
+            if (!emitted) emitExpr(mem->target.get());
+            if (sinfo.cAlignment) return readCField(fld);
             if (fld.type == ThavaType::DOUBLE) {
                 enc.movsd_rm(x86::XMM0, x86::RAX, fld.offset);
                 return ThavaType::DOUBLE;
@@ -4251,7 +5185,7 @@ public:
                 enc.cvtss2sd(x86::XMM0, x86::XMM0);
                 return ThavaType::FLOAT;
             } else {
-                enc.mov_rm(x86::RAX, x86::RAX, fld.offset);
+                readCWord(x86::RAX, x86::RAX, fld.offset, fld.cBytes, fld.cSigned);
                 return fld.type;
             }
         }
@@ -4282,9 +5216,14 @@ public:
                 argTypes.push_back(at);
             }
 
-            // 2. Allocate heap memory for struct via malloc
-            enc.mov_ri64(x86::RCX, sinfo.totalSize);
-            enc.call_iat_func("malloc");
+            // Direct by-value C arguments only need storage for the current call.
+            if (temporaryCRecord) {
+                const auto area = allocateCRecordTemp(sinfo.totalSize, sinst->span);
+                enc.lea_rm_rbp(x86::RAX, area);
+            } else {
+                enc.mov_ri64(x86::RCX, sinfo.totalSize);
+                enc.call_iat_func("malloc");
+            }
             currentFrameOffset -= 8;
             if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
             int32_t ptrSlot = currentFrameOffset;
@@ -4301,18 +5240,25 @@ public:
                 const auto& f = sinfo.fields[i];
                 enc.mov_rm_rbp(x86::RCX, ptrSlot);
                 if (f.type == ThavaType::FLOAT) {
-                    enc.movsd_rm_rbp(x86::XMM0, argSlots[i]);
-                    if (argTypes[i] == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    if (argTypes[i] == ThavaType::INT) {
+                        enc.mov_rm_rbp(x86::RAX, argSlots[i]);
+                        enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    } else enc.movsd_rm_rbp(x86::XMM0, argSlots[i]);
                     enc.cvtsd2ss(x86::XMM0, x86::XMM0);
                     enc.movss_mr(x86::RCX, f.offset, x86::XMM0);
                 } else if (f.type == ThavaType::DOUBLE) {
-                    enc.movsd_rm_rbp(x86::XMM0, argSlots[i]);
-                    if (argTypes[i] == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    if (argTypes[i] == ThavaType::INT) {
+                        enc.mov_rm_rbp(x86::RAX, argSlots[i]);
+                        enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    } else enc.movsd_rm_rbp(x86::XMM0, argSlots[i]);
                     enc.movsd_mr(x86::RCX, f.offset, x86::XMM0);
                 } else {
                     enc.mov_rm_rbp(x86::RAX, argSlots[i]);
-                    if (f.type == ThavaType::INT) narrowIntReg(x86::RAX, f.customType);
-                    enc.mov_mr(x86::RCX, f.offset, x86::RAX);
+                    if (sinfo.cAlignment) writeCField(f);
+                    else {
+                        if (f.type == ThavaType::INT) narrowIntReg(x86::RAX, f.customType);
+                        enc.mov_mr(x86::RCX, f.offset, x86::RAX);
+                    }
                 }
             }
 
@@ -4496,6 +5442,12 @@ public:
     }
 
     ThavaType emitListMethod(ListMethodNode* lm) {
+        const auto* local = lookupVar(lm->varName);
+        const auto type = local ? local->type : globalEnv->get(lm->varName);
+        if (type == ThavaType::MULTYPE) {
+            mutateMultype(lm->varName, listMutation(*lm));
+            return ThavaType::VOID;
+        }
         if (!lookupVar(lm->varName) && isGlobalName(lm->varName) &&
             (lm->method != "addval" || lm->args.size() != 1)) {
             std::cerr << "[Codegen Error]: Unsupported native global list operation: " << lm->method << "\n";
@@ -4670,7 +5622,7 @@ public:
         // 5. Open succeeded: declare file variable in new scope
         enc.bindLabel(openSuccessLbl);
         enterScope();
-        int32_t fileVarOffset = declareVar(fileBlock->varName, ThavaType::FILE);
+        int32_t fileVarOffset = declareVar(fileBlock->varName, ThavaType::FILE, "", localSlots.at(fileBlock));
         enc.mov_mr_rbp(fileVarOffset, x86::RAX); // store FILE*
 
         // 6. Execute body statements
@@ -4888,6 +5840,29 @@ public:
         }
 
         if (osNode->method == "showmessagebox") {
+            if constexpr (std::is_same_v<TEmitter, ElfEmitter>) {
+                using namespace x86;
+                emitExpr(osNode->args[0].get());
+                emitExpr(osNode->args[1].get());
+                currentFrameOffset -= 8;
+                const auto title = currentFrameOffset;
+                enc.mov_mr_rbp(title, RAX);
+                emitExpr(osNode->args[2].get());
+                currentFrameOffset -= 8;
+                const auto text = currentFrameOffset;
+                maxFrameOffset = std::min(maxFrameOffset, text);
+                enc.mov_mr_rbp(text, RAX);
+                const auto type = emitExpr(osNode->args[3].get());
+                enc.xor_r32(R8, R8);
+                enc.xor_r32(R9, R9);
+                enc.mov_rr(type == ThavaType::STRING ? R9 : R8, RAX);
+                enc.mov_rm_rbp(RCX, title);
+                enc.mov_rm_rbp(RDX, text);
+                if (!linuxMessageBoxEntry) linuxMessageBoxEntry = enc.createLabel();
+                enc.call_label(*linuxMessageBoxEntry);
+                return ThavaType::INT;
+            }
+            const auto options = osNode->messageBoxOptions();
             if (osNode->args.size() >= 4) {
                 // Title (args[1])
                 emitExpr(osNode->args[1].get());
@@ -4905,6 +5880,7 @@ public:
 
                 auto parseIconFlag = [](ASTNode* n) -> int {
                     if (auto lit = dynamic_cast<LiteralNode*>(n)) {
+                        if (lit->getLitType() == ThavaType::NONE) return 0;
                         if (lit->getLitType() == ThavaType::INT) return std::stoi(lit->getVal());
                         if (lit->getLitType() == ThavaType::STRING) {
                             std::string s = lit->getVal();
@@ -4940,28 +5916,79 @@ public:
                 int btnFlag = parseButtonFlag(osNode->args[3].get());
 
                 if (iconFlag >= 0 && btnFlag >= 0) {
-                    uint32_t uType = (uint32_t)(iconFlag | btnFlag | 0x40000 /* MB_TOPMOST */);
+                    uint32_t uType = (uint32_t)(iconFlag | btnFlag);
                     enc.mov_ri64(x86::R9, uType);
                 } else {
-                    emitExpr(osNode->args[0].get());
+                    if (iconFlag < 0) emitExpr(osNode->args[0].get());
+                    else enc.mov_ri64(x86::RAX, iconFlag);
                     currentFrameOffset -= 8;
                     if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
                     enc.mov_mr_rbp(currentFrameOffset, x86::RAX);
                     int32_t slotIcon = currentFrameOffset;
 
-                    emitExpr(osNode->args[3].get());
-                    enc.mov_rr(x86::R9, x86::RAX);
+                    if (btnFlag < 0) {
+                        emitExpr(osNode->args[3].get());
+                        enc.mov_rr(x86::R9, x86::RAX);
+                    } else enc.mov_ri64(x86::R9, btnFlag);
                     enc.mov_rm_rbp(x86::R10, slotIcon);
-                    enc.or_rr(x86::R9, x86::R10);
-                    enc.mov_ri64(x86::R10, 0x40000);
                     enc.or_rr(x86::R9, x86::R10);
                 }
 
-                // RCX = 0 (hWnd), RDX = content, R8 = title, R9 = uType
-                enc.xor_r32(x86::RCX, x86::RCX);
-                enc.mov_rm_rbp(x86::RDX, slotContent);
-                enc.mov_rm_rbp(x86::R8, slotTitle);
-                enc.call_iat_func("MessageBoxA");
+                if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                    pe.requireCommonControlsV6();
+                    using namespace windows_message_box;
+                    if (!messageBoxEntry) {
+                        messageBoxEntry = enc.createLabel();
+                        const auto resume = enc.createLabel();
+                        enc.jmp(resume);
+                        enc.bindLabel(*messageBoxEntry);
+                        enc.code.insert(enc.code.end(), std::begin(x64), std::end(x64));
+                        enc.bindLabel(resume);
+                    }
+                    if ((options & 2) && !messageBoxHook) {
+                        messageBoxHook = enc.createLabel();
+                        const auto resume = enc.createLabel();
+                        const auto hookBody = enc.createLabel();
+                        enc.jmp(resume);
+                        enc.bindLabel(hookBody);
+                        enc.code.insert(enc.code.end(), std::begin(x64) + x64Icon, std::end(x64));
+                        enc.bindLabel(*messageBoxHook);
+                        // Win64 shadow space plus the hook API table and stack alignment.
+                        constexpr int32_t frame = 104;
+                        enc.sub_ri32(x86::RSP, frame);
+                        int32_t slot = 32;
+                        for (const auto& [library, name] : iconImports) {
+                            pe.addImport(library, name);
+                            enc.load_iat_func(x86::RAX, name);
+                            enc.mov_mr_rsp(slot, x86::RAX);
+                            slot += 8;
+                        }
+                        enc.mov_rr(x86::R9, x86::RSP);
+                        enc.add_ri32(x86::R9, 32);
+                        enc.call_label(hookBody);
+                        enc.add_ri32(x86::RSP, frame);
+                        enc.ret();
+                        enc.bindLabel(resume);
+                    }
+                    currentFrameOffset -= static_cast<int32_t>((std::size(mainImports) + 1) * 8);
+                    maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+                    int32_t slot = currentFrameOffset;
+                    for (const auto& [library, name] : mainImports) {
+                        pe.addImport(library, name);
+                        enc.load_iat_func(x86::RAX, name);
+                        enc.mov_mr_rbp(slot, x86::RAX);
+                        slot += 8;
+                    }
+                    if (options & 2) enc.lea_rip_label(x86::RAX, *messageBoxHook);
+                    else enc.xor_r32(x86::RAX, x86::RAX);
+                    enc.mov_mr_rbp(slot, x86::RAX);
+                    enc.lea_rm_rbp(x86::RCX, currentFrameOffset);
+                    enc.mov_rm_rbp(x86::RDX, slotTitle);
+                    enc.mov_rm_rbp(x86::R8, slotContent);
+                    enc.mov_ri64(x86::RAX, options);
+                    enc.mov_mr_rsp(32, x86::RAX);
+                    enc.call_label(*messageBoxEntry);
+                }
             }
             return ThavaType::INT;
         }
@@ -5189,6 +6216,221 @@ public:
         }
 
         return ThavaType::UNKNOWN;
+    }
+
+    std::set<std::pair<std::string, std::string>> qualifiedPEImports;
+
+    void emitIntegerDivision(x86::Reg divisor, bool remainder = false, bool unsignedOperands = false) {
+        const auto nonzero = enc.createLabel();
+        enc.test_rr(divisor, divisor);
+        enc.jne(nonzero);
+        const auto saved = currentFrameOffset;
+        emitThrowCall(nullptr, nullptr, "Division by zero");
+        currentFrameOffset = saved;
+        enc.bindLabel(nonzero);
+        if (unsignedOperands) {
+            enc.xor_r32(x86::RDX, x86::RDX);
+            enc.div_r(divisor);
+        } else {
+            enc.cqo();
+            enc.idiv_r(divisor);
+        }
+        if (remainder) enc.mov_rr(x86::RAX, x86::RDX);
+    }
+
+    static bool cRecordInRegister(int size) {
+        return size == 1 || size == 2 || size == 4 || size == 8;
+    }
+
+    void readCWord(x86::Reg out, x86::Reg base, int offset, int bytes, bool sign = false) {
+        if (bytes == 1) enc.movzx_rm8(out, base, offset);
+        else if (bytes == 2) enc.movzx_rm16(out, base, offset);
+        else if (bytes == 4) {
+            if (sign) enc.movsxd_rm(out, base, offset);
+            else enc.mov_rm32(out, base, offset);
+        } else enc.mov_rm(out, base, offset);
+        if (sign && (bytes == 1 || bytes == 2)) {
+            const auto shift = static_cast<uint8_t>(64 - 8 * bytes);
+            enc.shl_ri(out, shift);
+            enc.sar_ri(out, shift);
+        }
+    }
+
+    void writeCWord(x86::Reg base, int offset, x86::Reg value, int bytes) {
+        if (bytes == 1) enc.mov_mr8(base, offset, value);
+        else if (bytes == 2) enc.mov_mr16(base, offset, value);
+        else if (bytes == 4) enc.mov_mr32(base, offset, value);
+        else enc.mov_mr(base, offset, value);
+    }
+
+    ThavaType readCField(const StructFieldInfo& field) {
+        using namespace x86;
+        if (!field.customType.empty()) {
+            if (field.offset) enc.add_ri(RAX, field.offset);
+        } else if (field.type == ThavaType::FLOAT) {
+            enc.movss_rm(XMM0, RAX, field.offset);
+            enc.cvtss2sd(XMM0, XMM0);
+        } else if (field.type == ThavaType::DOUBLE) {
+            enc.movsd_rm(XMM0, RAX, field.offset);
+        } else if (field.bitWidth) {
+            enc.mov_rr(R11, RAX);
+            enc.xor_r32(RAX, RAX);
+            const int bytes = (field.bitOffset + field.bitWidth + 7) / 8;
+            for (int i = 0; i < bytes; ++i) {
+                enc.movzx_rm8(R10, R11, field.offset + i);
+                if (i) enc.shl_ri(R10, static_cast<uint8_t>(8 * i));
+                enc.or_rr(RAX, R10);
+            }
+            enc.shl_ri(RAX, static_cast<uint8_t>(64 - field.bitWidth - field.bitOffset));
+            if (field.cSigned) enc.sar_ri(RAX, static_cast<uint8_t>(64 - field.bitWidth));
+            else enc.shr_ri(RAX, static_cast<uint8_t>(64 - field.bitWidth));
+        } else {
+            readCWord(RAX, RAX, field.offset, field.cBytes, field.cSigned);
+        }
+        return field.type;
+    }
+
+    void copyCRecord(int bytes) {
+        using namespace x86;
+        int offset = 0;
+        for (int width : {8, 4, 2, 1}) {
+            for (; bytes - offset >= width; offset += width) {
+                readCWord(R10, RAX, offset, width);
+                writeCWord(R11, offset, R10, width);
+            }
+        }
+    }
+
+    // The destination is in RCX and the source value or address is in RAX.
+    void writeCField(const StructFieldInfo& field) {
+        using namespace x86;
+        if (!field.customType.empty()) {
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                pe.addImport("msvcrt.dll", "memmove");
+                enc.mov_rr(RDX, RAX);
+                if (field.offset) enc.add_ri(RCX, field.offset);
+                enc.mov_ri64(R8, field.cBytes);
+                enc.call_iat_func("memmove");
+            }
+        } else if (field.bitWidth) {
+            const int end = field.bitOffset + field.bitWidth;
+            for (int first = field.bitOffset, byte = 0; first < end; ++byte) {
+                const int within = first % 8;
+                const int width = std::min(end - first, 8 - within);
+                const int mask = ((1 << width) - 1) << within;
+                enc.mov_rr(R10, RAX);
+                if (first > field.bitOffset) enc.shr_ri(R10, static_cast<uint8_t>(first - field.bitOffset));
+                if (within) enc.shl_ri(R10, static_cast<uint8_t>(within));
+                enc.and_ri(R10, mask);
+                enc.movzx_rm8(RDX, RCX, field.offset + byte);
+                enc.and_ri(RDX, 255 ^ mask);
+                enc.or_rr(R10, RDX);
+                enc.mov_mr8(RCX, field.offset + byte, R10);
+                first += width;
+            }
+        } else {
+            writeCWord(RCX, field.offset, RAX, field.cBytes);
+        }
+    }
+
+    int allocateCRecordTemp(int size, SourceSpan span) {
+        currentFrameOffset = (currentFrameOffset - size) & ~15;
+        if (currentFrameOffset < -1984)
+            diag::fail("C record arguments exceed the available native frame space.", span);
+        maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+        return currentFrameOffset;
+    }
+
+    ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
+        using namespace x86;
+        const auto saved = currentFrameOffset;
+        std::vector<int32_t> slots;
+        const auto fp = [](ThavaType t) { return t == ThavaType::FLOAT || t == ThavaType::DOUBLE; };
+        const auto& result = info.result;
+        const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
+        const bool indirectResult = resultSize && !cRecordInRegister(resultSize);
+        if (indirectResult) {
+            if (materialize) {
+                enc.mov_ri64(RCX, resultSize);
+                enc.call_iat_func("malloc");
+            } else {
+                const auto area = allocateCRecordTemp(resultSize, call.span);
+                enc.lea_rm_rbp(RAX, area);
+            }
+            const auto slot = allocateFrameSlot();
+            slots.push_back(slot);
+            enc.mov_mr_rbp(slot, RAX);
+        }
+        for (size_t i = 0; i < call.args.size(); ++i) {
+            const auto expected = info.params[i].type;
+            const auto& record = info.params[i].recordName;
+            const int bytes = record.empty() ? 0 : g_cRecordLayouts.at(record).totalSize;
+            const auto* inner = dynamic_cast<CCallNode*>(call.args[i].get());
+            const bool directRecord = bytes && inner && inner->recordResult() == record;
+            const auto* constructor = dynamic_cast<StructInstantiateNode*>(call.args[i].get());
+            const auto actual = directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
+                bytes && constructor ? emitExprRaw(call.args[i].get(), expected, true) :
+                emitExpr(call.args[i].get(), expected);
+            if (bytes && !directRecord && cRecordInRegister(bytes))
+                readCWord(RAX, RAX, 0, bytes);
+            if (bytes && !cRecordInRegister(bytes)) {
+                const auto area = allocateCRecordTemp(bytes, call.span);
+                enc.lea_rm_rbp(R11, area);
+                copyCRecord(bytes);
+                enc.mov_rr(RAX, R11);
+            }
+            const auto slot = allocateFrameSlot();
+            if (slot < -1984)
+                diag::fail("C arguments exceed the available native frame space.", call.span);
+            slots.push_back(slot);
+            if (fp(expected)) {
+                if (!fp(actual)) enc.cvtsi2sd(XMM0, RAX);
+                if (expected == ThavaType::FLOAT) {
+                    enc.cvtsd2ss(XMM0, XMM0);
+                    enc.xor_r32(R10, R10);
+                    enc.mov_mr_rbp(currentFrameOffset, R10);
+                    enc.movss_mr(RBP, currentFrameOffset, XMM0);
+                } else enc.movsd_mr_rbp(currentFrameOffset, XMM0);
+            } else {
+                enc.mov_mr_rbp(currentFrameOffset, RAX);
+            }
+        }
+        constexpr Reg gp[] = {RCX, RDX, R8, R9};
+        constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3};
+        const auto frame = static_cast<int32_t>((std::max<size_t>(4, slots.size()) * 8 + 15) & ~size_t(15));
+        enc.sub_ri32(RSP, frame);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (i >= 4) {
+                enc.mov_rm_rbp(R10, slots[i]);
+                enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
+            } else if ((!indirectResult || i != 0) && fp(info.params[i - indirectResult].type)) {
+                enc.movsd_rm_rbp(simd[i], slots[i]);
+            } else {
+                enc.mov_rm_rbp(gp[i], slots[i]);
+            }
+        }
+        pe.addImport(info.dll, info.symbol);
+        qualifiedPEImports.emplace(info.dll, info.symbol);
+        enc.call_iat_func(info.dll + ":" + info.symbol);
+        enc.add_ri32(RSP, frame);
+        currentFrameOffset = saved;
+        if (resultSize && !indirectResult && materialize) {
+            const auto slot = allocateFrameSlot();
+            enc.mov_mr_rbp(slot, RAX);
+            enc.mov_ri64(RCX, resultSize);
+            enc.call_iat_func("malloc");
+            enc.mov_rm_rbp(R10, slot);
+            writeCWord(RAX, 0, R10, resultSize);
+            currentFrameOffset = saved;
+        }
+        if (result.bits > 0 && result.bits < 64) {
+            const auto shift = static_cast<uint8_t>(64 - result.bits);
+            enc.shl_ri(RAX, shift);
+            if (result.signedInteger) enc.sar_ri(RAX, shift);
+            else enc.shr_ri(RAX, shift);
+        }
+        if (result.type == ThavaType::FLOAT) enc.cvtss2sd(XMM0, XMM0);
+        return result.type;
     }
 
     ThavaType emitCLibMethod(CLibMethodNode* clibNode) {
@@ -5635,8 +6877,10 @@ public:
         if (auto v = dynamic_cast<VarNode*>(n)) {
             VarInfo* vi = lookupVar(v->getName());
             if (vi) return vi->customType;
-            return "";
+            return globalEnv->getCustomType(v->getName());
         }
+        if (const auto* call = dynamic_cast<CCallNode*>(n)) return call->recordResult();
+        if (const auto* constructor = dynamic_cast<StructInstantiateNode*>(n)) return constructor->structName;
         if (dynamic_cast<LocVarNode*>(n)) return currentClassName;
         if (auto p = dynamic_cast<ParVarNode*>(n)) return p->baseClassName;
         if (auto m = dynamic_cast<MemberAccessNode*>(n)) {
@@ -5779,6 +7023,7 @@ public:
                 enc.mov_mr_rbp(off, x86::RAX);
             } else if (i < 3) {
                 if (pt == ThavaType::FLOAT || pt == ThavaType::DOUBLE) {
+                    if (pt == ThavaType::FLOAT) roundFloat(xmmRegs[i]);
                     enc.movsd_mr_rbp(off, xmmRegs[i]);
                 } else {
                     if (pt == ThavaType::INT) narrowIntReg(intRegs[i + 1], pct);
@@ -5789,6 +7034,7 @@ public:
                 int32_t callerOff = 48 + (int32_t)(i - 3) * 8;
                 if (pt == ThavaType::FLOAT || pt == ThavaType::DOUBLE) {
                     enc.movsd_rm_rbp(x86::XMM0, callerOff);
+                    if (pt == ThavaType::FLOAT) roundFloat(x86::XMM0);
                     enc.movsd_mr_rbp(off, x86::XMM0);
                 } else {
                     enc.mov_rm_rbp(x86::RAX, callerOff);
@@ -5798,6 +7044,7 @@ public:
             }
         }
 
+        reserveLocalSlots(body);
         for (const auto& s : body) emitStmt(s.get());
 
         enc.bindLabel(currentFuncRetLabel);
@@ -5877,7 +7124,30 @@ public:
     }
 
     void emitStmt(ASTNode* node) {
+        if (dynamic_cast<SkipNode*>(node)) return;
+        diag::Scope location(node ? node->span : SourceSpan{});
         if (!node) return;
+
+        if (auto termination = dynamic_cast<ExitNode*>(node)) {
+            if (termination->status) {
+                emitExpr(termination->status.get(), ThavaType::INT);
+                enc.mov_rr(x86::RCX, x86::RAX);
+            } else {
+                enc.xor_r32(x86::RCX, x86::RCX);
+            }
+            // No caller frame is needed after process termination.
+            enc.and_ri(x86::RSP, -16);
+            enc.sub_rsp(32);
+            const auto finish = enc.createLabel();
+            enc.test_rr(x86::RCX, x86::RCX);
+            enc.jne(finish);
+            enc.lea_rip_rdata(x86::RDX, offSuccessMsg);
+            emitCallPrintf(offFmtStr, x86::RDX, true);
+            enc.xor_r32(x86::RCX, x86::RCX);
+            enc.bindLabel(finish);
+            enc.call_iat_func("exit");
+            return;
+        }
 
         // --- MemberAssignNode (Gan thuoc tinh struct: obj.field = val / += / -= ...) ---
         if (auto massign = dynamic_cast<MemberAssignNode*>(node)) {
@@ -5904,13 +7174,26 @@ public:
             enc.mov_mr_rbp(targetSlot, x86::RAX);
 
             // 2. Evaluate right-hand side expression
-            ThavaType exprType = emitExpr(massign->expr.get());
+            ThavaType exprType = emitExpr(massign->expr.get(), fld.type);
 
             // 3. Reload target pointer back into RCX
             enc.mov_rm_rbp(x86::RCX, targetSlot);
 
             // 4. Perform assignment
-            if (fld.type == ThavaType::DOUBLE || fld.type == ThavaType::FLOAT) {
+            if (fld.type == ThavaType::FLOAT) {
+                if (exprType == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                if (massign->op != "=") {
+                    enc.movss_rm(x86::XMM1, x86::RCX, fld.offset);
+                    enc.cvtss2sd(x86::XMM1, x86::XMM1);
+                    if (massign->op == "+=") enc.addsd_rr(x86::XMM1, x86::XMM0);
+                    else if (massign->op == "-=") enc.subsd_rr(x86::XMM1, x86::XMM0);
+                    else if (massign->op == "*=") enc.mulsd_rr(x86::XMM1, x86::XMM0);
+                    else if (massign->op == "/=") enc.divsd_rr(x86::XMM1, x86::XMM0);
+                    enc.movsd_rr(x86::XMM0, x86::XMM1);
+                }
+                enc.cvtsd2ss(x86::XMM0, x86::XMM0);
+                enc.movss_mr(x86::RCX, fld.offset, x86::XMM0);
+            } else if (fld.type == ThavaType::DOUBLE) {
                 if (exprType == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
                 if (massign->op == "=") {
                     enc.movsd_mr(x86::RCX, fld.offset, x86::XMM0);
@@ -5931,6 +7214,18 @@ public:
                     enc.divsd_rr(x86::XMM1, x86::XMM0);
                     enc.movsd_mr(x86::RCX, fld.offset, x86::XMM1);
                 }
+            } else if (fld.bitWidth || (sinfo.cAlignment && !fld.customType.empty())) {
+                writeCField(fld);
+            } else if (fld.cBytes) {
+                if (massign->op != "=") {
+                    readCWord(x86::RDX, x86::RCX, fld.offset, fld.cBytes, fld.cSigned);
+                    if (massign->op == "+=") enc.add_rr(x86::RDX, x86::RAX);
+                    else if (massign->op == "-=") enc.sub_rr(x86::RDX, x86::RAX);
+                    else if (massign->op == "*=") enc.imul_rr(x86::RDX, x86::RAX);
+                    else diag::fail("Unsupported compound assignment on a C record field.", massign->span);
+                    enc.mov_rr(x86::RAX, x86::RDX);
+                }
+                writeCWord(x86::RCX, fld.offset, x86::RAX, fld.cBytes);
             } else {
                 if (massign->op == "=") {
                     if (fld.type == ThavaType::INT) narrowIntReg(x86::RAX, fld.customType);
@@ -5962,7 +7257,7 @@ public:
                 // local declaration with the same name inside a function shadows it.
                 offset = globalVarSlots[vdecl->varName];
             } else {
-                offset = declareVar(vdecl->varName, vdecl->varType, vdecl->customTypeName);
+                offset = declareVar(vdecl->varName, vdecl->varType, vdecl->customTypeName, localSlots.at(vdecl));
             }
             if (vdecl->initExpr) {
                 if (auto fm = dynamic_cast<FileMethodNode*>(vdecl->initExpr.get())) {
@@ -5975,7 +7270,7 @@ public:
                         listElemTypes[vdecl->varName] = ThavaType::STRING;
                     }
                 }
-                ThavaType t = emitExpr(vdecl->initExpr.get());
+                ThavaType t = emitExpr(vdecl->initExpr.get(), vdecl->varType);
                 if (vdecl->varType == ThavaType::LIST || vdecl->varType == ThavaType::TUPLE) {
                     if (lastCollectionElemType != ThavaType::UNKNOWN) {
                         listElemTypes[vdecl->varName] = lastCollectionElemType;
@@ -5984,6 +7279,7 @@ public:
                 }
                 if (vdecl->varType == ThavaType::FLOAT || vdecl->varType == ThavaType::DOUBLE) {
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    if (vdecl->varType == ThavaType::FLOAT) roundFloat(x86::XMM0);
                     enc.movsd_mr_rbp(offset, x86::XMM0);
                     invalidateRegCache();
                 } else {
@@ -6017,10 +7313,11 @@ public:
             if (!vi && isGlobalName(assign->name)) {
                 ThavaType gt = globalEnv->get(assign->name);
                 std::string gct = globalEnv->getCustomType(assign->name);
-                ThavaType t = emitExpr(assign->expr.get());
+                ThavaType t = emitExpr(assign->expr.get(), gt);
                 emitGlobalBase(x86::R11, globalVarSlots.at(assign->name));
                 if (gt == ThavaType::FLOAT || gt == ThavaType::DOUBLE) {
                     if (t == ThavaType::INT || t == ThavaType::BOOL) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    if (gt == ThavaType::FLOAT) roundFloat(x86::XMM0);
                     enc.movsd_mr(x86::R11, 0, x86::XMM0);
                 } else {
                     if (gt == ThavaType::INT && (t == ThavaType::FLOAT || t == ThavaType::DOUBLE))
@@ -6045,7 +7342,7 @@ public:
                     listElemTypes[assign->name] = ThavaType::STRING;
                 }
             }
-            ThavaType t = emitExpr(assign->expr.get());
+            ThavaType t = emitExpr(assign->expr.get(), vi->type);
             if (vi && (vi->type == ThavaType::LIST || vi->type == ThavaType::TUPLE)) {
                 if (lastCollectionElemType != ThavaType::UNKNOWN) {
                     listElemTypes[assign->name] = lastCollectionElemType;
@@ -6055,6 +7352,7 @@ public:
             if (assign->op == "=") {
                 if (vi->type == ThavaType::FLOAT || vi->type == ThavaType::DOUBLE) {
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
+                    if (vi->type == ThavaType::FLOAT) roundFloat(x86::XMM0);
                     enc.movsd_mr_rbp(vi->offset, x86::XMM0);
                     invalidateRegCache();
                 } else {
@@ -6081,6 +7379,7 @@ public:
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
                     enc.movsd_rm_rbp(x86::XMM1, vi->offset);
                     enc.addsd_rr(x86::XMM1, x86::XMM0);
+                    if (vi->type == ThavaType::FLOAT) roundFloat(x86::XMM1);
                     enc.movsd_mr_rbp(vi->offset, x86::XMM1);
                     invalidateRegCache();
                 } else {
@@ -6099,6 +7398,7 @@ public:
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
                     enc.movsd_rm_rbp(x86::XMM1, vi->offset);
                     enc.subsd_rr(x86::XMM1, x86::XMM0);
+                    if (vi->type == ThavaType::FLOAT) roundFloat(x86::XMM1);
                     enc.movsd_mr_rbp(vi->offset, x86::XMM1);
                     invalidateRegCache();
                 } else {
@@ -6124,6 +7424,7 @@ public:
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
                     enc.movsd_rm_rbp(x86::XMM1, vi->offset);
                     enc.mulsd_rr(x86::XMM1, x86::XMM0);
+                    if (vi->type == ThavaType::FLOAT) roundFloat(x86::XMM1);
                     enc.movsd_mr_rbp(vi->offset, x86::XMM1);
                     invalidateRegCache();
                 } else {
@@ -6142,13 +7443,13 @@ public:
                     if (t == ThavaType::INT) enc.cvtsi2sd(x86::XMM0, x86::RAX);
                     enc.movsd_rm_rbp(x86::XMM1, vi->offset);
                     enc.divsd_rr(x86::XMM1, x86::XMM0);
+                    if (vi->type == ThavaType::FLOAT) roundFloat(x86::XMM1);
                     enc.movsd_mr_rbp(vi->offset, x86::XMM1);
                     invalidateRegCache();
                 } else {
                     enc.mov_rr(x86::R10, x86::RAX);
                     enc.mov_rm_rbp(x86::RAX, vi->offset);
-                    enc.cqo();
-                    enc.idiv_r(x86::R10);
+                    emitIntegerDivision(x86::R10);
                     storeVarFromReg(vi->offset, x86::RAX, vi);
                     invalidateRegCache();
                 }
@@ -6160,9 +7461,8 @@ public:
                 }
                 enc.mov_rr(x86::R10, x86::RAX);
                 enc.mov_rm_rbp(x86::RAX, vi->offset);
-                enc.cqo();
-                enc.idiv_r(x86::R10);
-                storeVarFromReg(vi->offset, x86::RDX, vi);
+                emitIntegerDivision(x86::R10, true);
+                storeVarFromReg(vi->offset, x86::RAX, vi);
                 invalidateRegCache();
             } else if (assign->op == "**=") {
                 enc.mov_rr(x86::R10, x86::RAX);
@@ -6230,6 +7530,11 @@ public:
             if (!vi && !isGlobalName(idxAssign->varName)) {
                 std::cerr << "[Native Codegen Error]: Variable '" << idxAssign->varName << "' is not declared!\n";
                 exit(1);
+            }
+            if ((vi ? vi->type : globalEnv->get(idxAssign->varName)) == ThavaType::MULTYPE) {
+                mutateMultype(idxAssign->varName, {native_multype::assignmentMutation(idxAssign->op),
+                                                   idxAssign->indexExpr.get(), idxAssign->valExpr.get()});
+                return;
             }
             if ((vi ? vi->type : globalEnv->get(idxAssign->varName)) == ThavaType::DICT) {
                 ThavaType kt = emitExpr(idxAssign->indexExpr.get());
@@ -6390,15 +7695,13 @@ public:
                 } else if (idxAssign->op == "/=") {
                     enc.mov_rr(x86::R11, x86::RAX);
                     enc.mov_rm(x86::RAX, x86::R10, 8);
-                    enc.cqo();
-                    enc.idiv_r(x86::R11);
+                    emitIntegerDivision(x86::R11);
                     enc.mov_mr(x86::R10, 8, x86::RAX);
                 } else if (idxAssign->op == "%=") {
                     enc.mov_rr(x86::R11, x86::RAX);
                     enc.mov_rm(x86::RAX, x86::R10, 8);
-                    enc.cqo();
-                    enc.idiv_r(x86::R11);
-                    enc.mov_mr(x86::R10, 8, x86::RDX);
+                    emitIntegerDivision(x86::R11, true);
+                    enc.mov_mr(x86::R10, 8, x86::RAX);
                 } else {
                     enc.mov_mr(x86::R10, 8, x86::RAX);    // [list + 8 + idx * 8] = val
                 }
@@ -6417,7 +7720,7 @@ public:
             size_t elseLbl = enc.createLabel();
             size_t endLbl = enc.createLabel();
 
-            emitExpr(ifNode->cond.get());
+            emitExpr(ifNode->cond.get(), ThavaType::BOOL);
             enc.test_rr(x86::RAX, x86::RAX);
             enc.je(elseLbl);
 
@@ -6440,7 +7743,7 @@ public:
             continueLabels.push_back(startLbl);
 
             enc.bindLabel(startLbl);
-            emitExpr(whileNode->cond.get());
+            emitExpr(whileNode->cond.get(), ThavaType::BOOL);
             enc.test_rr(x86::RAX, x86::RAX);
             enc.je(endLbl);
 
@@ -6466,7 +7769,7 @@ public:
 
             enc.bindLabel(startLbl);
             if (forNode->cond) {
-                emitExpr(forNode->cond.get());
+                emitExpr(forNode->cond.get(), ThavaType::BOOL);
                 enc.test_rr(x86::RAX, x86::RAX);
                 enc.je(endLbl);
             }
@@ -6486,7 +7789,7 @@ public:
 
         if (auto rangeFor = dynamic_cast<RangeForNode*>(node)) {
             enterScope();
-            int32_t varOff = declareVar(rangeFor->varName, rangeFor->varType);
+            int32_t varOff = declareVar(rangeFor->varName, rangeFor->varType, "", localSlots.at(rangeFor));
             int32_t stepOff = declareVar("_thava_step_" + rangeFor->varName, ThavaType::INT);
             int32_t stopOff = declareVar("_thava_stop_" + rangeFor->varName, ThavaType::INT);
 
@@ -6593,7 +7896,7 @@ public:
             if (itemType == ThavaType::UNKNOWN) {
                 itemType = (collType == ThavaType::STRING ? ThavaType::STRING : ThavaType::INT);
             }
-            int32_t varSlot = declareVar(forEach->varName, itemType);
+            int32_t varSlot = declareVar(forEach->varName, itemType, "", localSlots.at(forEach));
 
             size_t startLbl = enc.createLabel();
             size_t stepLbl  = enc.createLabel();
@@ -6654,82 +7957,91 @@ public:
         }
 
         if (dynamic_cast<ConsClearNode*>(node)) {
-            if constexpr (std::is_same_v<TEmitter, ElfEmitter>) {
-                // ANSI clear + home: works in every Linux terminal
-                uint32_t offClear = pe.addStringLiteralOffset("\x1b[2J\x1b[H");
-                enc.lea_rip_rdata(x86::RDX, offClear);
-                emitCallPrintf(offFmtStr, x86::RDX, true);
-            } else {
-                uint32_t offCls = pe.addStringLiteralOffset("cls");
-                enc.lea_rip_rdata(x86::RCX, offCls);
-                enc.call_iat_func("system");
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                using namespace x86;
+                pe.addImport("kernel32.dll", "SetConsoleMode");
+                const auto write = enc.createLabel();
+                const auto saved = currentFrameOffset;
+                currentFrameOffset -= 16;
+                maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+                const auto handle = currentFrameOffset;
+                const auto mode = handle + 8;
+                enc.mov_ri64(RCX, -11); // STD_OUTPUT_HANDLE
+                enc.call_iat_func("GetStdHandle");
+                enc.mov_mr_rbp(handle, RAX);
+                enc.xor_r32(RDX, RDX);
+                enc.mov_mr_rbp(mode, RDX);
+                enc.mov_rr(RCX, RAX);
+                enc.lea_rm_rbp(RDX, mode);
+                enc.call_iat_func("GetConsoleMode");
+                enc.test_rr(RAX, RAX);
+                enc.je(write);
+                enc.mov_rm_rbp(RDX, mode);
+                enc.mov_ri64(RAX, 5); // Processed output and virtual terminal processing.
+                enc.or_rr(RDX, RAX);
+                enc.mov_rm_rbp(RCX, handle);
+                enc.call_iat_func("SetConsoleMode");
+                enc.bindLabel(write);
+                currentFrameOffset = saved;
             }
+            enc.lea_rip_rdata(x86::RDX, pe.addStringLiteralOffset("\x1b[2J\x1b[H"));
+            emitCallPrintf(offFmtStr, x86::RDX, true);
+            enc.xor_r32(x86::RCX, x86::RCX);
+            enc.call_iat_func("fflush");
             return;
         }
 
         if (auto consOut = dynamic_cast<ConsOutNode*>(node)) {
-            auto lit = dynamic_cast<LiteralNode*>(consOut->getExpr());
-            if (lit && lit->getLitType() == ThavaType::STRING) {
-                const std::string& text = lit->getVal();
-                size_t pos = 0;
-                while (pos < text.length()) {
-                    size_t startPlaceholder = text.find("@{", pos);
-                    if (startPlaceholder == std::string::npos) {
-                        std::string part = text.substr(pos);
-                        if (!part.empty()) {
-                            uint32_t off = pe.addStringLiteralOffset(part);
-                            enc.lea_rip_rdata(x86::RDX, off);
-                            emitCallPrintf(offFmtStr, x86::RDX, true);
-                        }
-                        break;
-                    }
-                    std::string part = text.substr(pos, startPlaceholder - pos);
-                    if (!part.empty()) {
-                        uint32_t off = pe.addStringLiteralOffset(part);
+            auto* ending = consOut->getEnding();
+            if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(consOut->getExpr())) {
+                for (const auto& part : interpolation->parts) {
+                    const auto et = emitExpr(part.get());
+                    if (et == ThavaType::BOXED || et == ThavaType::MULTYPE) {
+                        if (et == ThavaType::BOXED) emitBoxedString();
+                        else emitMultypeString();
+                        emitCallPrintf(offFmtStr, x86::RAX, true);
+                    } else if (et == ThavaType::INT) {
+                        if (part->unsignedBits) {
+                            emitStringCast(et, true);
+                            emitCallPrintf(offFmtStr, x86::RAX, true);
+                        } else emitCallPrintf(offFmtInt, x86::RAX, true);
+                    } else if (et == ThavaType::BOOL) {
+                        size_t trueLbl = enc.createLabel();
+                        size_t endLbl = enc.createLabel();
+                        enc.test_rr(x86::RAX, x86::RAX);
+                        enc.jne(trueLbl);
+                        enc.lea_rip_rdata(x86::RDX, offStrFalse);
+                        enc.jmp(endLbl);
+                        enc.bindLabel(trueLbl);
+                        enc.lea_rip_rdata(x86::RDX, offStrTrue);
+                        enc.bindLabel(endLbl);
+                        emitCallPrintf(offFmtStr, x86::RDX, true);
+                    } else if (et == ThavaType::FLOAT || et == ThavaType::DOUBLE) {
+                        emitCallPrintfFloat(offFmtFloat, x86::XMM0);
+                    } else if (et == ThavaType::STRING || et == ThavaType::DECIMAL) {
+                        emitCallPrintf(offFmtStr, x86::RAX, true);
+                    } else if (et == ThavaType::NONE) {
+                        uint32_t off = pe.addStringLiteralOffset("none");
+                        enc.lea_rip_rdata(x86::RDX, off);
+                        emitCallPrintf(offFmtStr, x86::RDX, true);
+                    } else if (et == ThavaType::CUSTOM) {
+                        uint32_t off = pe.addStringLiteralOffset("<struct object>");
                         enc.lea_rip_rdata(x86::RDX, off);
                         emitCallPrintf(offFmtStr, x86::RDX, true);
                     }
-                    size_t endPlaceholder = text.find('}', startPlaceholder);
-                    if (endPlaceholder == std::string::npos) break;
-                    std::string exprSrc = text.substr(startPlaceholder + 2, endPlaceholder - startPlaceholder - 2);
-
-                    try {
-                        auto exprAst = parseThavaExpression(exprSrc);
-                        ThavaType et = emitExpr(exprAst.get());
-                        if (et == ThavaType::INT) {
-                            emitCallPrintf(offFmtInt, x86::RAX, true);
-                        } else if (et == ThavaType::BOOL) {
-                            size_t trueLbl = enc.createLabel();
-                            size_t endLbl = enc.createLabel();
-                            enc.test_rr(x86::RAX, x86::RAX);
-                            enc.jne(trueLbl);
-                            enc.lea_rip_rdata(x86::RDX, offStrFalse);
-                            enc.jmp(endLbl);
-                            enc.bindLabel(trueLbl);
-                            enc.lea_rip_rdata(x86::RDX, offStrTrue);
-                            enc.bindLabel(endLbl);
-                            emitCallPrintf(offFmtStr, x86::RDX, true);
-                        } else if (et == ThavaType::FLOAT || et == ThavaType::DOUBLE) {
-                            emitCallPrintfFloat(offFmtFloat, x86::XMM0);
-                        } else if (et == ThavaType::STRING) {
-                            emitCallPrintf(offFmtStr, x86::RAX, true);
-                        } else if (et == ThavaType::NONE) {
-                            uint32_t off = pe.addStringLiteralOffset("none");
-                            enc.lea_rip_rdata(x86::RDX, off);
-                            emitCallPrintf(offFmtStr, x86::RDX, true);
-                        } else if (et == ThavaType::CUSTOM) {
-                            uint32_t off = pe.addStringLiteralOffset("<struct object>");
-                            enc.lea_rip_rdata(x86::RDX, off);
-                            emitCallPrintf(offFmtStr, x86::RDX, true);
-                        }
-                    } catch (...) {}
-                    pos = endPlaceholder + 1;
                 }
-                emitCallPrintf(offFmtNL);
+                if (!ending) emitCallPrintf(offFmtNL);
             } else {
                 ThavaType et = emitExpr(consOut->getExpr());
-                if (et == ThavaType::INT) {
-                    emitCallPrintf(offFmtIntNL, x86::RAX, true);
+                if (et == ThavaType::BOXED || et == ThavaType::MULTYPE) {
+                    if (et == ThavaType::BOXED) emitBoxedString();
+                    else emitMultypeString();
+                    emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RAX, true);
+                } else if (et == ThavaType::INT) {
+                    if (consOut->getExpr()->unsignedBits) {
+                        emitStringCast(et, true);
+                        emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RAX, true);
+                    } else emitCallPrintf(ending ? offFmtInt : offFmtIntNL, x86::RAX, true);
                 } else if (et == ThavaType::BOOL) {
                     size_t trueLbl = enc.createLabel();
                     size_t endLbl = enc.createLabel();
@@ -6740,17 +8052,17 @@ public:
                     enc.bindLabel(trueLbl);
                     enc.lea_rip_rdata(x86::RDX, offStrTrue);
                     enc.bindLabel(endLbl);
-                    emitCallPrintf(offFmtStrNL, x86::RDX, true);
+                    emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RDX, true);
                 } else if (et == ThavaType::FLOAT || et == ThavaType::DOUBLE) {
-                    emitCallPrintfFloat(offFmtFloatNL, x86::XMM0);
-                } else if (et == ThavaType::STRING) {
-                    emitCallPrintf(offFmtStrNL, x86::RAX, true);
+                    emitCallPrintfFloat(ending ? offFmtFloat : offFmtFloatNL, x86::XMM0);
+                } else if (et == ThavaType::STRING || et == ThavaType::DECIMAL) {
+                    emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RAX, true);
                 } else if (et == ThavaType::NONE) {
-                    uint32_t off = pe.addStringLiteralOffset("none\n");
+                    uint32_t off = pe.addStringLiteralOffset(ending ? "none" : "none\n");
                     enc.lea_rip_rdata(x86::RDX, off);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
                 } else if (et == ThavaType::CUSTOM) {
-                    uint32_t off = pe.addStringLiteralOffset("<struct object>\n");
+                    uint32_t off = pe.addStringLiteralOffset(ending ? "<struct object>" : "<struct object>\n");
                     enc.lea_rip_rdata(x86::RDX, off);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
                 } else if (et == ThavaType::LIST || et == ThavaType::TUPLE) {
@@ -6824,7 +8136,7 @@ public:
                     enc.jmp(loopLbl);
 
                     enc.bindLabel(doneLbl);
-                    enc.lea_rip_rdata(x86::RDX, offListClose);
+                    enc.lea_rip_rdata(x86::RDX, ending ? pe.addStringLiteralOffset("]") : offListClose);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
                 } else if (et == ThavaType::DICT) {
                     currentFrameOffset -= 8;
@@ -6839,7 +8151,7 @@ public:
                     enc.mov_mr_rbp(idxSlot, x86::R10);
 
                     uint32_t offDictOpen = pe.addStringLiteralOffset("{");
-                    uint32_t offDictClose = pe.addStringLiteralOffset("}\n");
+                    uint32_t offDictClose = pe.addStringLiteralOffset(ending ? "}" : "}\n");
                     uint32_t offDictColon = pe.addStringLiteralOffset(": ");
                     uint32_t offQuote = pe.addStringLiteralOffset("\"%s\"");
 
@@ -6925,21 +8237,26 @@ public:
                     enc.bindLabel(doneLbl);
                     enc.lea_rip_rdata(x86::RDX, offDictClose);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
-                } else {
+                } else if (!ending) {
                     emitCallPrintf(offFmtNL);
                 }
+            }
+            if (ending) {
+                emitExpr(ending, ThavaType::STRING);
+                emitCallPrintf(offFmtStr, x86::RAX, true);
             }
             return;
         }
 
         if (auto retNode = dynamic_cast<ReturnNode*>(node)) {
             if (retNode->expr) {
-                ThavaType t = emitExpr(retNode->expr.get());
+                ThavaType t = emitExpr(retNode->expr.get(), currentFuncRetType);
                 if ((currentFuncRetType == ThavaType::FLOAT || currentFuncRetType == ThavaType::DOUBLE) && t == ThavaType::INT) {
                     enc.cvtsi2sd(x86::XMM0, x86::RAX);
                 } else if (currentFuncRetType == ThavaType::INT && (t == ThavaType::FLOAT || t == ThavaType::DOUBLE)) {
                     enc.cvttsd2si(x86::RAX, x86::XMM0);
                 }
+                if (currentFuncRetType == ThavaType::FLOAT) roundFloat(x86::XMM0);
                 if (currentFuncRetType == ThavaType::INT) narrowIntReg(x86::RAX, currentFuncRetWidth);
             }
             enc.jmp(currentFuncRetLabel);
@@ -7023,7 +8340,7 @@ public:
 
                 enterScope();
                 if (!clause.varName.empty()) {
-                    int32_t varOff = declareVar(clause.varName, ThavaType::STRING);
+                    int32_t varOff = declareVar(clause.varName, ThavaType::STRING, "", exceptionSlots.at(&clause));
                     enc.mov_rm_rbp(x86::RAX, rec + 0);
                     enc.mov_mr_rbp(varOff, x86::RAX);
                 }
@@ -7124,6 +8441,7 @@ public:
                 enc.mov_mr_rbp(off, x86::RAX);
             } else if (i < 4) {
                 if (pt == ThavaType::FLOAT || pt == ThavaType::DOUBLE) {
+                    if (pt == ThavaType::FLOAT) roundFloat(xmmRegs[i]);
                     enc.movsd_mr_rbp(off, xmmRegs[i]);
                 } else {
                     if (pt == ThavaType::INT) narrowIntReg(intRegs[i], pct);
@@ -7133,6 +8451,7 @@ public:
                 int32_t callerOff = 48 + (int32_t)(i - 4) * 8;
                 if (pt == ThavaType::FLOAT || pt == ThavaType::DOUBLE) {
                     enc.movsd_rm_rbp(x86::XMM0, callerOff);
+                    if (pt == ThavaType::FLOAT) roundFloat(x86::XMM0);
                     enc.movsd_mr_rbp(off, x86::XMM0);
                 } else {
                     enc.mov_rm_rbp(x86::RAX, callerOff);
@@ -7141,9 +8460,8 @@ public:
             }
         }
 
-        for (const auto& s : func->body) {
-            emitStmt(s.get());
-        }
+        reserveLocalSlots(func->body);
+        for (const auto& s : func->body) emitStmt(s.get());
 
         enc.bindLabel(currentFuncRetLabel);
 
@@ -7212,10 +8530,20 @@ public:
             }
             const DLLibraryInfo& lib = infoIt->second;
             const char* expectedMachine = std::is_same_v<TEmitter, PeEmitter> ? "x86-64-pe" : "x86-64-elf";
-            if (!lib.machine.empty() && lib.machine != expectedMachine) {
+            const bool growableLists = lib.machine == std::string(expectedMachine) + "-multype-v2";
+            if (!lib.machine.empty() && lib.machine != expectedMachine && !growableLists) {
                 std::cerr << "[Thava Compiler] Error: dynamic library '" << libPath << "' was built for '"
                           << lib.machine << "', but this target is '" << expectedMachine << "'.\n";
                 exit(1);
+            }
+            if (!growableLists) {
+                for (const auto& [name, signature] : g_dlFunctions) {
+                    if (signature.libPath == libPath &&
+                        std::find(signature.paramTypes.begin(), signature.paramTypes.end(),
+                                  ThavaType::MULTYPE) != signature.paramTypes.end()) {
+                        diag::fail("Rebuild module '" + libPath + "' before passing <multype> to '" + name + "'.", {});
+                    }
+                }
             }
             const int64_t base = (int64_t)dlLoadBaseForPath(libPath);
             const int64_t delta = base - (int64_t)lib.imageBase;
@@ -7384,6 +8712,9 @@ public:
             linuxRt.emitAndRegister();
         }
 
+        lblBoxedToString = enc.createLabel();
+        lblMultypeToString = enc.createLabel();
+
         // 2. Emit runtime string & collection helpers
         emitRuntimeHelpers();
         emitThrowHelper();
@@ -7391,7 +8722,8 @@ public:
         // 2.5. Register all dynamic library imported functions in PE
         if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
             for (const auto& [fname, info] : g_dlFunctions) {
-                pe.addImport(info.libBasename, fname);
+                pe.addImport(info.libBasename, info.name);
+                qualifiedPEImports.emplace(info.libBasename, info.name);
             }
         }
 
@@ -7460,6 +8792,7 @@ public:
         lookupFloor = 0;
         currentFrameOffset = programFrameBase;
         enterFunctionScope();
+        reserveLocalSlots(ast, !g_isLibraryMode);
 
         // Publish this frame pointer so functions can reach globals.
         enc.lea_rip_rdata(x86::R10, globalBaseCell);
@@ -7581,23 +8914,97 @@ public:
         }
         }
 
+        emitMultypeHelpers();
+        if (decimalEntry) {
+            constexpr size_t alignment = 16;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(decimal_runtime::x64);
+            const auto last = std::end(decimal_runtime::x64);
+            const auto entry = first + decimal_runtime::x64Entry;
+            enc.code.insert(enc.code.end(), first, entry);
+            enc.bindLabel(*decimalEntry);
+            enc.code.insert(enc.code.end(), entry, last);
+        }
+
+        if (randomState) {
+            using namespace random_runtime;
+            static_assert(x64_int < x64_real && x64_real < x64_secure);
+            const auto first = std::begin(x64);
+            enc.code.insert(enc.code.end(), first, first + x64_int);
+            enc.bindLabel(randomIntEntry);
+            enc.code.insert(enc.code.end(), first + x64_int, first + x64_real);
+            enc.bindLabel(randomRealEntry);
+            enc.code.insert(enc.code.end(), first + x64_real, first + x64_secure);
+            enc.bindLabel(randomSecureEntry);
+            enc.code.insert(enc.code.end(), first + x64_secure, std::end(x64));
+        }
+        if (linuxMessageBoxEntry) {
+            using namespace linux_message_box;
+            enc.code.resize((enc.code.size() + 15) & ~size_t{15});
+            enc.code.insert(enc.code.end(), std::begin(x64), std::begin(x64) + x64Entry);
+            enc.bindLabel(*linuxMessageBoxEntry);
+            enc.code.insert(enc.code.end(), std::begin(x64) + x64Entry, std::end(x64));
+        }
+
+        if (keyPressEntry) {
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                enc.bindLabel(keyReadEvent);
+                enc.push(x86::RBP);
+                enc.mov_rr(x86::RBP, x86::RSP);
+                enc.and_ri(x86::RSP, -16);
+                enc.sub_rsp(32);
+                enc.call_iat_func("ReadConsoleInputW");
+                enc.mov_rr(x86::RSP, x86::RBP);
+                enc.pop(x86::RBP);
+                enc.ret();
+            }
+            constexpr size_t alignment = 16;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            constexpr bool windowsKeys = std::is_same_v<TEmitter, PeEmitter>;
+            const auto* first = windowsKeys ? key_press_runtime::x64Windows : key_press_runtime::x64Linux;
+            const auto size = windowsKeys ? sizeof(key_press_runtime::x64Windows) : sizeof(key_press_runtime::x64Linux);
+            const auto offset = windowsKeys ? key_press_runtime::x64WindowsEntry : key_press_runtime::x64LinuxEntry;
+            enc.code.insert(enc.code.end(), first, first + offset);
+            enc.bindLabel(*keyPressEntry);
+            enc.code.insert(enc.code.end(), first + offset, first + size);
+        }
+        if (mutationEntry) {
+            enc.bindLabel(mutationAllocator);
+            // Keep MS ABI nonvolatile registers intact around the Linux heap helper.
+            enc.push(x86::RDI);
+            enc.push(x86::RSI);
+            enc.sub_rsp(40);
+            enc.call_iat_func("malloc");
+            enc.add_rsp(40);
+            enc.pop(x86::RSI);
+            enc.pop(x86::RDI);
+            enc.ret();
+            constexpr size_t alignment = 16;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(multype_mutation::x64);
+            const auto entry = first + multype_mutation::x64Entry;
+            enc.code.insert(enc.code.end(), first, entry);
+            enc.bindLabel(*mutationEntry);
+            enc.code.insert(enc.code.end(), entry, std::end(multype_mutation::x64));
+        }
+
         // 5.5. Dynamic Library Export & Metadata registration
         // The metadata carries image offsets of the exported functions, so it can
         // only be built once .text is final; it is therefore reached through a data
         // slot that is patched together with the string itself.
         uint32_t metaSlot = 0;
         if (g_isLibraryMode) {
-            metaSlot = pe.addDataSlot(8);
-
-            // Emit _thava_get_metadata in .text
-            uint32_t metaFuncTextOffset = (uint32_t)enc.code.size();
-            enc.lea_rip_rdata(x86::R10, metaSlot);
-            enc.mov_rm(x86::RAX, x86::R10, 0);
-            enc.ret();
+            if (!g_externalLibraryMetadata) {
+                metaSlot = pe.addDataSlot(8);
+                const auto metaFuncTextOffset = static_cast<uint32_t>(enc.code.size());
+                enc.lea_rip_rdata(x86::R10, metaSlot);
+                enc.mov_rm(x86::RAX, x86::R10, 0);
+                enc.ret();
+                if constexpr (std::is_same_v<TEmitter, PeEmitter>)
+                    pe.addExport("_thava_get_metadata", metaFuncTextOffset);
+            }
 
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
-                pe.addExport("_thava_get_metadata", metaFuncTextOffset);
-
                 // Register all user functions as exports
                 for (const auto& node : ast) {
                     if (auto func = dynamic_cast<FunctionDeclNode*>(node.get())) {
@@ -7630,6 +9037,7 @@ public:
             std::string metaStr = "__THAVA_METADATA_START__\n# THAVA DYNAMIC LIBRARY METADATA\n";
             metaStr += "machine:";
             metaStr += std::is_same_v<TEmitter, PeEmitter> ? "x86-64-pe" : "x86-64-elf";
+            if (hasMultypeExports(ast)) metaStr += "-multype-v2";
             metaStr += "\n";
             metaStr += "image:" + hexVal(0x400000) + "\n";
             metaStr += "text:" + hexVal(pe.textRva) + "\n";
@@ -7664,11 +9072,19 @@ public:
                 metaStr += "\n";
             }
             metaStr += "__THAVA_METADATA_END__\n";
-            uint32_t metaStrOffset = pe.addStringLiteralOffset(metaStr);
-            pe.setDataSlotValue(metaSlot, 0x400000 + dataRva + metaStrOffset);
+            if (g_externalLibraryMetadata) g_libraryMetadata = std::move(metaStr);
+            else {
+                uint32_t metaStrOffset = pe.addStringLiteralOffset(metaStr);
+                pe.setDataSlotValue(metaSlot, 0x400000 + dataRva + metaStrOffset);
+            }
         }
         pe.layoutRdata();
-        enc.resolveFixups(pe.textRva, pe.getRdataRva(), pe.getFuncToIatMap());
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            auto imports = pe.getFuncToIatMap();
+            for (const auto& [dll, symbol] : qualifiedPEImports)
+                imports.emplace(dll + ":" + symbol, pe.getRdataRva() + pe.getFuncIatOffsetInRdata(dll, symbol));
+            enc.resolveFixups(pe.textRva, pe.getRdataRva(), imports);
+        } else enc.resolveFixups(pe.textRva, pe.getRdataRva(), pe.getFuncToIatMap());
         pe.setTextBytes(enc.code);
 
         return pe.buildAndWrite(outputFile);

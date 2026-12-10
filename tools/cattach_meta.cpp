@@ -1,0 +1,548 @@
+#include <clang-c/Index.h>
+#include "cattach_pe.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+std::string text(CXString value) {
+    const char* raw = clang_getCString(value);
+    std::string result = raw ? raw : "";
+    clang_disposeString(value);
+    return result;
+}
+
+bool identifier(const std::string& value) {
+    return !value.empty() && value.find_first_not_of(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos &&
+        (value[0] < '0' || value[0] > '9');
+}
+
+std::string abiType(CXType type, bool result) {
+    type = clang_getCanonicalType(type);
+    switch (type.kind) {
+    case CXType_Void: return result ? "void" : "";
+    case CXType_Bool: return "bool";
+    case CXType_Float: return "f32";
+    case CXType_Double: return "f64";
+    case CXType_Enum:
+        return abiType(clang_getEnumDeclIntegerType(clang_getTypeDeclaration(type)), result);
+    case CXType_Pointer: {
+        CXType pointee = clang_getCanonicalType(clang_getPointeeType(type));
+        if (pointee.kind == CXType_FunctionProto || pointee.kind == CXType_FunctionNoProto)
+            return "";
+        if (!result && (pointee.kind == CXType_Char_S || pointee.kind == CXType_Char_U) &&
+            clang_isConstQualifiedType(pointee)) return "str";
+        return "ptr";
+    }
+    default: break;
+    }
+    const auto kind = type.kind;
+    const bool signedInt = kind == CXType_Char_S || kind == CXType_SChar || kind == CXType_Short ||
+                           kind == CXType_Int || kind == CXType_Long || kind == CXType_LongLong;
+    const bool unsignedInt = kind == CXType_Char_U || kind == CXType_UChar || kind == CXType_UShort ||
+                             kind == CXType_UInt || kind == CXType_ULong || kind == CXType_ULongLong;
+    if (!signedInt && !unsignedInt) return "";
+    const auto bytes = clang_Type_getSizeOf(type);
+    if (bytes != 1 && bytes != 2 && bytes != 4 && !(bytes == 8 && signedInt)) return "";
+    return std::string(signedInt ? "i" : "u") + std::to_string(bytes * 8);
+}
+
+constexpr const char* colorFields[] = {"r", "g", "b", "a"};
+
+std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) {
+    type = clang_getCanonicalType(type);
+    if (type.kind != CXType_Record || !clang_isPODType(type)) return "";
+    const auto record = clang_getTypeDeclaration(type);
+    const auto name = text(clang_getCursorSpelling(record));
+    const auto kind = clang_getCursorKind(record);
+    if ((kind != CXCursor_StructDecl && kind != CXCursor_UnionDecl) || !identifier(name)) return "";
+    const auto size = clang_Type_getSizeOf(type);
+    const auto align = clang_Type_getAlignOf(type);
+    if (size <= 0 || size > 64 || align <= 0 || align > 16) return "";
+    struct Fields {
+        std::string text;
+        std::map<std::string, std::string>& layouts;
+    } fields{"", layouts};
+    const auto invalid = clang_visitChildren(record, [](CXCursor field, CXCursor, CXClientData data) {
+        if (clang_getCursorKind(field) != CXCursor_FieldDecl) return CXChildVisit_Continue;
+        const auto fieldName = text(clang_getCursorSpelling(field));
+        auto& result = *static_cast<Fields*>(data);
+        const auto type = clang_getCanonicalType(clang_getCursorType(field));
+        auto encoding = abiType(type, true);
+        const auto offset = clang_Cursor_getOffsetOfField(field);
+        const bool bitField = clang_Cursor_isBitField(field);
+        if (bitField && fieldName.empty()) return CXChildVisit_Continue;
+        if (!identifier(fieldName) || offset < 0 || (!bitField && offset % 8)) return CXChildVisit_Break;
+        if (bitField) {
+            const int width = clang_getFieldDeclBitWidth(field);
+            if (width <= 0 || width > 32 || encoding.empty() ||
+                (encoding[0] != 'i' && encoding[0] != 'u' && encoding != "bool")) return CXChildVisit_Break;
+            encoding = "bits:" + encoding + ":" + std::to_string(width);
+        } else if (type.kind == CXType_ConstantArray) {
+            const auto count = clang_getArraySize(type);
+            const auto element = abiType(clang_getArrayElementType(type), true);
+            if (count <= 0 || count > 64 || element.empty()) return CXChildVisit_Break;
+            encoding = "array:" + element + ":" + std::to_string(count);
+        } else if (encoding.empty()) {
+            encoding = abiRecord(type, result.layouts);
+        }
+        if (encoding.empty()) return CXChildVisit_Break;
+        result.text += " " + fieldName + " " + encoding + " " + std::to_string(bitField ? offset : offset / 8);
+        return CXChildVisit_Continue;
+    }, &fields);
+    if (invalid || fields.text.empty()) return "";
+    const auto layout = std::string(kind == CXCursor_UnionDecl ? "union " : "record ") + name + " " +
+                        std::to_string(size) + " " + std::to_string(align) + fields.text;
+    const auto [previous, fresh] = layouts.emplace(name, layout);
+    if (!fresh && previous->second != layout) return "";
+    return "record:" + name;
+}
+
+bool rgbaColor(CXType type) {
+    type = clang_getCanonicalType(type);
+    if (type.kind != CXType_Record || clang_Type_getSizeOf(type) != 4 || clang_Type_getAlignOf(type) != 1)
+        return false;
+    const auto record = clang_getTypeDeclaration(type);
+    if (clang_getCursorKind(record) != CXCursor_StructDecl || text(clang_getCursorSpelling(record)) != "Color")
+        return false;
+    unsigned fields = 0;
+    const auto invalid = clang_visitChildren(record, [](CXCursor field, CXCursor, CXClientData data) {
+        if (clang_getCursorKind(field) != CXCursor_FieldDecl) return CXChildVisit_Continue;
+        auto& index = *static_cast<unsigned*>(data);
+        if (index >= 4 || text(clang_getCursorSpelling(field)) != colorFields[index] ||
+            clang_Cursor_isBitField(field) || clang_Cursor_getOffsetOfField(field) != 8 * index ||
+            clang_getCanonicalType(clang_getCursorType(field)).kind != CXType_UChar)
+            return CXChildVisit_Break;
+        ++index;
+        return CXChildVisit_Continue;
+    }, &fields);
+    return !invalid && fields == 4;
+}
+
+struct FunctionImport {
+    std::string symbol;
+    std::string record;
+    bool explicitlySelected = false;
+    std::map<std::string, std::string> layouts{};
+};
+
+struct ParseResult {
+    std::map<std::string, FunctionImport> functions;
+    std::map<std::string, std::string> constants;
+    std::map<std::string, std::string> constantDeclarations;
+    std::map<std::string, std::string> skippedFunctions;
+    std::string error;
+    const std::set<std::string>* discoverExports = nullptr;
+    bool allowColor = false;
+    bool skipUnsupported = false;
+};
+
+CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
+    auto& output = *static_cast<ParseResult*>(data);
+    const auto kind = clang_getCursorKind(cursor);
+    if (kind == CXCursor_LinkageSpec || kind == CXCursor_UnexposedDecl || kind == CXCursor_Namespace ||
+        kind == CXCursor_EnumDecl)
+        return CXChildVisit_Recurse;
+    if (kind == CXCursor_EnumConstantDecl) {
+        const auto name = text(clang_getCursorSpelling(cursor));
+        auto found = output.constants.find(name);
+        if (found == output.constants.end()) return CXChildVisit_Continue;
+        const auto declaration = text(clang_getCursorUSR(cursor));
+        const auto [previous, fresh] = output.constantDeclarations.emplace(name, declaration);
+        if (!fresh && previous->second != declaration) {
+            output.error = name + ": ambiguous enum constant";
+            return CXChildVisit_Break;
+        }
+        const auto underlying = clang_getEnumDeclIntegerType(parent);
+        const auto width = clang_Type_getSizeOf(underlying);
+        if (width < 1 || width > 8) {
+            output.error = name + ": unsupported enum storage width";
+            return CXChildVisit_Break;
+        }
+        const auto encoding = abiType(underlying, false);
+        if (!encoding.empty() && encoding.front() == 'i') {
+            found->second = std::to_string(clang_getEnumConstantDeclValue(cursor));
+        } else {
+            const auto value = clang_getEnumConstantDeclUnsignedValue(cursor);
+            if (value > static_cast<unsigned long long>(std::numeric_limits<long long>::max())) {
+                output.error = name + ": enum constant is outside the signed 64-bit range";
+                return CXChildVisit_Break;
+            }
+            found->second = std::to_string(value);
+        }
+        return CXChildVisit_Continue;
+    }
+    if (kind != CXCursor_FunctionDecl) return CXChildVisit_Continue;
+    const auto name = text(clang_getCursorSpelling(cursor));
+    auto found = output.functions.find(name);
+    if (found == output.functions.end() &&
+        (!output.discoverExports || !identifier(name) || !output.discoverExports->count(name)))
+        return CXChildVisit_Continue;
+    const auto linkage = clang_getCursorLinkage(cursor);
+    const auto symbol = text(clang_Cursor_getMangling(cursor));
+    if (symbol != name || linkage != CXLinkage_External) return CXChildVisit_Continue;
+    if (found == output.functions.end()) {
+        if (output.constants.count(name)) {
+            output.error = name + ": conflicts with a selected constant";
+            return CXChildVisit_Break;
+        }
+        found = output.functions.emplace(name, FunctionImport{name, ""}).first;
+    }
+    auto& selected = found->second;
+    if (output.skippedFunctions.count(name)) return CXChildVisit_Continue;
+    auto reject = [&](std::string reason) {
+        if (output.skipUnsupported && !selected.explicitlySelected) {
+            output.skippedFunctions.emplace(name, std::move(reason));
+            return CXChildVisit_Continue;
+        }
+        output.error = name + ": " + reason;
+        return CXChildVisit_Break;
+    };
+
+    const auto type = clang_getCursorType(cursor);
+    const auto convention = clang_getFunctionTypeCallingConv(type);
+    const auto count = clang_Cursor_getNumArguments(cursor);
+    const auto returnType = clang_getCursorResultType(cursor);
+    auto returned = abiType(returnType, true);
+    std::map<std::string, std::string> layouts;
+    if (returned.empty() && output.allowColor) returned = abiRecord(returnType, layouts);
+    if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
+        type.kind != CXType_FunctionProto || count < 0 || count > 32)
+        return reject("expected an external C-ABI function with a supported fixed signature");
+    if (clang_Cursor_isVariadic(cursor))
+        return reject("expected an external C-ABI function with a supported fixed signature (variadic function)");
+    if (returned.empty())
+        return reject("unsupported return type " + text(clang_getTypeSpelling(returnType)));
+    std::string record = "fn " + name + " " + selected.symbol + " " + returned;
+    for (int i = 0; i < count; ++i) {
+        const auto arg = clang_getCursorType(clang_Cursor_getArgument(cursor, i));
+        auto encoding = abiType(arg, false);
+        if (encoding.empty() && output.allowColor) encoding = abiRecord(arg, layouts);
+        if (encoding.empty()) {
+            return reject("unsupported parameter " + std::to_string(i + 1) +
+                          " of type " + text(clang_getTypeSpelling(arg)));
+        }
+        record += " " + encoding;
+    }
+    if (!selected.record.empty() && selected.record != record) return reject("ambiguous declarations");
+    selected.record = std::move(record);
+    selected.layouts = std::move(layouts);
+    return CXChildVisit_Continue;
+}
+
+struct TranslationUnit {
+    CXIndex index = clang_createIndex(0, 0);
+    CXTranslationUnit unit = nullptr;
+    ~TranslationUnit() {
+        if (unit) clang_disposeTranslationUnit(unit);
+        clang_disposeIndex(index);
+    }
+};
+
+void parseHeader(TranslationUnit& tu, const std::string& header, const std::vector<const char*>& options,
+                 CXUnsavedFile* source = nullptr) {
+    if (clang_parseTranslationUnit2(tu.index, header.c_str(), options.data(), static_cast<int>(options.size()),
+                                    source, source ? 1 : 0, CXTranslationUnit_SkipFunctionBodies,
+                                    &tu.unit) != CXError_Success)
+        throw std::runtime_error("Clang could not parse " + header);
+    bool invalid = false;
+    for (unsigned d = 0; d < clang_getNumDiagnostics(tu.unit); ++d) {
+        auto diagnostic = clang_getDiagnostic(tu.unit, d);
+        if (clang_getDiagnosticSeverity(diagnostic) >= CXDiagnostic_Error) {
+            std::cerr << text(clang_formatDiagnostic(diagnostic, clang_defaultDiagnosticDisplayOptions())) << '\n';
+            invalid = true;
+        }
+        clang_disposeDiagnostic(diagnostic);
+    }
+    if (invalid) throw std::runtime_error(source ? "expected object-like integer macros for unresolved constants"
+                                                  : "header has errors for the selected target");
+}
+
+CXChildVisitResult visitMacroValue(CXCursor cursor, CXCursor, CXClientData data) {
+    if (clang_getCursorKind(cursor) != CXCursor_VarDecl) return CXChildVisit_Continue;
+    auto& output = *static_cast<ParseResult*>(data);
+    const auto name = text(clang_getCursorSpelling(cursor));
+    auto found = output.constants.find(name);
+    if (found == output.constants.end()) return CXChildVisit_Continue;
+
+    auto type = clang_getCanonicalType(clang_getCursorType(cursor));
+    if (type.kind == CXType_Enum)
+        type = clang_getCanonicalType(clang_getEnumDeclIntegerType(clang_getTypeDeclaration(type)));
+    const auto encoding = abiType(type, false);
+    const bool integer = type.kind == CXType_ULongLong ||
+                         (!encoding.empty() && (encoding.front() == 'i' || encoding.front() == 'u'));
+    auto value = integer ? clang_Cursor_Evaluate(cursor) : nullptr;
+    if (!value || clang_EvalResult_getKind(value) != CXEval_Int) {
+        if (value) clang_EvalResult_dispose(value);
+        output.error = name + ": expected an integer constant expression";
+        return CXChildVisit_Break;
+    }
+    if (clang_EvalResult_isUnsignedInt(value)) {
+        const auto number = clang_EvalResult_getAsUnsigned(value);
+        if (number <= static_cast<unsigned long long>(std::numeric_limits<long long>::max()))
+            found->second = std::to_string(number);
+    } else {
+        found->second = std::to_string(clang_EvalResult_getAsLongLong(value));
+    }
+    clang_EvalResult_dispose(value);
+    if (found->second.empty()) {
+        output.error = name + ": macro constant is outside the signed 64-bit range";
+        return CXChildVisit_Break;
+    }
+    return CXChildVisit_Continue;
+}
+
+void resolveMacroConstants(const std::string& header, const std::vector<const char*>& options,
+                           ParseResult& result) {
+    ParseResult probes;
+    std::map<std::string, std::string> names;
+    std::string declarations;
+    // Check constant evaluation separately from storage. With the Windows ABI,
+    // an anonymous enum alone could narrow a large macro value to 32 bits.
+    for (const auto& [name, value] : result.constants) {
+        if (!value.empty()) continue;
+        const auto probe = "__thava_metadata_probe_" + std::to_string(names.size());
+        names.emplace(probe, name);
+        probes.constants.emplace(probe, "");
+        declarations += "\n#if defined(" + name + ")\n";
+        declarations += "enum { " + probe + "_check = ((" + name + ") == (" + name + ")) };\n";
+        declarations += "static const __typeof__((" + name + ")) " + probe + " = (" + name + ");\n";
+        declarations += "#else\n#error constant not found: " + name + "\n#endif\n";
+    }
+    if (names.empty()) return;
+    std::ifstream file(header, std::ios::binary);
+    if (!file) throw std::runtime_error("could not read " + header);
+    std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (file.bad()) throw std::runtime_error("could not read " + header);
+    contents += "\n" + declarations;
+    CXUnsavedFile source{header.c_str(), contents.c_str(), static_cast<unsigned long>(contents.size())};
+    TranslationUnit tu;
+    parseHeader(tu, header, options, &source);
+    clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visitMacroValue, &probes);
+    if (!probes.error.empty()) {
+        const auto colon = probes.error.find(':');
+        const auto name = names.find(probes.error.substr(0, colon));
+        if (name != names.end())
+            throw std::runtime_error(name->second + probes.error.substr(colon));
+        throw std::runtime_error(probes.error);
+    }
+    for (const auto& [probe, name] : names) {
+        const auto& value = probes.constants.at(probe);
+        if (value.empty()) throw std::runtime_error("could not evaluate macro " + name);
+        result.constants.at(name) = value;
+    }
+}
+
+struct ColorProbes {
+    ParseResult channels;
+    std::map<std::string, std::string> shapes;
+};
+
+CXChildVisitResult visitColorValue(CXCursor cursor, CXCursor parent, CXClientData data) {
+    if (clang_getCursorKind(cursor) != CXCursor_VarDecl) return CXChildVisit_Continue;
+    auto& probes = *static_cast<ColorProbes*>(data);
+    const auto shape = probes.shapes.find(text(clang_getCursorSpelling(cursor)));
+    if (shape == probes.shapes.end()) return visitMacroValue(cursor, parent, &probes.channels);
+    if (!rgbaColor(clang_getPointeeType(clang_getCanonicalType(clang_getCursorType(cursor))))) {
+        probes.channels.error = shape->second + ": expected a four-byte RGBA Color macro";
+        return CXChildVisit_Break;
+    }
+    return CXChildVisit_Continue;
+}
+
+void resolveColors(const std::string& header, const std::vector<const char*>& options,
+                   std::map<std::string, unsigned long>& colors) {
+    if (colors.empty()) return;
+    std::ifstream file(header, std::ios::binary);
+    if (!file) throw std::runtime_error("could not read " + header);
+    std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (file.bad()) throw std::runtime_error("could not read " + header);
+
+    ColorProbes probes;
+    std::map<std::string, std::string> prefixes;
+    for (const auto& [name, unused] : colors) {
+        const auto prefix = "__thava_rgba_" + std::to_string(prefixes.size());
+        prefixes.emplace(name, prefix);
+        const auto shape = prefix + "_shape";
+        probes.shapes.emplace(shape, name);
+        source += "\n#ifndef " + name + "\n#error color macro not found: " + name + "\n#endif\n";
+        source += "static __typeof__((" + name + ")) *" + shape + ";\n";
+        for (const auto* field : colorFields) {
+            const auto channel = prefix + '_' + field;
+            probes.channels.constants.emplace(channel, "");
+            source += "static const unsigned char " + channel + " = (" + name + ")." + field + ";\n";
+        }
+    }
+    CXUnsavedFile unsaved{header.c_str(), source.c_str(), static_cast<unsigned long>(source.size())};
+    TranslationUnit tu;
+    parseHeader(tu, header, options, &unsaved);
+    clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visitColorValue, &probes);
+    if (!probes.channels.error.empty()) throw std::runtime_error(probes.channels.error);
+    for (auto& [name, value] : colors) {
+        const auto& prefix = prefixes.at(name);
+        unsigned shift = 0;
+        for (const auto* field : colorFields) {
+            const auto& channel = probes.channels.constants.at(prefix + '_' + field);
+            if (channel.empty()) throw std::runtime_error("could not evaluate Color macro " + name);
+            value |= std::stoul(channel) << shift;
+            shift += 8;
+        }
+    }
+}
+
+void generate(int argc, char** argv) {
+    if (argc < 6)
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--color NAME]... [-- CLANG_FLAGS...]");
+    const std::string target = argv[1];
+    const std::string header = argv[2];
+    const std::filesystem::path dllPath = argv[3];
+    const bool verifyDll = dllPath.has_parent_path() || std::filesystem::exists(dllPath);
+    const std::string dll = dllPath.filename().string();
+    const std::filesystem::path output = argv[4];
+    const std::string triple = target == "win-x64" ? "x86_64-pc-windows-msvc" : "aarch64-pc-windows-msvc";
+    if (target != "win-x64" && target != "win-arm64") throw std::runtime_error("unsupported target " + target);
+    if (dll.size() <= 4 || dll.substr(dll.size() - 4) != ".dll" ||
+        dll.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != std::string::npos)
+        throw std::runtime_error("expected a DLL basename ending in .dll");
+    if (output.extension() != ".thdmeta") throw std::runtime_error("output must end in .thdmeta");
+    if (std::filesystem::exists(output)) throw std::runtime_error("output already exists");
+
+    ParseResult result;
+    result.allowColor = target == "win-x64";
+    std::map<std::string, unsigned long> colors;
+    bool allExports = false;
+    int i = 5;
+    for (; i < argc && std::string(argv[i]) != "--"; ++i) {
+        if (std::string(argv[i]) == "--all-exports") {
+            if (allExports) throw std::runtime_error("duplicate --all-exports option");
+            allExports = true;
+            continue;
+        }
+        if (std::string(argv[i]) == "--skip-unsupported") {
+            if (result.skipUnsupported) throw std::runtime_error("duplicate --skip-unsupported option");
+            result.skipUnsupported = true;
+            continue;
+        }
+        const bool constant = std::string(argv[i]) == "--constant";
+        const bool color = std::string(argv[i]) == "--color";
+        if (color && !result.allowColor) throw std::runtime_error("--color currently requires win-x64");
+        if ((constant || color) && ++i == argc)
+            throw std::runtime_error(color ? "--color requires a name" : "--constant requires a name");
+        const std::string argument = argv[i];
+        const auto separator = constant || color ? std::string::npos : argument.find('=');
+        const auto name = argument.substr(0, separator);
+        const auto symbol = separator == std::string::npos ? name : argument.substr(separator + 1);
+        if (!identifier(name) || result.functions.count(name) || result.constants.count(name) || colors.count(name))
+            throw std::runtime_error("invalid or duplicate import name " + name);
+        if (color) colors.emplace(name, 0);
+        else if (constant) result.constants.emplace(name, "");
+        else {
+            if (!identifier(symbol)) throw std::runtime_error("invalid export name for " + name + ": " + symbol);
+            result.functions.emplace(name, FunctionImport{symbol, "", true});
+        }
+    }
+    if (result.skipUnsupported && !allExports)
+        throw std::runtime_error("--skip-unsupported requires --all-exports");
+    if (!allExports && result.functions.empty() && result.constants.empty() && colors.empty())
+        throw std::runtime_error("select at least one function or constant");
+    if (allExports && !verifyDll) throw std::runtime_error("--all-exports requires a local DLL");
+    std::set<std::string> exports;
+    if (verifyDll) {
+        try {
+            exports = CAttachPE{}.readExports(dllPath, target == "win-arm64");
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error(dllPath.string() + ": " + error.what());
+        }
+    }
+    if (allExports) result.discoverExports = &exports;
+    std::string targetFlag = "--target=" + triple;
+    std::vector<const char*> options{"-x", "c++", "-std=c++17"};
+    for (++i; i < argc; ++i) options.push_back(argv[i]);
+    options.push_back(targetFlag.c_str());
+    TranslationUnit tu;
+    parseHeader(tu, header, options);
+    auto info = clang_getTranslationUnitTargetInfo(tu.unit);
+    if (!info) throw std::runtime_error("Clang did not report the target ABI");
+    const int pointerWidth = clang_TargetInfo_getPointerWidth(info);
+    const auto actualTriple = text(clang_TargetInfo_getTriple(info));
+    clang_TargetInfo_dispose(info);
+    if (pointerWidth != 64 || actualTriple.rfind(triple, 0) != 0)
+        throw std::runtime_error("Clang target does not match " + target);
+    clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visit, &result);
+    if (!result.error.empty()) throw std::runtime_error(result.error);
+    if (allExports && result.functions.empty())
+        throw std::runtime_error("no DLL exports match external C declarations in the header");
+    for (const auto& [name, reason] : result.skippedFunctions) {
+        std::cerr << "cattach-meta: skipped " << name << ": " << reason << '\n';
+        result.functions.erase(name);
+    }
+    if (result.functions.empty() && result.constants.empty() && colors.empty())
+        throw std::runtime_error("no supported functions remain");
+    std::map<std::string, std::string> recordLayouts;
+    for (const auto& [name, entry] : result.functions) {
+        if (colors.count(name)) throw std::runtime_error(name + ": conflicts with a selected color");
+        if (entry.record.empty())
+            throw std::runtime_error("function declaration not found: " + name + " (expected external C linkage)");
+        if (verifyDll && !exports.count(entry.symbol))
+            throw std::runtime_error(dllPath.string() + ": missing named export " + entry.symbol +
+                                     (entry.symbol == name ? "" : " for " + name));
+        for (const auto& [typeName, layout] : entry.layouts) {
+            const auto [previous, fresh] = recordLayouts.emplace(typeName, layout);
+            if (!fresh && previous->second != layout)
+                throw std::runtime_error("conflicting C record layouts for " + typeName);
+        }
+    }
+    resolveMacroConstants(header, options, result);
+    resolveColors(header, options, colors);
+
+    std::ofstream file(output, std::ios::binary);
+    const bool extended = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& entry) {
+        const auto& layout = entry.second;
+        return layout.rfind("union ", 0) == 0 || layout.find(" array:") != std::string::npos ||
+               layout.find(" bits:") != std::string::npos || layout.find(" record:") != std::string::npos;
+    });
+    const int version = extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    file << "thava-c-abi " << version
+         << "\ntarget " << target << "\nlibrary " << dll << '\n';
+    std::set<std::string> written;
+    auto writeLayout = [&](const auto& emit, const std::string& name) -> void {
+        if (!written.insert(name).second) return;
+        const auto& layout = recordLayouts.at(name);
+        std::istringstream fields(layout);
+        std::string token;
+        while (fields >> token)
+            if (token.rfind("record:", 0) == 0) emit(emit, token.substr(7));
+        file << layout << '\n';
+    };
+    for (const auto& [name, layout] : recordLayouts) writeLayout(writeLayout, name);
+    for (const auto& [name, entry] : result.functions) file << entry.record << '\n';
+    for (const auto& [name, value] : result.constants) file << "const " << name << ' ' << value << '\n';
+    for (const auto& [name, value] : colors) file << "color " << name << ' ' << value << '\n';
+    file.close();
+    if (!file) throw std::runtime_error("could not write " + output.string());
+    if (result.skipUnsupported)
+        std::cerr << "cattach-meta: imported " << result.functions.size() << " function(s), skipped "
+                  << result.skippedFunctions.size() << " unsupported function(s)\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        generate(argc, argv);
+    } catch (const std::exception& error) {
+        std::cerr << "cattach-meta: " << error.what() << '\n';
+        return 1;
+    }
+}

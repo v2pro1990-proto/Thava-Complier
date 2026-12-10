@@ -2,7 +2,7 @@ name: CI Build & Release
 
 on:
   push:
-    branches: [ "main", "codex/global-write-ci" ]
+    branches: [ "main", "codex/optimizer" ]
     tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
@@ -35,6 +35,17 @@ jobs:
 
       - name: Verify global writes
         run: python tests/gw_verify.py ./thavac.exe
+
+      - name: Verify attachment namespaces
+        run: python tests/attachment_namespace_verify.py ./thavac.exe win-x64
+
+      - name: Verify Win64 C struct ABI
+        shell: bash
+        run: |
+          gcc -std=c17 -Wall -Wextra -Werror -shared tests/cattach_record_fixture.c -o record_fixture.dll
+          python tests/cattach_record_verify.py ./thavac.exe tests/cattach_record_fixture.thdmeta ./record_fixture.dll
+          gcc -std=c17 -Wall -Wextra -Werror -shared tests/cattach_layout_fixture.c -o layout_fixture.dll
+          python tests/cattach_layout_verify.py ./thavac.exe tests/cattach_layout_fixture.thdmeta ./layout_fixture.dll
 
       - name: Set up MSVC for i686
         uses: ilammy/msvc-dev-cmd@v1
@@ -123,6 +134,9 @@ jobs:
       - name: Verify global writes on ELF and AArch64
         run: python3 tests/gw_verify.py ./thavac-linux-x64
 
+      - name: Verify attachment namespaces
+        run: python3 tests/attachment_namespace_verify.py ./thavac-linux-x64 linux-x64
+
       - name: Upload Linux x86-64 artifact
         uses: actions/upload-artifact@v4
         with:
@@ -137,14 +151,22 @@ jobs:
 
   test-linux-i686:
     name: Run Linux i686
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install 32-bit build dependencies and QEMU
+      - name: Update package lists for Linux i686
+        timeout-minutes: 5
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends g++-multilib qemu-user
+          sudo apt-get update --error-on=any \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+
+      - name: Install 32-bit build dependencies and QEMU
+        timeout-minutes: 5
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+            g++-multilib qemu-user
 
       - name: Build and test the Linux i686 compiler
         run: |

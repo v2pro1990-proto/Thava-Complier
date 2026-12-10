@@ -1,5 +1,9 @@
 #pragma once
 
+#include "random_runtime_data.hpp"
+
+#include "linux_message_box_data.hpp"
+
 #include "elf_arm64_emitter.hpp"
 #include "pe_emitter.hpp"
 #include "arm64_encoder.hpp"
@@ -32,7 +36,7 @@ public:
     };
 
     static bool isCollectionType(ThavaType t) {
-        return t == ThavaType::LIST || t == ThavaType::TUPLE || t == ThavaType::DICT;
+        return t == ThavaType::LIST || t == ThavaType::TUPLE || t == ThavaType::DICT || t == ThavaType::MULTYPE;
     }
 
     struct FuncInfo {
@@ -126,14 +130,17 @@ public:
 
     // Truncates X0 to the declared integer width and sign-extends it back:
     // <int> = 32-bit, <int16> = 16-bit, <int64> = 64-bit.
+    void narrowIntReg(arm64::Reg reg, const std::string& width) {
+        const auto bits = unsignedWidth(width);
+        if (width == "int64" || bits == 64) return;
+        const auto shift = 64 - (bits ? bits : (width == "int16" ? 16 : 32));
+        enc.lsl_ri(reg, reg, shift);
+        if (bits) enc.lsr_ri(reg, reg, shift);
+        else enc.asr_ri(reg, reg, shift);
+    }
+
     void narrowIntX0(const std::string& width) {
-        if (width == "int64") return;
-        uint32_t bits = (width == "int16") ? 16 : 32;
-        // Shift the whole 64-bit register so the sign bit of the target width
-        // lands in bit 63, then shift back to sign-extend.
-        uint32_t shift = 64 - bits;
-        enc.lsl_ri(arm64::X0, arm64::X0, shift);
-        enc.asr_ri(arm64::X0, arm64::X0, shift);
+        narrowIntReg(arm64::X0, width);
     }
 
     void storeIntVar(int32_t off, VarInfo* v) {
@@ -164,6 +171,13 @@ public:
         enc.fstr_imm(arm64::D0, arm64::SP, 0);
         enc.ldr_imm(arm64::X0, arm64::SP, 0);
         enc.add_rri(arm64::SP, arm64::SP, 16);
+    }
+
+    void roundFloat(arm64::Reg reg = arm64::X0) {
+        enc.fmov_dx(arm64::D0, reg);
+        enc.fcvt_ds(arm64::D0, arm64::D0);
+        enc.fcvt_sd(arm64::D0, arm64::D0);
+        enc.fmov_xd(reg, arm64::D0);
     }
 
     // X0 (integer) -> X0 (double bits)
@@ -254,6 +268,12 @@ public:
 
     // Static (compile-time) type inference for expressions
     ThavaType staticExprType(ASTNode* n) {
+        if (dynamic_cast<DecimalParseNode*>(n)) return ThavaType::DECIMAL;
+        if (auto minus = dynamic_cast<UnaryMinusNode*>(n); minus && minus->decimalArithmetic)
+            return ThavaType::DECIMAL;
+        if (auto binary = dynamic_cast<BinaryOpNode*>(n); binary && binary->decimalOp >= 0)
+            return decimalComparison(binary->decimalOp) ? ThavaType::BOOL : ThavaType::DECIMAL;
+        if (dynamic_cast<InterpolatedStringNode*>(n)) return ThavaType::STRING;
         if (!n) return ThavaType::UNKNOWN;
         if (auto lit = dynamic_cast<LiteralNode*>(n)) return lit->getLitType();
         if (auto v = dynamic_cast<VarNode*>(n)) {
@@ -396,6 +416,20 @@ public:
     std::string currentClassName;
     std::string currentBaseClassName;
     size_t lblThrow = 0;
+    std::optional<size_t> decimalEntry;
+    std::optional<uint32_t> randomState;
+    size_t randomIntEntry = 0;
+    size_t randomRealEntry = 0;
+    size_t randomSecureEntry = 0;
+
+    std::optional<size_t> linuxMessageBoxEntry;
+    std::optional<size_t> keyPressEntry;
+    size_t keyConsoleHandle = 0, keyReadEvent = 0, keyFlush = 0;
+    std::optional<size_t> mutationEntry;
+    size_t mutationAllocator = 0;
+    size_t lblBoxedToString = 0;
+    size_t lblMultypeToString = 0;
+    bool usesMultypeFormatting = false;
 
     size_t findMethodLabel(const std::string& cls, const std::string& method, ThavaType* outRet) {
         std::string c = cls;
@@ -523,21 +557,15 @@ public:
                 enc.str_imm(arm64::X9, arm64::FP, off);
             } else if (p < 7) {
                 arm64::Reg pReg = static_cast<arm64::Reg>(p + 1);
-                if (params[p].first == ThavaType::INT && pct != "int64") {
-                    uint32_t bits = (pct == "int16") ? 16 : 32;
-                    enc.lsl_ri(pReg, pReg, 64 - bits);
-                    enc.asr_ri(pReg, pReg, 64 - bits);
-                }
+                if (params[p].first == ThavaType::INT) narrowIntReg(pReg, pct);
+                if (params[p].first == ThavaType::FLOAT) roundFloat(pReg);
                 enc.str_imm(pReg, arm64::FP, off);
             } else {
                 // Extra parameters arrive on the caller's stack (AAPCS64: [SP] at entry,
                 // which is [FP + 16] after our stp fp, lr frame).
                 enc.ldr_imm(arm64::X9, arm64::FP, (int32_t)(16 + 8 * (int)(p - 7)));
-                if (params[p].first == ThavaType::INT && pct != "int64") {
-                    uint32_t bits = (pct == "int16") ? 16 : 32;
-                    enc.lsl_ri(arm64::X9, arm64::X9, 64 - bits);
-                    enc.asr_ri(arm64::X9, arm64::X9, 64 - bits);
-                }
+                if (params[p].first == ThavaType::INT) narrowIntReg(arm64::X9, pct);
+                if (params[p].first == ThavaType::FLOAT) roundFloat(arm64::X9);
                 enc.str_imm(arm64::X9, arm64::FP, off);
             }
         }
@@ -603,8 +631,8 @@ public:
         const uint32_t frame = outgoing + alignedStackBytes(count);
         if (frame) enc.sub_rri(SP, SP, frame);
         for (size_t i = 0; i < count; ++i) {
-            const auto actual = compileExpression(args[i].get());
             const auto formal = parameterType(i);
+            const auto actual = compileExpression(args[i].get(), formal);
             if ((formal == ThavaType::DOUBLE || formal == ThavaType::FLOAT) && actual == ThavaType::INT)
                 intToDoubleBits();
             else if (formal == ThavaType::INT && (actual == ThavaType::DOUBLE || actual == ThavaType::FLOAT))
@@ -660,7 +688,8 @@ public:
         }
 
         for (size_t i = 0; i < n; ++i) {
-            compileExpression(args[i].get());
+            const auto expected = formal && i < formal->size() ? (*formal)[i].first : ThavaType::UNKNOWN;
+            compileExpression(args[i].get(), expected);
             enc.str_imm(arm64::X0, arm64::SP, (int32_t)(16 * (n - 1 - i)));
         }
 
@@ -733,6 +762,13 @@ public:
         enc.bl(runtime.lblExit);
     }
 
+    void checkIntegerDivisor(arm64::Reg divisor) {
+        const auto nonzero = enc.createLabel();
+        enc.cbnz(divisor, nonzero);
+        emitThrowCall(nullptr, nullptr, "Division by zero");
+        enc.bindLabel(nonzero);
+    }
+
     void emitThrowCall(ASTNode* msgExpr, ASTNode* typeExpr, const std::string& defaultMsg) {
         if (msgExpr) compileExpression(msgExpr);
         else enc.adr_data(arm64::X0, emitter.addStringLiteralOffset(defaultMsg));
@@ -781,7 +817,604 @@ public:
     // Evaluates expression and leaves result in X0 (integer/string/bool/ptr)
     // Returns the static ThavaType of the expression
     // ==========================================
-    ThavaType compileExpression(ASTNode* node) {
+    void emitStringCast(ThavaType srcT, bool unsignedValue = false) {
+        if (srcT == ThavaType::STRING || srcT == ThavaType::DECIMAL) return;
+        // value -> heap string
+        if (srcT == ThavaType::DOUBLE || srcT == ThavaType::FLOAT) {
+            enc.bl(runtime.lblFileFmtDouble);
+        } else if (srcT == ThavaType::BOOL) {
+            size_t trueLbl = enc.createLabel();
+            size_t endLbl = enc.createLabel();
+            enc.cbnz(arm64::X0, trueLbl);
+            enc.adr_data(arm64::X0, runtime.offStrFalse);
+            enc.b(endLbl);
+            enc.bindLabel(trueLbl);
+            enc.adr_data(arm64::X0, runtime.offStrTrue);
+            enc.bindLabel(endLbl);
+        } else {
+            enc.bl(unsignedValue ? runtime.lblUIntToStr : runtime.lblIntToStr);
+        }
+    }
+
+    void emitInterpolationPart(ASTNode* part) {
+        const auto type = compileExpression(part);
+        if (type == ThavaType::BOXED) {
+            emitBoxedString();
+        } else if (type == ThavaType::MULTYPE) {
+            emitMultypeString();
+        } else if (type == ThavaType::NONE) {
+            enc.adr_data(arm64::X0, emitter.addStringLiteralOffset("none"));
+        } else if (type == ThavaType::INT || type == ThavaType::FLOAT || type == ThavaType::DOUBLE ||
+                   type == ThavaType::BOOL || type == ThavaType::STRING || type == ThavaType::DECIMAL) {
+            emitStringCast(type, part->unsignedBits != 0);
+        } else {
+            std::cerr << "[ARM64 Codegen Error]: This value cannot be interpolated as a string on ARM64.\n";
+            exit(1);
+        }
+    }
+
+    void loadMultypeBlock(arm64::Reg reg) {
+        using namespace arm64;
+        const auto ready = enc.createLabel();
+        enc.cbz(reg, ready);
+        enc.ldr_imm(X14, reg, 0);
+        enc.mov_ri64(X15, THAVA_SEQUENCE_HANDLE);
+        enc.cmp_rr(X14, X15);
+        enc.b_cond(NE, ready);
+        enc.ldr_imm(reg, reg, 8);
+        enc.bindLabel(ready);
+    }
+
+    void initMultypeHandle(arm64::Reg handle, arm64::Reg capacity) {
+        using namespace arm64;
+        enc.mov_ri64(X14, THAVA_SEQUENCE_HANDLE);
+        enc.str_imm(X14, handle, 0);
+        enc.add_rri(X14, handle, native_multype::handleSize);
+        enc.str_imm(X14, handle, 8);
+        enc.str_imm(capacity, handle, 16);
+    }
+
+    void ensureMultypeMutation() {
+        if (!mutationEntry) {
+            mutationEntry = enc.createLabel();
+            mutationAllocator = enc.createLabel();
+        }
+    }
+
+    void mutateMultype(const std::string& name, ListMutation mutation) {
+        using namespace arm64;
+        ensureMultypeMutation();
+        enc.sub_rri(SP, SP, 64);
+        loadCollectionPtr(name, lookupVar(name), X0);
+        enc.str_imm(X0, SP, 0);
+        if (mutation.index) {
+            if (compileExpression(mutation.index, ThavaType::INT) != ThavaType::INT)
+                diag::fail("A <multype> list index must be an integer.", mutation.index->span);
+        }
+        else enc.movz(X0, 0, 0);
+        enc.str_imm(X0, SP, 16);
+        if (mutation.op >= THAVA_LIST_ADD) emitMultypeMutationCall(THAVA_LIST_READ);
+        if (mutation.value) {
+            const auto type = compileExpression(mutation.value, dynamic_cast<CollectionNode*>(mutation.value)
+                                                ? ThavaType::MULTYPE : ThavaType::UNKNOWN);
+            if (type == ThavaType::VOID || type == ThavaType::UNKNOWN || type == ThavaType::FILE)
+                diag::fail("This value cannot be stored in a <multype> list.", mutation.value->span);
+            if (type == ThavaType::BOXED) {
+                enc.ldr_imm(X10, X0, 8);
+                enc.ldr_imm(X0, X0, 0);
+            } else {
+                if (type == ThavaType::LIST || type == ThavaType::TUPLE) {
+                    const auto element = elemTypeOfIndexedList(mutation.value);
+                    boxPlainSequence(element == ThavaType::UNKNOWN ? ThavaType::INT : element);
+                }
+                enc.movz(X10, native_multype::tagFor(type == ThavaType::LIST || type == ThavaType::TUPLE
+                                                     ? ThavaType::MULTYPE : type), 0);
+            }
+            enc.str_imm(X0, SP, 24);
+            enc.str_imm(X10, SP, 32);
+        } else {
+            enc.str_imm(XZR, SP, 24);
+            enc.str_imm(XZR, SP, 32);
+        }
+        emitMultypeMutationCall(mutation.op);
+        enc.add_rri(SP, SP, 64);
+    }
+
+    void emitMultypeMutationCall(int op) {
+        using namespace arm64;
+        enc.mov_ri64(X0, op);
+        enc.str_imm(X0, SP, 8);
+        enc.adr(X0, mutationAllocator);
+        enc.str_imm(X0, SP, 40);
+        enc.add_rri(X0, SP, 0);
+        enc.bl(*mutationEntry);
+        const auto done = enc.createLabel();
+        enc.cbz(X0, done);
+        for (size_t i = 1; i < std::size(native_multype::mutationErrors); ++i) {
+            const auto next = enc.createLabel();
+            enc.cmp_ri(X0, i);
+            enc.b_cond(NE, next);
+            enc.add_rri(SP, SP, 64);
+            emitThrowCall(nullptr, nullptr, native_multype::mutationErrors[i]);
+            enc.bindLabel(next);
+        }
+        enc.bindLabel(done);
+    }
+
+    void emitBoxedString() {
+        usesMultypeFormatting = true;
+        enc.bl(lblBoxedToString);
+    }
+
+    void emitMultypeString() {
+        usesMultypeFormatting = true;
+        enc.bl(lblMultypeToString);
+    }
+
+    void emitMultypeHelpers() {
+        if (!usesMultypeFormatting) return;
+        using namespace arm64;
+        using namespace native_multype;
+        const auto done = enc.createLabel();
+        const auto text = enc.createLabel();
+        const auto whole = enc.createLabel();
+        const auto real = enc.createLabel();
+        const auto boolean = enc.createLabel();
+        const auto sequence = enc.createLabel();
+        const auto dictionary = enc.createLabel();
+        const auto function = enc.createLabel();
+        const auto object = enc.createLabel();
+        auto literal = [&](const char* value) { enc.adr_data(X0, emitter.addStringLiteralOffset(value)); };
+
+        enc.bindLabel(lblBoxedToString);
+        enc.stp_pre(FP, LR, SP, -16);
+        enc.mov_rr(FP, SP);
+        enc.ldr_imm(X10, X0, tagOffset);
+        for (const auto& [tag, label] : {
+                 std::pair<Tag, size_t>{String, text}, {Integer, whole}, {Real, real},
+                 {Boolean, boolean}, {Decimal, text}, {Sequence, sequence}, {Dictionary, dictionary},
+                 {Function, function}, {Object, object}}) {
+            enc.cmp_ri(X10, tag);
+            enc.b_cond(EQ, label);
+        }
+        literal("none");
+        enc.b(done);
+        enc.bindLabel(dictionary);
+        literal("<dict>");
+        enc.b(done);
+        enc.bindLabel(function);
+        literal("<func>");
+        enc.b(done);
+        enc.bindLabel(object);
+        literal("<object>");
+        enc.b(done);
+        enc.bindLabel(text);
+        enc.ldr_imm(X0, X0, 0);
+        enc.b(done);
+        enc.bindLabel(whole);
+        enc.ldr_imm(X0, X0, 0);
+        emitStringCast(ThavaType::INT);
+        enc.b(done);
+        enc.bindLabel(real);
+        const auto finite = enc.createLabel();
+        const auto infinity = enc.createLabel();
+        const auto negativeInfinity = enc.createLabel();
+        enc.ldr_imm(X0, X0, 0);
+        enc.mov_ri64(X10, 0x7FFFFFFFFFFFFFFFLL);
+        enc.and_rrr(X10, X0, X10);
+        enc.mov_ri64(X11, 0x7FF0000000000000LL);
+        enc.cmp_rr(X10, X11);
+        enc.b_cond(CC, finite);
+        enc.b_cond(EQ, infinity);
+        literal("nan");
+        enc.b(done);
+        enc.bindLabel(infinity);
+        enc.cmp_ri(X0, 0);
+        enc.b_cond(LT, negativeInfinity);
+        literal("inf");
+        enc.b(done);
+        enc.bindLabel(negativeInfinity);
+        literal("-inf");
+        enc.b(done);
+        enc.bindLabel(finite);
+        emitStringCast(ThavaType::DOUBLE);
+        enc.b(done);
+        enc.bindLabel(boolean);
+        enc.ldr_imm(X0, X0, 0);
+        emitStringCast(ThavaType::BOOL);
+        enc.b(done);
+        enc.bindLabel(sequence);
+        enc.ldr_imm(X0, X0, 0);
+        enc.bl(lblMultypeToString);
+        enc.bindLabel(done);
+        enc.ldp_post(FP, LR, SP, 16);
+        enc.ret();
+
+        enc.bindLabel(lblMultypeToString);
+        loadMultypeBlock(X0);
+        enc.stp_pre(FP, LR, SP, -48);
+        enc.mov_rr(FP, SP);
+        enc.str_imm(X0, FP, 16); // source
+        const auto loop = enc.createLabel();
+        const auto append = enc.createLabel();
+        const auto close = enc.createLabel();
+        const auto empty = enc.createLabel();
+        const auto finish = enc.createLabel();
+        enc.cbz(X0, empty);
+        enc.ldr_imm(X10, X0, 0);
+        const auto collection = enc.createLabel();
+        enc.mov_ri64(X11, scalarHeader);
+        enc.cmp_rr(X10, X11);
+        enc.b_cond(NE, collection);
+        enc.add_rri(X0, X0, countSize);
+        enc.bl(lblBoxedToString);
+        enc.b(finish);
+        enc.bindLabel(collection);
+        enc.str_imm(XZR, FP, 24); // index
+        literal("[");
+        enc.str_imm(X0, FP, 32); // output
+        enc.bindLabel(loop);
+        enc.ldr_imm(X10, FP, 16);
+        enc.ldr_imm(X11, X10, 0);
+        enc.ldr_imm(X0, FP, 24);
+        enc.cmp_rr(X0, X11);
+        enc.b_cond(GE, close);
+        enc.cbz(X0, append);
+        enc.ldr_imm(X0, FP, 32);
+        enc.adr_data(X1, emitter.addStringLiteralOffset(", "));
+        enc.bl(runtime.lblStrConcat);
+        enc.str_imm(X0, FP, 32);
+        enc.bindLabel(append);
+        enc.ldr_imm(X0, FP, 24);
+        enc.movz(X11, entrySize, 0);
+        enc.mul_rrr(X0, X0, X11);
+        enc.ldr_imm(X10, FP, 16);
+        enc.add_rrr(X0, X0, X10);
+        enc.add_rri(X0, X0, countSize);
+        enc.bl(lblBoxedToString);
+        enc.mov_rr(X1, X0);
+        enc.ldr_imm(X0, FP, 32);
+        enc.bl(runtime.lblStrConcat);
+        enc.str_imm(X0, FP, 32);
+        enc.ldr_imm(X0, FP, 24);
+        enc.add_rri(X0, X0, 1);
+        enc.str_imm(X0, FP, 24);
+        enc.b(loop);
+        enc.bindLabel(close);
+        enc.ldr_imm(X0, FP, 32);
+        enc.adr_data(X1, emitter.addStringLiteralOffset("]"));
+        enc.bl(runtime.lblStrConcat);
+        enc.b(finish);
+        enc.bindLabel(empty);
+        literal("[]");
+        enc.bindLabel(finish);
+        enc.ldp_post(FP, LR, SP, 48);
+        enc.ret();
+    }
+
+    [[noreturn]] static void rejectMixedOperand() {
+        std::cerr << "[ARM64 Codegen Error]: Cast a <multype> element before using it in this operation.\n";
+        exit(1);
+    }
+
+    ThavaType emitUnbox(ThavaType expected, bool strictString = false) {
+        // A pointer tag alone cannot establish a class/struct's nominal type
+        // or turn tagged entries into the plain list/tuple representation.
+        if (expected == ThavaType::CUSTOM || expected == ThavaType::LIST ||
+            expected == ThavaType::TUPLE || expected == ThavaType::FILE ||
+            expected == ThavaType::VOID) {
+            std::cerr << "Codegen Error: Cannot extract <" << typeToString(expected)
+                      << "> directly from a <multype> element.\n";
+            exit(1);
+        }
+        using namespace arm64;
+        using namespace native_multype;
+        if (expected == ThavaType::STRING && !strictString) {
+            emitBoxedString();
+            return expected;
+        }
+        const auto payload = enc.createLabel();
+        const auto failure = enc.createLabel();
+        const auto done = enc.createLabel();
+        enc.ldr_imm(X10, X0, tagOffset);
+        enc.cmp_ri(X10, tagFor(expected));
+        enc.b_cond(EQ, payload);
+        if (expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE || expected == ThavaType::INT) {
+            enc.cmp_ri(X10, expected == ThavaType::INT ? Real : Integer);
+            enc.b_cond(NE, failure);
+            enc.ldr_imm(X0, X0, 0);
+            if (expected == ThavaType::INT) doubleBitsToInt();
+            else intToDoubleBits();
+            enc.b(done);
+        } else {
+            enc.b(failure);
+        }
+        enc.bindLabel(failure);
+        emitThrowCall(nullptr, nullptr, "Incompatible <multype> element type");
+        enc.bindLabel(payload);
+        enc.ldr_imm(X0, X0, 0);
+        enc.bindLabel(done);
+        return expected;
+    }
+
+    ThavaType emitMultypeLiteral(CollectionNode& collection) {
+        using namespace arm64;
+        using namespace native_multype;
+        const auto& elements = collection.getElements();
+        const bool sequence = collection.scalarPayload == ThavaType::UNKNOWN;
+        enc.mov_ri64(X0, (sequence ? handleSize : 0) + countSize + elements.size() * entrySize);
+        enc.bl(runtime.lblMalloc);
+        enc.sub_rri(SP, SP, 16);
+        enc.str_imm(X0, SP, 0);
+        enc.mov_ri64(X10, sequence ? int64_t(elements.size()) : scalarHeader);
+        if (sequence) {
+            initMultypeHandle(X0, X10);
+            enc.add_rri(X0, X0, handleSize);
+        }
+        enc.str_imm(X10, X0, 0);
+        for (size_t i = 0; i < elements.size(); ++i) {
+            const bool tuplePayload = i == 1 && collection.unionTypes.count(ThavaType::TUPLE);
+            const auto type = compileExpression(elements[i].get(),
+                tuplePayload || dynamic_cast<CollectionNode*>(elements[i].get()) ? ThavaType::MULTYPE : ThavaType::UNKNOWN);
+            const auto offset = static_cast<int32_t>((sequence ? handleSize : 0) + countSize + i * entrySize);
+            enc.ldr_imm(X11, SP, 0);
+            if (type == ThavaType::BOXED) {
+                enc.ldr_imm(X10, X0, 0);
+                enc.str_imm(X10, X11, offset);
+                enc.ldr_imm(X10, X0, tagOffset);
+            } else {
+                if (type == ThavaType::UNKNOWN || type == ThavaType::VOID ||
+                    type == ThavaType::LIST || type == ThavaType::TUPLE) {
+                    std::cerr << "[ARM64 Codegen Error]: Use a <multype> value or literal for a nested collection.\n";
+                    exit(1);
+                }
+                enc.str_imm(X0, X11, offset);
+                enc.movz(X10, tagFor(type), 0);
+            }
+            enc.str_imm(X10, X11, offset + tagOffset);
+        }
+        enc.ldr_imm(X0, SP, 0);
+        enc.add_rri(SP, SP, 16);
+        return ThavaType::MULTYPE;
+    }
+
+    void boxPlainSequence(ThavaType element) {
+        using namespace arm64;
+        using namespace native_multype;
+        const auto empty = enc.createLabel();
+        const auto loop = enc.createLabel();
+        const auto done = enc.createLabel();
+        enc.cbz(X0, empty);
+        enc.sub_rri(SP, SP, 16);
+        enc.str_imm(X0, SP, 0);
+        enc.ldr_imm(X9, X0, 0);
+        enc.movz(X10, entrySize, 0);
+        enc.mul_rrr(X0, X9, X10);
+        enc.add_rri(X0, X0, handleSize + countSize);
+        enc.bl(runtime.lblMalloc);
+        enc.ldr_imm(X9, SP, 0);
+        enc.add_rri(SP, SP, 16);
+        enc.ldr_imm(X10, X9, 0);
+        initMultypeHandle(X0, X10);
+        enc.str_imm(X10, X0, handleSize);
+        enc.add_rri(X9, X9, 8);
+        enc.add_rri(X11, X0, handleSize + countSize);
+        enc.movz(X12, tagFor(element), 0);
+        enc.bindLabel(loop);
+        enc.cbz(X10, done);
+        enc.ldr_imm(X13, X9, 0);
+        enc.str_imm(X13, X11, 0);
+        enc.str_imm(X12, X11, tagOffset);
+        enc.add_rri(X9, X9, 8);
+        enc.add_rri(X11, X11, entrySize);
+        enc.sub_rri(X10, X10, 1);
+        enc.b(loop);
+        enc.bindLabel(empty);
+        enc.bindLabel(done);
+    }
+
+    ThavaType emitUnionAccess(ASTNode* value, ThavaType member, bool test, const UnionTypes* names = nullptr) {
+        using namespace arm64;
+        using namespace native_multype;
+        compileExpression(value);
+        loadMultypeBlock(X0);
+        const auto invalid = enc.createLabel();
+        const auto done = enc.createLabel();
+        enc.cbz(X0, invalid);
+        enc.ldr_imm(X10, X0, 0);
+        enc.cmp_ri(X10, 2);
+        enc.b_cond(NE, invalid);
+        enc.ldr_imm(X10, X0, countSize);
+        if (names) {
+            for (auto type : *names) {
+                const auto next = enc.createLabel();
+                enc.cmp_ri(X10, static_cast<unsigned>(type));
+                enc.b_cond(NE, next);
+                enc.adr_data(X0, emitter.addStringLiteralOffset("<" + typeToString(type) + ">"));
+                enc.b(done);
+                enc.bindLabel(next);
+            }
+            enc.bindLabel(invalid);
+            enc.adr_data(X0, emitter.addStringLiteralOffset("<unknown>"));
+            enc.bindLabel(done);
+            return ThavaType::STRING;
+        }
+        enc.cmp_ri(X10, static_cast<unsigned>(member));
+        enc.b_cond(NE, invalid);
+        if (!test) {
+            enc.add_rri(X0, X0, countSize + entrySize);
+            enc.b(done);
+            enc.bindLabel(invalid);
+            emitThrowCall(nullptr, nullptr, "Union member changed before use");
+            enc.bindLabel(done);
+            return emitUnbox(member == ThavaType::TUPLE ? ThavaType::MULTYPE : member, true);
+        }
+        enc.movz(X0, 1, 0);
+        enc.b(done);
+        enc.bindLabel(invalid);
+        enc.movz(X0, 0, 0);
+        enc.bindLabel(done);
+        return ThavaType::BOOL;
+    }
+
+    ThavaType compileExpression(ASTNode* node, ThavaType expected = ThavaType::UNKNOWN) {
+        if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
+            const bool names = test->tested == ThavaType::UNKNOWN;
+            if (!test->members.empty())
+                return emitUnionAccess(test->base.get(), test->tested, true, names ? &test->members : nullptr);
+            compileExpression(test->base.get());
+            LiteralNode result(names ? test->staticName : (test->staticName == test->testedName ? "true" : "false"),
+                               names ? ThavaType::STRING : ThavaType::BOOL);
+            return compileExpression(&result);
+        }
+        if (auto* var = dynamic_cast<VarNode*>(node); var && var->narrowedType != ThavaType::UNKNOWN) {
+            VarNode storage(var->getName());
+            return emitUnionAccess(&storage, var->narrowedType, false);
+        }
+
+        diag::Scope location(node ? node->span : SourceSpan{});
+        const auto actual = compileExpressionRaw(node, expected);
+        if (actual == ThavaType::BOXED && expected != ThavaType::UNKNOWN) return emitUnbox(expected);
+        if (expected == ThavaType::MULTYPE && (actual == ThavaType::LIST || actual == ThavaType::TUPLE)) {
+            const auto element = elemTypeOfIndexedList(node);
+            boxPlainSequence(element == ThavaType::UNKNOWN ? ThavaType::INT : element);
+            return ThavaType::MULTYPE;
+        }
+        if ((expected == ThavaType::MULTYPE && actual != ThavaType::MULTYPE) ||
+            (actual == ThavaType::MULTYPE && (expected == ThavaType::LIST || expected == ThavaType::TUPLE))) {
+            std::cerr << "[ARM64 Codegen Error]: Keep mixed collections declared as <multype>.\n";
+            exit(1);
+        }
+        return actual;
+    }
+
+    ThavaType emitKeyPress(KeyPressNode& node) {
+        using namespace arm64;
+        constexpr bool windows = std::is_same_v<TEmitter, PeEmitter>;
+        if (!keyPressEntry) {
+            keyPressEntry = enc.createLabel();
+            if constexpr (windows) {
+                emitter.addImport("kernel32.dll", "ReadConsoleInputW");
+                keyConsoleHandle = enc.createLabel();
+                keyReadEvent = enc.createLabel();
+            }
+        }
+
+        enc.sub_rri(SP, SP, 48);
+        if (node.filter)
+            compileExpression(node.filter.get(), node.listFilter ? ThavaType::MULTYPE : ThavaType::STRING);
+        else enc.movz(X0, 0, 0);
+        enc.str_imm(X0, SP, 0);
+        if (node.prompt) {
+            compileExpression(node.prompt.get(), ThavaType::STRING);
+            enc.bl(runtime.lblPrintStr);
+            if constexpr (windows) {
+                if (!keyFlush) keyFlush = enc.createLabel();
+                enc.movz(X0, 0, 0);
+                enc.bl(keyFlush);
+            }
+        }
+        enc.movz(X0, THAVA_KEY_BUFFER, 0);
+        enc.bl(runtime.lblMalloc);
+        enc.str_imm(X0, SP, 8);
+        if constexpr (windows) {
+            enc.mov_ri64(X0, -10);
+            enc.bl(keyConsoleHandle);
+            enc.str_imm(X0, SP, 16);
+            enc.adr(X0, keyReadEvent);
+            enc.str_imm(X0, SP, 24);
+        }
+        enc.movz(X0, node.filterKind(), 0);
+        enc.str_imm(X0, SP, 32);
+        enc.add_rri(X0, SP, 0);
+        enc.bl(*keyPressEntry);
+        enc.ldr_imm(X11, SP, 8);
+        enc.add_rri(SP, SP, 48);
+
+        const auto success = enc.createLabel();
+        enc.cbz(X0, success);
+        for (size_t i = 1; i < std::size(keyPressErrors); ++i) {
+            const auto next = enc.createLabel();
+            enc.cmp_ri(X0, i);
+            enc.b_cond(NE, next);
+            emitThrowCall(nullptr, nullptr, keyPressErrors[i]);
+            enc.bindLabel(next);
+        }
+        enc.bindLabel(success);
+        enc.mov_rr(X0, X11);
+        return ThavaType::STRING;
+    }
+
+    ThavaType emitDecimalOperation(int op, ASTNode* left, ASTNode* right = nullptr) {
+        using namespace arm64;
+        if (!decimalEntry) decimalEntry = enc.createLabel();
+        const bool comparison = decimalComparison(op);
+        enc.sub_rri(SP, SP, 32);
+        compileExpression(left);
+        enc.str_imm(X0, SP, 0);
+        if (right) {
+            compileExpression(right);
+            enc.str_imm(X0, SP, 8);
+        }
+        if (!comparison) {
+            enc.mov_ri64(X0, THAVA_DECIMAL_BUFFER);
+            enc.bl(runtime.lblMalloc);
+            enc.str_imm(X0, SP, 16);
+        }
+
+        enc.mov_ri64(X0, op);
+        enc.ldr_imm(X1, SP, 0);
+        if (right) enc.ldr_imm(X2, SP, 8);
+        else enc.mov_ri64(X2, 0);
+        if (comparison) enc.mov_ri64(X3, 0);
+        else enc.ldr_imm(X3, SP, 16);
+        enc.bl(*decimalEntry);
+
+        const auto done = enc.createLabel();
+        enc.mov_ri64(X9, 0xffffffff);
+        enc.and_rrr(X0, X0, X9);
+        enc.cbz(X0, done);
+        if (comparison) {
+            enc.cmp_ri(X0, 1);
+            enc.b_cond(EQ, done);
+        }
+        for (const auto& error : decimalErrors) {
+            const auto next = enc.createLabel();
+            enc.mov_ri64(X9, static_cast<uint32_t>(error.first));
+            enc.cmp_rr(X0, X9);
+            enc.b_cond(NE, next);
+            enc.add_rri(SP, SP, 32);
+            emitThrowCall(nullptr, nullptr, error.second);
+            enc.bindLabel(next);
+        }
+        enc.bindLabel(done);
+        if (!comparison) enc.ldr_imm(X0, SP, 16);
+        enc.add_rri(SP, SP, 32);
+        return comparison ? ThavaType::BOOL : ThavaType::DECIMAL;
+    }
+
+    ThavaType compileExpressionRaw(ASTNode* node, ThavaType expected) {
+        if (auto literal = dynamic_cast<DecimalParseNode*>(node))
+            return emitDecimalOperation(THAVA_DECIMAL_PARSE, literal->text.get());
+        if (auto minus = dynamic_cast<UnaryMinusNode*>(node); minus && minus->decimalArithmetic)
+            return emitDecimalOperation(THAVA_DECIMAL_NEGATE, minus->expr.get());
+        if (auto binary = dynamic_cast<BinaryOpNode*>(node); binary && binary->decimalOp >= 0)
+            return emitDecimalOperation(binary->decimalOp, binary->left.get(), binary->right.get());
+        if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(node)) {
+            emitInterpolationPart(interpolation->parts.front().get());
+            if (interpolation->parts.size() == 1) return ThavaType::STRING;
+            enc.sub_rri(arm64::SP, arm64::SP, 16);
+            for (size_t i = 1; i < interpolation->parts.size(); ++i) {
+                enc.str_imm(arm64::X0, arm64::SP, 0);
+                emitInterpolationPart(interpolation->parts[i].get());
+                enc.mov_rr(arm64::X1, arm64::X0);
+                enc.ldr_imm(arm64::X0, arm64::SP, 0);
+                enc.bl(runtime.lblStrConcat);
+            }
+            enc.add_rri(arm64::SP, arm64::SP, 16);
+            return ThavaType::STRING;
+        }
+
         if (!node) return ThavaType::UNKNOWN;
         checkUnsupported(node);
         checkRuntimeSupport(node);
@@ -792,8 +1425,8 @@ public:
             std::string valStr = lit->getVal();
 
             if (lt == ThavaType::INT) {
-                int64_t val = 0;
-                try { val = std::stoll(valStr); } catch (...) {}
+                uint64_t val = 0;
+                try { val = lit->unsignedBits ? std::stoull(valStr) : uint64_t(std::stoll(valStr)); } catch (...) {}
                 enc.mov_ri64(arm64::X0, val);
                 return ThavaType::INT;
             } else if (lt == ThavaType::BOOL) {
@@ -849,6 +1482,7 @@ public:
         if (auto bin = dynamic_cast<BinaryOpNode*>(node)) {
             // Evaluate left -> X0
             ThavaType lt = compileExpression(bin->left.get());
+            if (lt == ThavaType::BOXED || lt == ThavaType::MULTYPE) rejectMixedOperand();
 
             // Save X0 on temporary stack slot (below SP)
             enc.str_imm(arm64::X0, arm64::SP, -16);
@@ -856,6 +1490,7 @@ public:
 
             // Evaluate right -> X0
             ThavaType rt = compileExpression(bin->right.get());
+            if (rt == ThavaType::BOXED || rt == ThavaType::MULTYPE) rejectMixedOperand();
 
             // Restore left -> X1
             enc.ldr_imm(arm64::X1, arm64::SP, 0);
@@ -943,6 +1578,10 @@ public:
                 else if (op == "-") enc.fsub_ddd(arm64::D0, arm64::D0, arm64::D1);
                 else if (op == "*") enc.fmul_ddd(arm64::D0, arm64::D0, arm64::D1);
                 else enc.fdiv_ddd(arm64::D0, arm64::D0, arm64::D1);
+                if (op == "//") {
+                    enc.fcvtzs_rd(arm64::X0, arm64::D0);
+                    return ThavaType::INT;
+                }
                 d0BitsToX0();
                 return ThavaType::DOUBLE;
             }
@@ -990,12 +1629,20 @@ public:
                 enc.mul_rrr(arm64::X0, arm64::X1, arm64::X0);
                 return ThavaType::INT;
             } else if (op == "/" || op == "//") {
-                enc.sdiv_rrr(arm64::X0, arm64::X1, arm64::X0);
+                checkIntegerDivisor(arm64::X0);
+                if (bin->unsignedOperands) enc.udiv_rrr(arm64::X0, arm64::X1, arm64::X0);
+                else enc.sdiv_rrr(arm64::X0, arm64::X1, arm64::X0);
                 return ThavaType::INT;
             } else if (op == "%") {
-                enc.sdiv_rrr(arm64::X2, arm64::X1, arm64::X0);
+                checkIntegerDivisor(arm64::X0);
+                if (bin->unsignedOperands) enc.udiv_rrr(arm64::X2, arm64::X1, arm64::X0);
+                else enc.sdiv_rrr(arm64::X2, arm64::X1, arm64::X0);
                 enc.mul_rrr(arm64::X2, arm64::X2, arm64::X0);
                 enc.sub_rrr(arm64::X0, arm64::X1, arm64::X2);
+                return ThavaType::INT;
+            } else if (op == "bshl" || op == "bshr") {
+                if (op == "bshl") enc.lsl_rrr(arm64::X0, arm64::X1, arm64::X0);
+                else enc.rightShift_rrr(arm64::X0, arm64::X1, arm64::X0, !bin->unsignedOperands);
                 return ThavaType::INT;
             } else if (op == "band") {
                 enc.and_rrr(arm64::X0, arm64::X1, arm64::X0);
@@ -1016,19 +1663,19 @@ public:
                 return ThavaType::BOOL;
             } else if (op == "<") {
                 enc.cmp_rr(arm64::X1, arm64::X0);
-                enc.cset(arm64::X0, arm64::LT);
+                enc.cset(arm64::X0, bin->unsignedOperands ? arm64::CC : arm64::LT);
                 return ThavaType::BOOL;
             } else if (op == "<=") {
                 enc.cmp_rr(arm64::X1, arm64::X0);
-                enc.cset(arm64::X0, arm64::LE);
+                enc.cset(arm64::X0, bin->unsignedOperands ? arm64::LS : arm64::LE);
                 return ThavaType::BOOL;
             } else if (op == ">") {
                 enc.cmp_rr(arm64::X1, arm64::X0);
-                enc.cset(arm64::X0, arm64::GT);
+                enc.cset(arm64::X0, bin->unsignedOperands ? arm64::HI : arm64::GT);
                 return ThavaType::BOOL;
             } else if (op == ">=") {
                 enc.cmp_rr(arm64::X1, arm64::X0);
-                enc.cset(arm64::X0, arm64::GE);
+                enc.cset(arm64::X0, bin->unsignedOperands ? arm64::CS : arm64::GE);
                 return ThavaType::BOOL;
             } else if (op == "and") {
                 enc.cmp_ri(arm64::X1, 0);
@@ -1079,10 +1726,10 @@ public:
             bool anyDouble = (tType == ThavaType::DOUBLE || tType == ThavaType::FLOAT ||
                               fType == ThavaType::DOUBLE || fType == ThavaType::FLOAT);
 
-            compileExpression(cond->condition.get());
+            compileExpression(cond->condition.get(), ThavaType::BOOL);
             enc.cbz(arm64::X0, elseLbl);
 
-            ThavaType t = compileExpression(cond->trueExpr.get());
+            ThavaType t = compileExpression(cond->trueExpr.get(), expected);
             if (anyDouble && t == ThavaType::INT) {
                 intToDoubleBits();
                 t = ThavaType::DOUBLE;
@@ -1090,7 +1737,7 @@ public:
             enc.b(endLbl);
 
             enc.bindLabel(elseLbl);
-            ThavaType f = compileExpression(cond->falseExpr.get());
+            ThavaType f = compileExpression(cond->falseExpr.get(), expected);
             if (anyDouble && f == ThavaType::INT) {
                 intToDoubleBits();
                 f = ThavaType::DOUBLE;
@@ -1102,8 +1749,10 @@ public:
 
         // 7. CallNode (Function invocation)
         if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) {
-            if (auto call = dynamic_cast<CCallNode*>(node))
+            if (auto call = dynamic_cast<CCallNode*>(node)) {
+                if (const auto* info = call->metadata()) return emitCAttachCall(*call, *info);
                 return emitWindowsCFunction(call->funcName, call->args);
+            }
             if (auto clib = dynamic_cast<CLibMethodNode*>(node))
                 return emitWindowsCLib(clib);
             if (dynamic_cast<CVarNode*>(node)) {
@@ -1190,7 +1839,7 @@ public:
                     return index < dlinfo.paramTypes.size() ? dlinfo.paramTypes[index] : ThavaType::UNKNOWN;
                 });
                 if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
-                    enc.bl(peLibraryThunks.at({dlinfo.libBasename, call->name}));
+                    enc.bl(peLibraryThunks.at({dlinfo.libBasename, dlinfo.name}));
                 } else {
                     const auto libBase = dlLoadBaseForPath(dlinfo.libPath);
                     enc.mov_ri64(arm64::X16, libBase + dlinfo.libTextRva + dlinfo.funcOffset);
@@ -1213,9 +1862,29 @@ public:
 
         // 8. CastNode (<int>(x), <str>(x), etc.)
         if (auto c = dynamic_cast<CastNode*>(node)) {
+            if (c->targetType == ThavaType::MULTYPE)
+                return compileExpression(c->expr.get(), ThavaType::MULTYPE);
             ThavaType srcT = compileExpression(c->expr.get());
+            if (c->targetType == ThavaType::STRING && srcT == ThavaType::MULTYPE) {
+                emitMultypeString();
+                return ThavaType::STRING;
+            }
+            if (srcT == ThavaType::BOXED) {
+                auto type = emitUnbox(c->targetType);
+                if (type == ThavaType::INT) narrowIntX0(c->customTarget);
+                return type;
+            }
             ThavaType dstT = c->targetType;
+            if (dstT == ThavaType::INT && srcT == ThavaType::INT) {
+                narrowIntX0(c->customTarget);
+                return dstT;
+            }
 
+            if (dstT == ThavaType::INT && srcT == ThavaType::STRING) {
+                enc.bl(runtime.lblAtoi);
+                narrowIntX0(c->customTarget);
+                return ThavaType::INT;
+            }
             if ((dstT == ThavaType::DOUBLE || dstT == ThavaType::FLOAT) &&
                 srcT != ThavaType::DOUBLE && srcT != ThavaType::FLOAT) {
                 // int/ptr -> double (doubles are stored as raw 64-bit patterns in X0)
@@ -1237,21 +1906,7 @@ public:
                 return ThavaType::INT;
             }
             if (dstT == ThavaType::STRING && srcT != ThavaType::STRING) {
-                // value -> heap string
-                if (srcT == ThavaType::DOUBLE || srcT == ThavaType::FLOAT) {
-                    enc.bl(runtime.lblFileFmtDouble);
-                } else if (srcT == ThavaType::BOOL) {
-                    size_t trueLbl = enc.createLabel();
-                    size_t endLbl = enc.createLabel();
-                    enc.cbnz(arm64::X0, trueLbl);
-                    enc.adr_data(arm64::X0, runtime.offStrFalse);
-                    enc.b(endLbl);
-                    enc.bindLabel(trueLbl);
-                    enc.adr_data(arm64::X0, runtime.offStrTrue);
-                    enc.bindLabel(endLbl);
-                } else {
-                    enc.bl(runtime.lblIntToStr);
-                }
+                emitStringCast(srcT, c->expr->unsignedBits != 0);
                 return ThavaType::STRING;
             }
             // A cast to a collection type is only a type annotation (e.g. <lst>[...]);
@@ -1267,6 +1922,7 @@ public:
 
         // 9. CollectionNode (list/tuple literal: [a, b, c])
         if (auto coll = dynamic_cast<CollectionNode*>(node)) {
+            if (expected == ThavaType::MULTYPE) return emitMultypeLiteral(*coll);
             size_t n = coll->getElements().size();
 
             // malloc((n + 1) * 8) -> X0
@@ -1318,13 +1974,65 @@ public:
             enc.add_rri(arm64::SP, arm64::SP, 16);
             enc.ldr_imm(arm64::X0, arm64::SP, 0);  // s
             enc.add_rri(arm64::SP, arm64::SP, 16);
+            enc.movz(arm64::X3, 1, 0);
             enc.bl(runtime.lblSubstrRange);
             return ThavaType::STRING;
         }
 
         // 10. IndexNode (list[i])
         if (auto idxn = dynamic_cast<IndexNode*>(node)) {
+            using namespace arm64;
+            using namespace native_multype;
             ThavaType baseT = compileExpression(idxn->base.get());
+            if (baseT == ThavaType::BOXED) baseT = emitUnbox(ThavaType::MULTYPE);
+            if (baseT == ThavaType::MULTYPE) {
+                loadMultypeBlock(X0);
+                if (idxn->singletonType != ThavaType::UNKNOWN) {
+                    const auto invalid = enc.createLabel();
+                    const auto single = enc.createLabel();
+                    enc.cbz(X0, invalid);
+                    enc.ldr_imm(X10, X0, 0);
+                    enc.cmp_ri(X10, 1);
+                    enc.b_cond(EQ, single);
+                    enc.mov_ri64(X11, scalarHeader);
+                    enc.cmp_rr(X10, X11);
+                    enc.b_cond(EQ, single);
+                    enc.bindLabel(invalid);
+                    emitThrowCall(nullptr, nullptr, "Expected exactly one <multype> element");
+                    enc.bindLabel(single);
+                    enc.add_rri(X0, X0, countSize);
+                    return emitUnbox(idxn->singletonType, true);
+                }
+                enc.sub_rri(SP, SP, 16);
+                enc.str_imm(X0, SP, 0);
+                if (compileExpression(idxn->indexExpr.get(), ThavaType::INT) != ThavaType::INT) {
+                    std::cerr << "[ARM64 Codegen Error]: A <multype> index must be an integer.\n";
+                    exit(1);
+                }
+                enc.ldr_imm(X10, SP, 0);
+                enc.add_rri(SP, SP, 16);
+                const auto valid = enc.createLabel();
+                const auto nonnegative = enc.createLabel();
+                const auto outOfRange = enc.createLabel();
+                enc.cbz(X10, outOfRange);
+                enc.ldr_imm(X11, X10, 0);
+                enc.cmp_ri(X11, 0);
+                enc.b_cond(LT, outOfRange);
+                enc.cmp_ri(X0, 0);
+                enc.b_cond(GE, nonnegative);
+                enc.add_rrr(X0, X0, X11);
+                enc.bindLabel(nonnegative);
+                enc.cmp_rr(X0, X11);
+                enc.b_cond(CC, valid);
+                enc.bindLabel(outOfRange);
+                emitThrowCall(nullptr, nullptr, "<multype> index out of range");
+                enc.bindLabel(valid);
+                enc.movz(X11, entrySize, 0);
+                enc.mul_rrr(X0, X0, X11);
+                enc.add_rrr(X0, X0, X10);
+                enc.add_rri(X0, X0, countSize);
+                return ThavaType::BOXED;
+            }
             if (baseT == ThavaType::STRING) {
                 // s[i] -> 1-character string (x86 passes 1-based i+1 .. i+1)
                 enc.sub_rri(arm64::SP, arm64::SP, 16);
@@ -1334,6 +2042,7 @@ public:
                 enc.mov_rr(arm64::X2, arm64::X1);         // b = index + 1
                 enc.ldr_imm(arm64::X0, arm64::SP, 0);     // s
                 enc.add_rri(arm64::SP, arm64::SP, 16);
+                enc.movz(arm64::X3, 1, 0);
                 enc.bl(runtime.lblSubstrRange);
                 return ThavaType::STRING;
             }
@@ -1386,11 +2095,23 @@ public:
         // 11. LenNode (len(list) / len(str) / s.len())
         if (auto lenN = dynamic_cast<LenNode*>(node)) {
             ThavaType at = compileExpression(lenN->arg.get());
+            if (at == ThavaType::BOXED) at = emitUnbox(ThavaType::MULTYPE);
             if (at == ThavaType::STRING) {
                 enc.bl(runtime.lblStrLen);
                 return ThavaType::INT;
             }
-            if (at == ThavaType::LIST || at == ThavaType::TUPLE || at == ThavaType::DICT) {
+            if (at == ThavaType::MULTYPE) {
+                loadMultypeBlock(arm64::X0);
+                const auto zero = enc.createLabel();
+                enc.cbz(arm64::X0, zero);
+                enc.ldr_imm(arm64::X0, arm64::X0, 0);
+                enc.cmp_ri(arm64::X0, 0);
+                enc.b_cond(arm64::GE, zero);
+                emitThrowCall(nullptr, nullptr, "Cannot take the length of a scalar <multype>");
+                enc.bindLabel(zero);
+                return ThavaType::INT;
+            }
+            if (isCollectionType(at)) {
                 enc.ldr_imm(arm64::X0, arm64::X0, 0); // count at offset 0
                 return ThavaType::INT;
             }
@@ -1399,6 +2120,12 @@ public:
 
         // 12. ListMethodNode (list.len(), list.addval(x))
         if (auto lm = dynamic_cast<ListMethodNode*>(node)) {
+            const auto* local = lookupVar(lm->varName);
+            const auto type = local ? local->type : globalEnv->get(lm->varName);
+            if (type == ThavaType::MULTYPE) {
+                mutateMultype(lm->varName, listMutation(*lm));
+                return ThavaType::VOID;
+            }
             if (!lookupVar(lm->varName) && isGlobalName(lm->varName) &&
                 (lm->method != "addval" || lm->args.size() != 1)) {
                 std::cerr << "[Codegen Error]: Unsupported native global list operation: " << lm->method << "\n";
@@ -1691,9 +2418,9 @@ public:
         }
 
         // 14. Console input
+        if (auto press = dynamic_cast<KeyPressNode*>(node)) return emitKeyPress(*press);
         if (auto inp = dynamic_cast<InputNode*>(node)) {
-            uint32_t promptOff = emitter.addStringLiteralOffset(inp->prompt);
-            enc.adr_data(arm64::X0, promptOff);
+            compileExpression(inp->prompt.get());
             // mode 1 lowercases the line, which lets the bool parser below
             // match "true"/"yes" regardless of the input casing.
             enc.movz(arm64::X1, inp->inputType == ThavaType::BOOL ? 1 : 0, 0);
@@ -1731,8 +2458,7 @@ public:
         }
 
         if (auto ic = dynamic_cast<InputCaseNode*>(node)) {
-            uint32_t promptOff = emitter.addStringLiteralOffset(ic->prompt);
-            enc.adr_data(arm64::X0, promptOff);
+            compileExpression(ic->prompt.get());
             enc.movz(arm64::X1, ic->mode == "lower" ? 1 : (ic->mode == "upper" ? 2 : 0), 0);
             enc.bl(runtime.lblInputLine);
             return ThavaType::STRING;
@@ -1764,46 +2490,57 @@ public:
                 auto resultType = elemTypeOfIndexedList(list);
                 return resultType == ThavaType::UNKNOWN ? ThavaType::STRING : resultType;
             }
-            if (rc->funcName == "randint") {
-                if (rc->args.size() == 2) {
-                    compileExpression(rc->args[0].get());
-                    enc.sub_rri(arm64::SP, arm64::SP, 16);
-                    enc.str_imm(arm64::X0, arm64::SP, 0);
-                    compileExpression(rc->args[1].get());
-                    enc.ldr_imm(arm64::X1, arm64::SP, 0);
-                    enc.add_rri(arm64::SP, arm64::SP, 16);
-                    // range = b - a + 1
-                    enc.sub_rrr(arm64::X2, arm64::X0, arm64::X1);
-                    enc.add_rri(arm64::X2, arm64::X2, 1);
-                    enc.sub_rri(arm64::SP, arm64::SP, 16);
-                    enc.str_imm(arm64::X2, arm64::SP, 0);
-                    enc.str_imm(arm64::X1, arm64::SP, 8);
-                    enc.bl(runtime.lblRand);
-                    enc.ldr_imm(arm64::X2, arm64::SP, 0);
-                    enc.udiv_rrr(arm64::X3, arm64::X0, arm64::X2);
-                    enc.mul_rrr(arm64::X3, arm64::X3, arm64::X2);
-                    enc.sub_rrr(arm64::X0, arm64::X0, arm64::X3);
-                    enc.ldr_imm(arm64::X1, arm64::SP, 8);
-                    enc.add_rri(arm64::SP, arm64::SP, 16);
-                    enc.add_rrr(arm64::X0, arm64::X0, arm64::X1);
-                    return ThavaType::INT;
-                }
-                enc.bl(runtime.lblRand);
-                enc.movz(arm64::X1, 11, 0);
-                enc.udiv_rrr(arm64::X2, arm64::X0, arm64::X1);
-                enc.mul_rrr(arm64::X2, arm64::X2, arm64::X1);
-                enc.sub_rrr(arm64::X0, arm64::X0, arm64::X2);
-                return ThavaType::INT;
+            using namespace arm64;
+            const bool real = rc->funcName == "rand";
+            const bool secure = rc->funcName == "randsecint";
+            if (!randomState) {
+                randomState = emitter.addDataSlot(16);
+                randomIntEntry = enc.createLabel();
+                randomRealEntry = enc.createLabel();
+                randomSecureEntry = enc.createLabel();
             }
-            // rand() -> double in [0, 1)
-            enc.bl(runtime.lblRand);
-            intToDoubleBits();
-            x0BitsToD0();
-            enc.adr_data(arm64::X16, runtime.offDoubleMaxRand);
-            enc.fldr_imm(arm64::D1, arm64::X16, 0);
-            enc.fdiv_ddd(arm64::D0, arm64::D0, arm64::D1);
-            d0BitsToX0();
-            return ThavaType::DOUBLE;
+
+            if (rc->args.size() == 2) {
+                enc.sub_rri(SP, SP, 16);
+                for (int i = 0; i < 2; ++i) {
+                    const auto type = compileExpression(rc->args[i].get());
+                    const bool floating = type == ThavaType::FLOAT || type == ThavaType::DOUBLE;
+                    if (real && !floating) intToDoubleBits();
+                    if (!real && floating) doubleBitsToInt();
+                    enc.str_imm(X0, SP, i * 8);
+                }
+                enc.ldr_imm(X2, SP, 0);
+                enc.ldr_imm(X3, SP, 8);
+                enc.add_rri(SP, SP, 16);
+            } else {
+                if (secure) {
+                    enc.mov_ri64(X2, INT64_MIN);
+                    enc.mov_ri64(X3, INT64_MAX);
+                } else {
+                    enc.movz(X2, 0, 0);
+                    enc.mov_ri64(X3, real ? 0x3ff0000000000000ULL : 10);
+                }
+            }
+            if (secure) {
+                enc.sub_rri(SP, SP, 16);
+                enc.add_rri(X0, SP, 0);
+            } else {
+                enc.adr_data(X0, *randomState);
+            }
+            if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>)
+                enc.adr(X1, runtime.importFunction("bcrypt.dll", "BCryptGenRandom"));
+            else enc.movz(X1, 0, 0);
+            enc.bl(secure ? randomSecureEntry : (real ? randomRealEntry : randomIntEntry));
+            if (secure) {
+                const auto success = enc.createLabel();
+                enc.cbnz(X0, success);
+                enc.add_rri(SP, SP, 16);
+                emitThrowCall(nullptr, nullptr, "randsecint(): system randomness unavailable");
+                enc.bindLabel(success);
+                enc.ldr_imm(X0, SP, 0);
+                enc.add_rri(SP, SP, 16);
+            }
+            return real ? ThavaType::DOUBLE : ThavaType::INT;
         }
 
         // 16. String methods: upper/lower/title/strip/trim
@@ -1838,7 +2575,7 @@ public:
                 compileExpression(am->base.get());
                 enc.sub_rri(arm64::SP, arm64::SP, 16);
                 enc.str_imm(arm64::X0, arm64::SP, 0);
-                ThavaType lt = compileExpression(am->args[0].get());
+                compileExpression(am->args[0].get());
                 enc.mov_rr(arm64::X1, arm64::X0);
                 enc.ldr_imm(arm64::X0, arm64::SP, 0);
                 enc.add_rri(arm64::SP, arm64::SP, 16);
@@ -1911,21 +2648,36 @@ public:
 
         // 19. 'item in list/string'
         if (auto inN = dynamic_cast<InNode*>(node)) {
+            using namespace arm64;
             ThavaType itemT = compileExpression(inN->left.get());
-            enc.sub_rri(arm64::SP, arm64::SP, 16);
-            enc.str_imm(arm64::X0, arm64::SP, 0);
+            enc.sub_rri(SP, SP, 64);
+            if (itemT == ThavaType::BOXED) {
+                enc.ldr_imm(X10, X0, 8);
+                enc.ldr_imm(X0, X0, 0);
+            } else enc.movz(X10, native_multype::tagFor(itemT), 0);
+            enc.str_imm(X0, SP, 24);
+            enc.str_imm(X10, SP, 32);
             ThavaType contT = compileExpression(inN->listExpr.get());
+            if (contT == ThavaType::MULTYPE) {
+                ensureMultypeMutation();
+                enc.str_imm(X0, SP, 0);
+                enc.str_imm(XZR, SP, 16);
+                emitMultypeMutationCall(THAVA_LIST_CONTAINS);
+                enc.ldr_imm(X0, SP, 48);
+                enc.add_rri(SP, SP, 64);
+                return ThavaType::BOOL;
+            }
             if (contT == ThavaType::STRING) {
                 // X0 = haystack (container), X1 = needle (item)
-                enc.ldr_imm(arm64::X1, arm64::SP, 0);
-                enc.add_rri(arm64::SP, arm64::SP, 16);
+                enc.ldr_imm(arm64::X1, arm64::SP, 24);
+                enc.add_rri(arm64::SP, arm64::SP, 64);
                 enc.bl(runtime.lblStrFind);
                 enc.cmp_ri(arm64::X0, 0);
                 enc.cset(arm64::X0, arm64::GE);
                 return ThavaType::BOOL;
             }
-            enc.ldr_imm(arm64::X1, arm64::SP, 0);
-            enc.add_rri(arm64::SP, arm64::SP, 16);
+            enc.ldr_imm(arm64::X1, arm64::SP, 24);
+            enc.add_rri(arm64::SP, arm64::SP, 64);
             enc.movz(arm64::X2, itemT == ThavaType::STRING ? 1 : 0, 0);
             // X0 = container, X1 = item, X2 = isStr
             if (contT == ThavaType::DICT) {
@@ -2186,6 +2938,24 @@ public:
         // 20. os.* (Linux AArch64 syscalls)
         if (auto os = dynamic_cast<OsMethodNode*>(node)) {
             if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) return emitWindowsOs(os);
+            if (os->method == "showmessagebox") {
+                using namespace arm64;
+                compileExpression(os->args[0].get());
+                enc.sub_rri(SP, SP, 16);
+                compileExpression(os->args[1].get());
+                enc.str_imm(X0, SP, 0);
+                compileExpression(os->args[2].get());
+                enc.str_imm(X0, SP, 8);
+                const auto type = compileExpression(os->args[3].get());
+                enc.mov_rr(type == ThavaType::STRING ? X3 : X2, X0);
+                enc.movz(type == ThavaType::STRING ? X2 : X3, 0, 0);
+                enc.ldr_imm(X0, SP, 0);
+                enc.ldr_imm(X1, SP, 8);
+                if (!linuxMessageBoxEntry) linuxMessageBoxEntry = enc.createLabel();
+                enc.bl(*linuxMessageBoxEntry);
+                enc.add_rri(SP, SP, 16);
+                return ThavaType::INT;
+            }
             if (os->method == "name") {
                 uint32_t off = emitter.addStringLiteralOffset("linux");
                 enc.adr_data(arm64::X0, off);
@@ -2467,6 +3237,26 @@ public:
         return frame;
     }
 
+    ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info) {
+        using namespace arm64;
+        std::vector<ThavaType> params;
+        for (const auto& param : info.params) params.push_back(param.type);
+        const auto label = registerPELibraryThunk(info.dll, info.symbol);
+        const int frame = emitWindowsForeignArgs(call.args, 0, &params);
+        enc.bl(label);
+        if (frame) enc.add_rri(SP, SP, frame);
+        const auto result = info.result;
+        if (result.bits > 0 && result.bits < 64) {
+            const auto shift = static_cast<uint8_t>(64 - result.bits);
+            enc.lsl_ri(X0, X0, shift);
+            if (result.signedInteger) enc.asr_ri(X0, X0, shift);
+            else enc.lsr_ri(X0, X0, shift);
+        }
+        if (result.type == ThavaType::FLOAT) enc.fcvt_sd(D0, D0);
+        if (result.type == ThavaType::FLOAT || result.type == ThavaType::DOUBLE) d0BitsToX0();
+        return result.type;
+    }
+
     ThavaType emitWindowsCFunction(const std::string& name, const std::vector<ASTPtr>& args) {
         if (!g_isCFunc.count(name) || args.size() != g_funcParamTypes.at(name).size()) {
             std::cerr << "[ARM64 Codegen Error]: c." << name
@@ -2666,23 +3456,34 @@ public:
             return ThavaType::LIST;
         }
         if (name == "showmessagebox") {
-            enc.sub_rri(arm64::SP, arm64::SP, 32);
+            using namespace arm64;
+            const auto options = os->messageBoxOptions();
+            runtime.pe.requireCommonControlsV6();
+            enc.sub_rri(SP, SP, 112);
             for (int i = 0; i < 4; ++i) {
                 const auto type = compileExpression(os->args[i].get());
                 if ((i == 0 || i == 3) && type == ThavaType::STRING)
                     enc.bl(i == 0 ? runtime.lblMessageIcon : runtime.lblMessageButtons);
-                enc.str_imm(arm64::X0, arm64::SP, i * 8);
+                enc.str_imm(X0, SP, i * 8);
             }
-            enc.movz(arm64::X0, 0, 0);
-            enc.ldr_imm(arm64::X1, arm64::SP, 16); // content
-            enc.ldr_imm(arm64::X2, arm64::SP, 8);  // title
-            enc.ldr_imm(arm64::X3, arm64::SP, 0);
-            enc.ldr_imm(arm64::X9, arm64::SP, 24);
-            enc.orr_rrr(arm64::X3, arm64::X3, arm64::X9);
-            enc.mov_ri64(arm64::X9, 0x40000); // MB_TOPMOST
-            enc.orr_rrr(arm64::X3, arm64::X3, arm64::X9);
-            enc.add_rri(arm64::SP, arm64::SP, 32);
-            emitWindowsImport("MessageBoxA");
+            int slot = 32;
+            for (const auto& [library, name] : windows_message_box::mainImports) {
+                enc.adr(X0, runtime.importFunction(library, name));
+                enc.str_imm(X0, SP, slot);
+                slot += 8;
+            }
+            if (options & 2) enc.adr(X0, runtime.requireMessageBoxHook());
+            else enc.movz(X0, 0, 0);
+            enc.str_imm(X0, SP, slot);
+            enc.add_rri(X0, SP, 32);
+            enc.ldr_imm(X1, SP, 8);
+            enc.ldr_imm(X2, SP, 16);
+            enc.ldr_imm(X3, SP, 0);
+            enc.ldr_imm(X4, SP, 24);
+            enc.orr_rrr(X3, X3, X4);
+            enc.movz(X4, options, 0);
+            enc.bl(runtime.requireMessageBox());
+            enc.add_rri(SP, SP, 112);
             return ThavaType::INT;
         }
         if (name == "getsize") {
@@ -2786,17 +3587,18 @@ public:
     // ==========================================
     // Print a literal piece of text (no newline)
     // ==========================================
-    void emitPrintLiteralText(const std::string& s) {
-        uint32_t off = emitter.addStringLiteralOffset(s);
-        enc.adr_data(arm64::X0, off);
-        enc.bl(runtime.lblPrintStr);
-    }
-
-    // ==========================================
-    // Print the value currently in X0 according to its static type (no newline)
-    // ==========================================
-    void emitPrintValueRaw(ThavaType t) {
-        if (t == ThavaType::STRING) {
+    void emitPrintValueRaw(ThavaType t, bool unsignedValue = false) {
+        if (unsignedValue && t == ThavaType::INT) {
+            emitStringCast(t, true);
+            enc.bl(runtime.lblPrintStr);
+        } else if (t == ThavaType::BOXED || t == ThavaType::MULTYPE) {
+            if (t == ThavaType::BOXED) emitBoxedString();
+            else emitMultypeString();
+            enc.bl(runtime.lblPrintStr);
+        } else if (t == ThavaType::STRING || t == ThavaType::DECIMAL) {
+            enc.bl(runtime.lblPrintStr);
+        } else if (t == ThavaType::NONE) {
+            enc.adr_data(arm64::X0, emitter.addStringLiteralOffset("none"));
             enc.bl(runtime.lblPrintStr);
         } else if (t == ThavaType::BOOL) {
             size_t falseLbl = enc.createLabel();
@@ -2827,7 +3629,7 @@ public:
     // ==========================================
     // Print a dict as {k: v, ...} + newline. Expects the dict pointer in X0.
     // ==========================================
-    void emitPrintDict() {
+    void emitPrintDict(bool withNewline = true) {
         enc.sub_rri(arm64::SP, arm64::SP, 48);
         enc.str_imm(arm64::X0, arm64::SP, 8);
         enc.movz(arm64::X0, 0, 0);
@@ -2836,7 +3638,7 @@ public:
         uint32_t offOpen = emitter.addStringLiteralOffset("{");
         uint32_t offColon = emitter.addStringLiteralOffset(": ");
         uint32_t offComma = emitter.addStringLiteralOffset(", ");
-        uint32_t offClose = emitter.addStringLiteralOffset("}\n");
+        uint32_t offClose = emitter.addStringLiteralOffset(withNewline ? "}\n" : "}");
         uint32_t offQuote = emitter.addStringLiteralOffset("\"");
 
         enc.adr_data(arm64::X0, offOpen);
@@ -2998,6 +3800,21 @@ public:
     // STATEMENT CODE GENERATION
     // ==========================================
     void compileStatement(ASTNode* node) {
+        if (dynamic_cast<SkipNode*>(node)) return;
+        if (auto termination = dynamic_cast<ExitNode*>(node)) {
+            diag::Scope location(node->span);
+            if (termination->status) compileExpression(termination->status.get(), ThavaType::INT);
+            else enc.movz(arm64::X0, 0, 0);
+            const auto finish = enc.createLabel();
+            enc.cbnz(arm64::X0, finish);
+            enc.adr_data(arm64::X0, emitter.addStringLiteralOffset("\n[Thava Native] Build and run successful!\n"));
+            enc.bl(runtime.lblPrintStr);
+            enc.movz(arm64::X0, 0, 0);
+            enc.bindLabel(finish);
+            enc.bl(runtime.lblExit);
+            return;
+        }
+        diag::Scope location(node ? node->span : SourceSpan{});
         if (!node) return;
         checkUnsupported(node);
         checkRuntimeSupport(node);
@@ -3155,7 +3972,7 @@ public:
             ThavaType dt = vdecl->varType;
             ThavaType t = dt;
             if (vdecl->initExpr) {
-                t = compileExpression(vdecl->initExpr.get());
+                t = compileExpression(vdecl->initExpr.get(), dt);
                 if ((dt == ThavaType::DOUBLE || dt == ThavaType::FLOAT) && t == ThavaType::INT) {
                     intToDoubleBits();
                     t = ThavaType::DOUBLE;
@@ -3180,6 +3997,7 @@ public:
             } else {
                 off = declareVar(vdecl->varName, dt, vdecl->customTypeName);
             }
+            if (dt == ThavaType::FLOAT) roundFloat();
             if (dt == ThavaType::INT) narrowIntX0(vdecl->customTypeName);
             enc.str_imm(arm64::X0, arm64::FP, off);
 
@@ -3202,9 +4020,10 @@ public:
             VarInfo* v = lookupVar(assign->name);
             if (!v && isGlobalName(assign->name)) {
                 ThavaType gt = globalEnv->get(assign->name);
-                ThavaType t = compileExpression(assign->expr.get());
+                ThavaType t = compileExpression(assign->expr.get(), gt);
                 if ((gt == ThavaType::DOUBLE || gt == ThavaType::FLOAT) && (t == ThavaType::INT || t == ThavaType::BOOL))
                     intToDoubleBits();
+                if (gt == ThavaType::FLOAT) roundFloat();
                 if (gt == ThavaType::INT) {
                     if (t == ThavaType::DOUBLE || t == ThavaType::FLOAT) doubleBitsToInt();
                     narrowIntX0(globalEnv->getCustomType(assign->name));
@@ -3218,7 +4037,7 @@ public:
                 std::cerr << "[ARM64 Codegen Error]: Assigning to undeclared variable '" << assign->name << "'\n";
                 return;
             }
-            ThavaType vt = compileExpression(assign->expr.get());
+            ThavaType vt = compileExpression(assign->expr.get(), v->type);
             if (dynamic_cast<CollectionNode*>(assign->expr.get())) {
                 listElemTypes[assign->name] = lastCollectionElemType;
             } else if (dynamic_cast<FileMethodNode*>(assign->expr.get()) || isListDir(assign->expr.get())) {
@@ -3231,6 +4050,7 @@ public:
                  assign->op == "*=" || assign->op == "/=")) {
                 if (vt == ThavaType::INT) intToDoubleBits();
                 if (assign->op == "=") {
+                    if (v->type == ThavaType::FLOAT) roundFloat();
                     enc.str_imm(arm64::X0, arm64::FP, v->offset);
                 } else {
                     enc.sub_rri(arm64::SP, arm64::SP, 16);
@@ -3249,6 +4069,7 @@ public:
                     else if (assign->op == "*=") enc.fmul_ddd(arm64::D0, arm64::D0, arm64::D1);
                     else enc.fdiv_ddd(arm64::D0, arm64::D0, arm64::D1);
                     d0BitsToX0();
+                    if (v->type == ThavaType::FLOAT) roundFloat();
                     enc.str_imm(arm64::X0, arm64::FP, v->offset);
                 }
                 return;
@@ -3292,10 +4113,12 @@ public:
                 storeIntVar(v->offset, v);
             } else if (assign->op == "/=") {
                 enc.ldr_imm(arm64::X1, arm64::FP, v->offset);
+                checkIntegerDivisor(arm64::X0);
                 enc.sdiv_rrr(arm64::X0, arm64::X1, arm64::X0);
                 storeIntVar(v->offset, v);
             } else if (assign->op == "%=") {
                 enc.ldr_imm(arm64::X1, arm64::FP, v->offset);
+                checkIntegerDivisor(arm64::X0);
                 enc.sdiv_rrr(arm64::X2, arm64::X1, arm64::X0);
                 enc.mul_rrr(arm64::X2, arm64::X2, arm64::X0);
                 enc.sub_rrr(arm64::X0, arm64::X1, arm64::X2);
@@ -3316,6 +4139,11 @@ public:
             if (!vi && !isGlobalName(ia->varName)) {
                 std::cerr << "[ARM64 Codegen Error]: Assigning to undeclared list '"
                           << ia->varName << "'\n";
+                return;
+            }
+            if ((vi ? vi->type : globalEnv->get(ia->varName)) == ThavaType::MULTYPE) {
+                mutateMultype(ia->varName, {native_multype::assignmentMutation(ia->op),
+                                            ia->indexExpr.get(), ia->valExpr.get()});
                 return;
             }
             if ((vi ? vi->type : globalEnv->get(ia->varName)) == ThavaType::DICT) {
@@ -3443,7 +4271,16 @@ public:
                     if (ia->op == "+=") enc.add_rrr(arm64::X0, arm64::X0, arm64::X2);
                     else if (ia->op == "-=") enc.sub_rrr(arm64::X0, arm64::X0, arm64::X2);
                     else if (ia->op == "*=") enc.mul_rrr(arm64::X0, arm64::X0, arm64::X2);
-                    else if (ia->op == "/=") enc.sdiv_rrr(arm64::X0, arm64::X0, arm64::X2);
+                    else if (ia->op == "/=" || ia->op == "%=") {
+                        checkIntegerDivisor(arm64::X2);
+                        if (ia->op == "/=") {
+                            enc.sdiv_rrr(arm64::X0, arm64::X0, arm64::X2);
+                        } else {
+                            enc.sdiv_rrr(arm64::X3, arm64::X0, arm64::X2);
+                            enc.mul_rrr(arm64::X3, arm64::X3, arm64::X2);
+                            enc.sub_rrr(arm64::X0, arm64::X0, arm64::X3);
+                        }
+                    }
                     enc.str_imm(arm64::X0, arm64::X1, 8);
                 }
             }
@@ -3453,47 +4290,62 @@ public:
 
         // 2b. ConsClearNode (cons.clear())
         if (dynamic_cast<ConsClearNode*>(node)) {
+            if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) {
+                using namespace arm64;
+                const auto write = enc.createLabel();
+                enc.sub_rri(SP, SP, 16);
+                enc.mov_ri64(X0, -11);
+                enc.bl(runtime.importFunction("kernel32.dll", "GetStdHandle"));
+                enc.str_imm(X0, SP, 0);
+                enc.movz(X1, 0, 0);
+                enc.str_imm(X1, SP, 8);
+                enc.add_rri(X1, SP, 8);
+                enc.bl(runtime.importFunction("kernel32.dll", "GetConsoleMode"));
+                enc.cbz(X0, write);
+                enc.ldr_imm(X1, SP, 8);
+                enc.movz(X2, 5, 0); // Processed output and virtual terminal processing.
+                enc.orr_rrr(X1, X1, X2);
+                enc.ldr_imm(X0, SP, 0);
+                enc.bl(runtime.importFunction("kernel32.dll", "SetConsoleMode"));
+                enc.bindLabel(write);
+                enc.add_rri(SP, SP, 16);
+            }
             uint32_t offClear = emitter.addStringLiteralOffset("\x1b[2J\x1b[H");
             enc.adr_data(arm64::X0, offClear);
             enc.bl(runtime.lblPrintStr);
+            if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) {
+                enc.movz(arm64::X0, 0, 0);
+                enc.bl(runtime.importFunction("msvcrt.dll", "fflush"));
+            }
             return;
         }
 
         // 3. ConsOutNode (cons.out(expr))
         if (auto cout = dynamic_cast<ConsOutNode*>(node)) {
-            // --- String interpolation: cons.out("text @{expr} text") ---
-            if (auto lit = dynamic_cast<LiteralNode*>(cout->getExpr())) {
-                if (lit->getLitType() == ThavaType::STRING &&
-                    lit->getVal().find("@{") != std::string::npos) {
-                    const std::string& text = lit->getVal();
-                    size_t pos = 0;
-                    while (pos < text.size()) {
-                        size_t start = text.find("@{", pos);
-                        if (start == std::string::npos) {
-                            std::string part = text.substr(pos);
-                            if (!part.empty()) emitPrintLiteralText(part);
-                            break;
-                        }
-                        std::string part = text.substr(pos, start - pos);
-                        if (!part.empty()) emitPrintLiteralText(part);
-
-                        size_t endP = text.find('}', start);
-                        if (endP == std::string::npos) break;
-                        std::string exprSrc = text.substr(start + 2, endP - start - 2);
-                        try {
-                            auto exprAst = parseThavaExpression(exprSrc);
-                            ThavaType et = compileExpression(exprAst.get());
-                            emitPrintValueRaw(et);
-                        } catch (...) {}
-                        pos = endP + 1;
-                    }
-                    enc.bl(runtime.lblPrintNL);
-                    return;
-                }
+            auto* ending = cout->getEnding();
+            if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(cout->getExpr())) {
+                for (const auto& part : interpolation->parts)
+                    emitPrintValueRaw(compileExpression(part.get()), part->unsignedBits != 0);
+                if (ending) {
+                    compileExpression(ending, ThavaType::STRING);
+                    enc.bl(runtime.lblPrintStr);
+                } else enc.bl(runtime.lblPrintNL);
+                return;
             }
 
             ThavaType t = compileExpression(cout->getExpr());
-            if (t == ThavaType::STRING) {
+            if (t == ThavaType::INT && cout->getExpr()->unsignedBits) {
+                emitStringCast(t, true);
+                enc.bl(ending ? runtime.lblPrintStr : runtime.lblPrintStrNL);
+            } else if (ending && t == ThavaType::DICT) {
+                emitPrintDict(false);
+            } else if (ending && t != ThavaType::LIST && t != ThavaType::TUPLE) {
+                emitPrintValueRaw(t);
+            } else if (t == ThavaType::BOXED || t == ThavaType::MULTYPE) {
+                if (t == ThavaType::BOXED) emitBoxedString();
+                else emitMultypeString();
+                enc.bl(runtime.lblPrintStrNL);
+            } else if (t == ThavaType::STRING || t == ThavaType::DECIMAL) {
                 enc.bl(runtime.lblPrintStrNL);
             } else if (t == ThavaType::BOOL) {
                 enc.bl(runtime.lblPrintBoolNL);
@@ -3514,9 +4366,13 @@ public:
                 } else {
                     elemT = lastCollectionElemType;
                 }
-                emitPrintList(elemT);
+                emitPrintList(elemT, !ending);
             } else {
                 enc.bl(runtime.lblPrintIntNL);
+            }
+            if (ending) {
+                compileExpression(ending, ThavaType::STRING);
+                enc.bl(runtime.lblPrintStr);
             }
             return;
         }
@@ -3536,7 +4392,7 @@ public:
             size_t elseLbl = enc.createLabel();
             size_t endLbl  = enc.createLabel();
 
-            compileExpression(ifn->cond.get());
+            compileExpression(ifn->cond.get(), ThavaType::BOOL);
             enc.cbz(arm64::X0, elseLbl);
 
             compileStatement(ifn->thenBranch.get());
@@ -3560,7 +4416,7 @@ public:
             continueLabels.push_back(loopLbl);
 
             enc.bindLabel(loopLbl);
-            compileExpression(wh->cond.get());
+            compileExpression(wh->cond.get(), ThavaType::BOOL);
             enc.cbz(arm64::X0, breakLbl);
 
             compileStatement(wh->body.get());
@@ -3638,7 +4494,7 @@ public:
 
             enc.bindLabel(startLbl);
             if (forNode->cond) {
-                compileExpression(forNode->cond.get());
+                compileExpression(forNode->cond.get(), ThavaType::BOOL);
                 enc.cbz(arm64::X0, endLbl);
             }
 
@@ -3792,7 +4648,7 @@ public:
         // 9. ReturnNode (return expr)
         if (auto ret = dynamic_cast<ReturnNode*>(node)) {
             if (ret->expr) {
-                ThavaType rt = compileExpression(ret->expr.get());
+                ThavaType rt = compileExpression(ret->expr.get(), currentFuncRetType);
                 if ((currentFuncRetType == ThavaType::DOUBLE || currentFuncRetType == ThavaType::FLOAT) &&
                     rt == ThavaType::INT) {
                     intToDoubleBits();
@@ -3800,6 +4656,7 @@ public:
                            (rt == ThavaType::DOUBLE || rt == ThavaType::FLOAT)) {
                     doubleBitsToInt();
                 }
+                if (currentFuncRetType == ThavaType::FLOAT) roundFloat();
                 if (currentFuncRetType == ThavaType::INT) narrowIntX0(currentFuncRetWidth);
             } else {
                 enc.movz(arm64::X0, 0, 0);
@@ -3885,20 +4742,14 @@ public:
                 enc.str_imm(arm64::X9, arm64::FP, off);
             } else if (p < 8) {
                 arm64::Reg pReg = static_cast<arm64::Reg>(p);
-                if (func->params[p].first == ThavaType::INT && pct != "int64") {
-                    uint32_t bits = (pct == "int16") ? 16 : 32;
-                    enc.lsl_ri(pReg, pReg, bits);
-                    enc.asr_ri(pReg, pReg, bits);
-                }
+                if (func->params[p].first == ThavaType::INT) narrowIntReg(pReg, pct);
+                if (func->params[p].first == ThavaType::FLOAT) roundFloat(pReg);
                 enc.str_imm(pReg, arm64::FP, off);
             } else {
                 // Extra parameters arrive on the caller's stack (AAPCS64).
                 enc.ldr_imm(arm64::X9, arm64::FP, (int32_t)(16 + 8 * (int)(p - 8)));
-                if (func->params[p].first == ThavaType::INT && pct != "int64") {
-                    uint32_t bits = (pct == "int16") ? 16 : 32;
-                    enc.lsl_ri(arm64::X9, arm64::X9, bits);
-                    enc.asr_ri(arm64::X9, arm64::X9, bits);
-                }
+                if (func->params[p].first == ThavaType::INT) narrowIntReg(arm64::X9, pct);
+                if (func->params[p].first == ThavaType::FLOAT) roundFloat(arm64::X9);
                 enc.str_imm(arm64::X9, arm64::FP, off);
             }
         }
@@ -3954,10 +4805,20 @@ public:
             }
             const DLLibraryInfo& lib = infoIt->second;
             const char* expectedMachine = std::is_same_v<TEmitter, ElfArm64Emitter> ? "arm64-elf" : "arm64-pe";
-            if (!lib.machine.empty() && lib.machine != expectedMachine) {
+            const bool growableLists = lib.machine == std::string(expectedMachine) + "-multype-v2";
+            if (!lib.machine.empty() && lib.machine != expectedMachine && !growableLists) {
                 std::cerr << "[Thava Compiler] Error: dynamic library '" << libPath << "' was built for '"
                           << lib.machine << "', but this target is '" << expectedMachine << "'.\n";
                 exit(1);
+            }
+            if (!growableLists) {
+                for (const auto& [name, signature] : g_dlFunctions) {
+                    if (signature.libPath == libPath &&
+                        std::find(signature.paramTypes.begin(), signature.paramTypes.end(),
+                                  ThavaType::MULTYPE) != signature.paramTypes.end()) {
+                        diag::fail("Rebuild module '" + libPath + "' before passing <multype> to '" + name + "'.", {});
+                    }
+                }
             }
             const int64_t base = (int64_t)dlLoadBaseForPath(libPath);
             const int64_t delta = base - (int64_t)lib.imageBase;
@@ -4081,7 +4942,8 @@ public:
         std::set<std::string> dllNames;
         for (const auto& path : g_dlLibraries) {
             const auto library = g_dlLibraryInfos.find(path);
-            if (library == g_dlLibraryInfos.end() || library->second.machine != "arm64-pe" ||
+            if (library == g_dlLibraryInfos.end() || (library->second.machine != "arm64-pe" &&
+                 library->second.machine != "arm64-pe-multype-v2") ||
                 !library->second.hasPEInitializer) {
                 std::cerr << "[Thava Compiler] Error: '" << path
                           << "' is not a Windows ARM64 Thava DLL; rebuild it with --target win-arm64 --lib.\n";
@@ -4093,10 +4955,20 @@ public:
                 std::cerr << "[Thava Compiler] Error: multiple attached libraries named '" << key << "'.\n";
                 exit(1);
             }
+            if (library->second.machine == "arm64-pe") {
+                for (const auto& [name, signature] : g_dlFunctions) {
+                    if (signature.libPath == library->second.path &&
+                        std::find(signature.paramTypes.begin(), signature.paramTypes.end(),
+                                  ThavaType::MULTYPE) != signature.paramTypes.end()) {
+                        diag::fail("Rebuild module '" + library->second.path +
+                                   "' before passing <multype> to '" + name + "'.", {});
+                    }
+                }
+            }
             peLibraryInitializers.push_back(registerPELibraryThunk(library->second.basename, peInitializerName));
         }
         for (const auto& [name, info] : g_dlFunctions)
-            registerPELibraryThunk(info.libBasename, name);
+            registerPELibraryThunk(info.libBasename, info.name);
     }
 
     void emitPELibraryThunks() {
@@ -4130,6 +5002,9 @@ public:
         // A library's initializer is its entry point: the loader calls it directly
         // and it sets up (and tears down) the module frame itself.
         if (g_isLibraryMode) libInitLabel = entryLabel;
+
+        lblBoxedToString = enc.createLabel();
+        lblMultypeToString = enc.createLabel();
 
         // 1.1. Exception runtime helper (must exist before any body is emitted)
         emitThrowHelper();
@@ -4318,10 +5193,11 @@ public:
         // Dynamic library metadata and PE export registrations precede IAT layout.
         uint32_t metaSlot = 0;
         if (g_isLibraryMode) {
-            metaSlot = emitter.addDataSlot(8);
+            if (!g_externalLibraryMetadata) metaSlot = emitter.addDataSlot(8);
             if constexpr (peTarget) {
                 emitter.addExport(peInitializerName, static_cast<uint32_t>(enc.getLabelOffset(entryLabel)));
-                emitter.addExport(peMetadataName, static_cast<uint32_t>(enc.code.size()));
+                if (!g_externalLibraryMetadata)
+                    emitter.addExport(peMetadataName, static_cast<uint32_t>(enc.code.size()));
                 for (const auto& node : ast) {
                     if (auto fn = dynamic_cast<FunctionDeclNode*>(node.get())) {
                         if (fn->name == peInitializerName || fn->name == peMetadataName) {
@@ -4332,13 +5208,92 @@ public:
                     }
                 }
             }
-            enc.adr_data(arm64::X9, metaSlot);
-            enc.ldr_imm(arm64::X0, arm64::X9, 0);
-            if (peLibrary) enc.add_rrr(arm64::X0, arm64::X9, arm64::X0);
-            enc.ret();
+            if (!g_externalLibraryMetadata) {
+                enc.adr_data(arm64::X9, metaSlot);
+                enc.ldr_imm(arm64::X0, arm64::X9, 0);
+                if (peLibrary) enc.add_rrr(arm64::X0, arm64::X9, arm64::X0);
+                enc.ret();
+            }
+        }
+        emitMultypeHelpers();
+        // The linked runtime uses ARM64 page-relative addressing.
+        if (decimalEntry) {
+            constexpr size_t alignment = 4096;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(decimal_runtime::arm64);
+            const auto last = std::end(decimal_runtime::arm64);
+            const auto entry = first + decimal_runtime::arm64Entry;
+            enc.code.insert(enc.code.end(), first, entry);
+            enc.bindLabel(*decimalEntry);
+            enc.code.insert(enc.code.end(), entry, last);
+        }
+        if (randomState) {
+            using namespace random_runtime;
+            static_assert(arm64_int < arm64_real && arm64_real < arm64_secure);
+            constexpr size_t alignment = 4096;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(random_runtime::arm64);
+            enc.code.insert(enc.code.end(), first, first + arm64_int);
+            enc.bindLabel(randomIntEntry);
+            enc.code.insert(enc.code.end(), first + arm64_int, first + arm64_real);
+            enc.bindLabel(randomRealEntry);
+            enc.code.insert(enc.code.end(), first + arm64_real, first + arm64_secure);
+            enc.bindLabel(randomSecureEntry);
+            enc.code.insert(enc.code.end(), first + arm64_secure, std::end(random_runtime::arm64));
+            enc.code.resize((enc.code.size() + 3) & ~size_t{3});
+        }
+        if (linuxMessageBoxEntry) {
+            // The linked blob addresses its strings relative to the load page.
+            constexpr size_t alignment = 4096;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(linux_message_box::arm64);
+            const auto entry = first + linux_message_box::arm64Entry;
+            enc.code.insert(enc.code.end(), first, entry);
+            enc.bindLabel(*linuxMessageBoxEntry);
+            enc.code.insert(enc.code.end(), entry, std::end(linux_message_box::arm64));
+            enc.code.resize((enc.code.size() + 3) & ~size_t{3});
+        }
+        if (keyPressEntry) {
+            constexpr size_t alignment = 4096;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            constexpr bool windowsKeys = std::is_same_v<TEmitter, PeEmitter>;
+            const auto* first = windowsKeys ? key_press_runtime::arm64Windows : key_press_runtime::arm64Linux;
+            const auto size = windowsKeys ? sizeof(key_press_runtime::arm64Windows) : sizeof(key_press_runtime::arm64Linux);
+            const auto offset = windowsKeys ? key_press_runtime::arm64WindowsEntry : key_press_runtime::arm64LinuxEntry;
+            enc.code.insert(enc.code.end(), first, first + offset);
+            enc.bindLabel(*keyPressEntry);
+            enc.code.insert(enc.code.end(), first + offset, first + size);
+            // The embedded runtime can end with a byte-aligned string table.
+            enc.code.resize((enc.code.size() + 3) & ~size_t(3));
+        }
+        if (mutationEntry) {
+            enc.bindLabel(mutationAllocator);
+            enc.b(runtime.lblMalloc);
+            constexpr size_t alignment = 4096;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(multype_mutation::arm64);
+            const auto entry = first + multype_mutation::arm64Entry;
+            enc.code.insert(enc.code.end(), first, entry);
+            enc.bindLabel(*mutationEntry);
+            enc.code.insert(enc.code.end(), entry, std::end(multype_mutation::arm64));
         }
         runtime.emitHelpers();
-        if constexpr (peTarget) emitPELibraryThunks();
+        if constexpr (peTarget) {
+            if (keyPressEntry) {
+                // The IAT offsets are known only after the Windows runtime lays out .rdata.
+                for (const auto& [label, name] : {
+                         std::pair{keyConsoleHandle, "GetStdHandle"},
+                         std::pair{keyReadEvent, "ReadConsoleInputW"},
+                         std::pair{keyFlush, "fflush"}}) {
+                    if (!label) continue;
+                    enc.bindLabel(label);
+                    enc.adr_data(arm64::X16, emitter.getFuncIatOffsetInRdata(name));
+                    enc.ldr_imm(arm64::X16, arm64::X16, 0);
+                    enc.br(arm64::X16);
+                }
+            }
+            emitPELibraryThunks();
+        }
 
         // 6. Resolve all branch and data offset fixups. The .data RVA depends on the
         // final .text size, so the code has to be handed over first; the metadata
@@ -4361,6 +5316,7 @@ public:
             std::string metaStr = "__THAVA_METADATA_START__\n# THAVA DYNAMIC LIBRARY METADATA\n";
             metaStr += "machine:";
             metaStr += std::is_same_v<TEmitter, ElfArm64Emitter> ? "arm64-elf" : "arm64-pe";
+            if (hasMultypeExports(ast)) metaStr += "-multype-v2";
             metaStr += "\n";
             if (peLibrary) metaStr += "pe-dll:1\n";
             metaStr += "image:" + hexVal(peLibrary ? PeEmitter::IMAGE_BASE : 0x400000) + "\n";
@@ -4396,9 +5352,12 @@ public:
                 metaStr += "\n";
             }
             metaStr += "__THAVA_METADATA_END__\n";
-            uint32_t metaStrOffset = emitter.addStringLiteralOffset(metaStr);
-            emitter.setDataSlotValue(metaSlot, peLibrary ? metaStrOffset - metaSlot
-                                                        : 0x400000 + dataRva + metaStrOffset);
+            if (g_externalLibraryMetadata) g_libraryMetadata = std::move(metaStr);
+            else {
+                uint32_t metaStrOffset = emitter.addStringLiteralOffset(metaStr);
+                emitter.setDataSlotValue(metaSlot, peLibrary ? metaStrOffset - metaSlot
+                                                            : 0x400000 + dataRva + metaStrOffset);
+            }
         }
         enc.applyFixups(emitter.textRva, dataRva);
 

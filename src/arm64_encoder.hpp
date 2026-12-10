@@ -159,6 +159,11 @@ public:
         emit32(0x9AC02000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
     }
 
+    void rightShift_rrr(Reg rd, Reg rn, Reg rm, bool arithmetic) {
+        emit32((arithmetic ? 0x9AC02800 : 0x9AC02400) |
+               ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31));
+    }
+
     // lsr rd, rn, #shift  (64-bit)
     void lsr_ri(Reg rd, Reg rn, uint32_t shift) {
         emit32(0xD340FC00u | ((shift & 0x3F) << 16) | (rn << 5) | rd);

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+#include "windows_message_box_codegen.hpp"
+
 #include "pe_emitter.hpp"
 #include "arm64_encoder.hpp"
 #include "arm64_runtime_helpers.hpp"
@@ -18,8 +21,8 @@ public:
     uint32_t offStrTrue  = 0;
     uint32_t offStrFalse = 0;
     uint32_t offStrNL    = 0;
-    uint32_t offFmtFloatNL = 0; // "%g\n"
     uint32_t offFmtFloat   = 0; // "%g"
+    uint32_t offFmtFloatFixed = 0; // "%.6f"
     uint32_t offFmtScanLine = 0; // " %1023[^\n]" (one console line)
     uint32_t offStrListOpen  = 0; // "["
     uint32_t offStrListComma = 0; // ", "
@@ -81,6 +84,7 @@ public:
     size_t lblFileWrite = 0;
     size_t lblIntToBuf = 0;
     size_t lblIntToStr = 0;
+    size_t lblUIntToStr = 0;
     size_t lblFileWriteInt = 0;
     size_t lblFileFmtDouble = 0;
     size_t lblFileWriteDouble = 0;
@@ -165,6 +169,7 @@ public:
         lblFileWrite     = enc.createLabel();
         lblIntToBuf      = enc.createLabel();
         lblIntToStr      = enc.createLabel();
+        lblUIntToStr     = enc.createLabel();
         lblFileWriteInt  = enc.createLabel();
         lblFileFmtDouble = enc.createLabel();
         lblFileWriteDouble = enc.createLabel();
@@ -172,6 +177,24 @@ public:
         lblFileReadBuffer = enc.createLabel();
         lblFileReadAll   = enc.createLabel();
         lblFileReadLines = enc.createLabel();
+    }
+
+    std::optional<size_t> messageBoxEntry;
+    size_t requireMessageBox() {
+        if (!messageBoxEntry) messageBoxEntry = enc.createLabel();
+        return *messageBoxEntry;
+    }
+
+    std::optional<size_t> messageBoxHook;
+    std::vector<size_t> messageBoxHookImports;
+
+    size_t requireMessageBoxHook() {
+        if (!messageBoxHook) {
+            messageBoxHook = enc.createLabel();
+            for (const auto& [library, name] : windows_message_box::iconImports)
+                messageBoxHookImports.push_back(importFunction(library, name));
+        }
+        return *messageBoxHook;
     }
 
     size_t importFunction(const char* dll, const std::string& name) {
@@ -200,7 +223,6 @@ public:
             windowsImportLabels.emplace(name, enc.createLabel());
         }
 
-        windowsImportLabels.emplace("MessageBoxA", enc.createLabel());
         pe.addImport("msvcrt.dll", "_putenv");
         pe.addImport("msvcrt.dll", "_strdup");
         offDirWildcard = pe.addStringLiteralOffset("\\*");
@@ -248,8 +270,8 @@ public:
         offStrTrue  = pe.addStringLiteralOffset("true");
         offStrFalse = pe.addStringLiteralOffset("false");
         offStrNL    = pe.addStringLiteralOffset("\n");
-        offFmtFloatNL   = pe.addStringLiteralOffset("%g\n");
         offFmtFloat     = pe.addStringLiteralOffset("%g");
+        offFmtFloatFixed = pe.addStringLiteralOffset("%.6f");
         offFmtScanLine  = pe.addStringLiteralOffset(" %1023[^\n]");
         offStrListOpen  = pe.addStringLiteralOffset("[");
         offStrListComma = pe.addStringLiteralOffset(", ");
@@ -392,40 +414,8 @@ public:
         // ==========================================
         // 7. print_double(double in D0) - no newline
         // ==========================================
-        enc.bindLabel(lblPrintDouble);
-        enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -16);
-        enc.mov_rr(arm64::FP, arm64::SP);
-        enc.sub_rri(arm64::SP, arm64::SP, 16);
-
-        // Windows ARM64 passes variadic floating-point arguments in integer registers.
-        enc.fmov_xd(arm64::X1, arm64::D0);
-        enc.adr_data(arm64::X0, offFmtFloat);
-        enc.adr_data(arm64::X16, iatPrintf);
-        enc.ldr_imm(arm64::X16, arm64::X16, 0);
-        enc.blr(arm64::X16);
-
-        enc.mov_rr(arm64::SP, arm64::FP);
-        enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 16);
-        enc.ret();
-
-        // ==========================================
-        // 8. print_double_nl(double in D0)
-        // ==========================================
-        enc.bindLabel(lblPrintDoubleNL);
-        enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -16);
-        enc.mov_rr(arm64::FP, arm64::SP);
-        enc.sub_rri(arm64::SP, arm64::SP, 16);
-
-        // Windows ARM64 passes variadic floating-point arguments in integer registers.
-        enc.fmov_xd(arm64::X1, arm64::D0);
-        enc.adr_data(arm64::X0, offFmtFloatNL);
-        enc.adr_data(arm64::X16, iatPrintf);
-        enc.ldr_imm(arm64::X16, arm64::X16, 0);
-        enc.blr(arm64::X16);
-
-        enc.mov_rr(arm64::SP, arm64::FP);
-        enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 16);
-        enc.ret();
+        emitPrintReal(lblPrintDouble, lblPrintStr);
+        emitPrintReal(lblPrintDoubleNL, lblPrintStrNL);
 
         // ==========================================
         // 9. malloc(size in X0) -> X0  (msvcrt malloc)
@@ -509,95 +499,7 @@ public:
         enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 96);
         enc.ret();
 
-        // ==========================================
-        // 11b. substr_range(s in X0, a in X1, b in X2)
-        // 1-based, inclusive, clamped (x86-compatible)
-        // ==========================================
-        enc.bindLabel(lblSubstrRange);
-        enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -96);
-        enc.mov_rr(arm64::FP, arm64::SP);
-        enc.str_imm(arm64::X0, arm64::FP, 16);
-        enc.str_imm(arm64::X1, arm64::FP, 24);
-        enc.str_imm(arm64::X2, arm64::FP, 32);
-        {
-            size_t emptyLbl = enc.createLabel();
-            size_t aOk = enc.createLabel();
-            size_t bOk = enc.createLabel();
-            size_t loopLbl = enc.createLabel();
-            size_t finLbl = enc.createLabel();
-
-            enc.cbz(arm64::X0, emptyLbl);
-            enc.bl(lblStrLen);
-            enc.str_imm(arm64::X0, arm64::FP, 40); // n
-            enc.cbz(arm64::X0, emptyLbl);
-
-            enc.ldr_imm(arm64::X1, arm64::FP, 24);
-            enc.movz(arm64::X3, 1, 0);
-            enc.cmp_rr(arm64::X1, arm64::X3);
-            enc.b_cond(arm64::GE, aOk);
-            enc.str_imm(arm64::X3, arm64::FP, 24);
-            enc.bindLabel(aOk);
-
-            enc.ldr_imm(arm64::X2, arm64::FP, 32);
-            enc.ldr_imm(arm64::X3, arm64::FP, 40);
-            enc.cmp_rr(arm64::X2, arm64::X3);
-            enc.b_cond(arm64::LE, bOk);
-            enc.str_imm(arm64::X3, arm64::FP, 32);
-            enc.bindLabel(bOk);
-
-            enc.ldr_imm(arm64::X1, arm64::FP, 24);
-            enc.ldr_imm(arm64::X2, arm64::FP, 32);
-            enc.cmp_rr(arm64::X1, arm64::X2);
-            enc.b_cond(arm64::GT, emptyLbl);
-
-            enc.sub_rrr(arm64::X3, arm64::X2, arm64::X1);
-            enc.add_rri(arm64::X3, arm64::X3, 1);
-            enc.str_imm(arm64::X3, arm64::FP, 48); // count
-            enc.sub_rri(arm64::X3, arm64::X1, 1);
-            enc.str_imm(arm64::X3, arm64::FP, 56); // start0
-
-            enc.ldr_imm(arm64::X0, arm64::FP, 48);
-            enc.add_rri(arm64::X0, arm64::X0, 1);
-            enc.bl(lblMalloc);
-            enc.str_imm(arm64::X0, arm64::FP, 64);
-
-            enc.movz(arm64::X3, 0, 0);
-            enc.str_imm(arm64::X3, arm64::FP, 72);
-            enc.bindLabel(loopLbl);
-            enc.ldr_imm(arm64::X3, arm64::FP, 72);
-            enc.ldr_imm(arm64::X2, arm64::FP, 48);
-            enc.cmp_rr(arm64::X3, arm64::X2);
-            enc.b_cond(arm64::GE, finLbl);
-            enc.ldr_imm(arm64::X0, arm64::FP, 16);
-            enc.ldr_imm(arm64::X1, arm64::FP, 56);
-            enc.add_rrr(arm64::X0, arm64::X0, arm64::X1);
-            enc.add_rrr(arm64::X0, arm64::X0, arm64::X3);
-            enc.ldrb_imm(arm64::X4, arm64::X0, 0);
-            enc.ldr_imm(arm64::X5, arm64::FP, 64);
-            enc.add_rrr(arm64::X5, arm64::X5, arm64::X3);
-            enc.strb_imm(arm64::X4, arm64::X5, 0);
-            enc.add_rri(arm64::X3, arm64::X3, 1);
-            enc.str_imm(arm64::X3, arm64::FP, 72);
-            enc.b(loopLbl);
-
-            enc.bindLabel(finLbl);
-            enc.ldr_imm(arm64::X5, arm64::FP, 64);
-            enc.ldr_imm(arm64::X3, arm64::FP, 48);
-            enc.add_rrr(arm64::X5, arm64::X5, arm64::X3);
-            enc.movz(arm64::X4, 0, 0);
-            enc.strb_imm(arm64::X4, arm64::X5, 0);
-            enc.ldr_imm(arm64::X0, arm64::FP, 64);
-            enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 96);
-            enc.ret();
-
-            enc.bindLabel(emptyLbl);
-            enc.movz(arm64::X0, 1, 0);
-            enc.bl(lblMalloc);
-            enc.movz(arm64::X4, 0, 0);
-            enc.strb_imm(arm64::X4, arm64::X0, 0);
-            enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 96);
-            enc.ret();
-        }
+        arm64::emitSubstringRange(enc, lblSubstrRange, lblMalloc, lblMemCpy, offEmptyStr);
 
         // ==========================================
         // 12. strlen(const char* in X0) -> X0
@@ -700,6 +602,12 @@ public:
         // ==========================================
         {
             enc.bindLabel(lblStrMul);
+            const auto positive = enc.createLabel();
+            enc.cmp_ri(arm64::X1, 0);
+            enc.b_cond(arm64::GT, positive);
+            enc.adr_data(arm64::X0, offEmptyStr);
+            enc.ret();
+            enc.bindLabel(positive);
             enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -96);
             enc.mov_rr(arm64::FP, arm64::SP);
             enc.str_imm(arm64::X0, arm64::FP, 16);
@@ -955,6 +863,30 @@ public:
         emitNamedModule();
         emitMessageFlag(lblMessageIcon, messageIcons);
         emitMessageFlag(lblMessageButtons, messageButtons);
+        if (messageBoxEntry) {
+            enc.bindLabel(*messageBoxEntry);
+            const auto& code = windows_message_box::arm64;
+            enc.code.insert(enc.code.end(), std::begin(code), std::end(code));
+        }
+        if (messageBoxHook) {
+            using namespace arm64;
+            enc.bindLabel(*messageBoxHook);
+            enc.stp_pre(X29, LR, SP, -80);
+            int slot = 16;
+            for (auto entry : messageBoxHookImports) {
+                enc.adr(X9, entry);
+                enc.str_imm(X9, SP, slot);
+                slot += 8;
+            }
+            enc.add_rri(X3, SP, 16);
+            const auto hookBody = enc.createLabel();
+            enc.bl(hookBody);
+            enc.ldp_post(X29, LR, SP, 80);
+            enc.ret();
+            enc.bindLabel(hookBody);
+            const auto& code = windows_message_box::arm64;
+            enc.code.insert(enc.code.end(), std::begin(code) + windows_message_box::arm64Icon, std::end(code));
+        }
         for (const auto& entry : windowsImportLabels) {
             enc.bindLabel(entry.second);
             tailCallImport(entry.first.c_str());
@@ -1233,19 +1165,77 @@ private:
     }
 
     // Convert the bits in X0 using the Windows ARM64 variadic calling convention.
-    void emitNumberToString(size_t label, uint32_t format) {
+    void emitPrintReal(size_t label, size_t printer) {
         enc.bindLabel(label);
         enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -32);
         enc.mov_rr(arm64::FP, arm64::SP);
+        enc.fmov_xd(arm64::X0, arm64::D0);
+        enc.bl(lblFileFmtDouble);
+        enc.str_imm(arm64::X0, arm64::FP, 16);
+        enc.bl(printer);
+        enc.ldr_imm(arm64::X0, arm64::FP, 16);
+        callCrt("free");
+        enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 32);
+        enc.ret();
+    }
+
+    void emitNumberToString(size_t label, uint32_t format, bool real = false) {
+        enc.bindLabel(label);
+        enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -48);
+        enc.mov_rr(arm64::FP, arm64::SP);
+
         enc.str_imm(arm64::X0, arm64::FP, 16);
         enc.movz(arm64::X0, 64, 0);
         enc.bl(lblMalloc);
         enc.str_imm(arm64::X0, arm64::FP, 24);
         enc.adr_data(arm64::X1, format);
         enc.ldr_imm(arm64::X2, arm64::FP, 16);
+        if (real) {
+            const auto ready = enc.createLabel();
+            enc.movz(arm64::X3, 0, 0);
+            enc.mov_ri64(arm64::X4, 0x7FFFFFFFFFFFFFFFLL);
+            enc.and_rrr(arm64::X4, arm64::X2, arm64::X4);
+            enc.mov_ri64(arm64::X5, 0x412E848000000000LL); // 1e6
+            enc.cmp_rr(arm64::X4, arm64::X5);
+            enc.b_cond(arm64::CC, ready);
+            enc.mov_ri64(arm64::X5, 0x426D1A94A2000000LL); // 1e12
+            enc.cmp_rr(arm64::X4, arm64::X5);
+            enc.b_cond(arm64::CS, ready);
+            enc.adr_data(arm64::X1, offFmtFloatFixed);
+            enc.movz(arm64::X3, 1, 0);
+            enc.bindLabel(ready);
+            enc.str_imm(arm64::X3, arm64::FP, 32);
+        }
         callCrt("sprintf");
+        if (real) {
+            const auto done = enc.createLabel();
+            const auto trim = enc.createLabel();
+            const auto period = enc.createLabel();
+            enc.ldr_imm(arm64::X3, arm64::FP, 32);
+            enc.cbz(arm64::X3, done);
+            enc.ldr_imm(arm64::X4, arm64::FP, 24);
+            enc.add_rrr(arm64::X4, arm64::X4, arm64::X0);
+            enc.bindLabel(trim);
+            enc.sub_rri(arm64::X5, arm64::X4, 1);
+            enc.ldrb_imm(arm64::X6, arm64::X5, 0);
+            enc.cmp_ri(arm64::X6, '0');
+            enc.b_cond(arm64::NE, period);
+            enc.mov_rr(arm64::X4, arm64::X5);
+            enc.b(trim);
+            enc.bindLabel(period);
+            enc.cmp_ri(arm64::X6, '.');
+            enc.b_cond(arm64::NE, done);
+            enc.mov_rr(arm64::X4, arm64::X5);
+            enc.bindLabel(done);
+            // General formatting already terminated its buffer via sprintf.
+            const auto terminated = enc.createLabel();
+            enc.cbz(arm64::X3, terminated);
+            enc.movz(arm64::X5, 0, 0);
+            enc.strb_imm(arm64::X5, arm64::X4, 0);
+            enc.bindLabel(terminated);
+        }
         enc.ldr_imm(arm64::X0, arm64::FP, 24);
-        enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 32);
+        enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 48);
         enc.ret();
     }
 
@@ -1289,7 +1279,8 @@ private:
         tailCallImport("fwrite");
 
         emitNumberToString(lblIntToStr, offFmtIntString);
-        emitNumberToString(lblFileFmtDouble, offFmtFloat);
+        emitNumberToString(lblUIntToStr, pe.addStringLiteralOffset("%llu"));
+        emitNumberToString(lblFileFmtDouble, offFmtFloat, true);
         emitFileWriteNumber(lblFileWriteInt, lblIntToStr);
         emitFileWriteNumber(lblFileWriteDouble, lblFileFmtDouble);
 

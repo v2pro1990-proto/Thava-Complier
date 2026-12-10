@@ -1,0 +1,39 @@
+cons.out("ready")
+<str> any = key.press(ANY, "Press any key\n")
+cons.out(any)
+<str> target = "KEY_ENTER"
+<str> single = key.press(target, "Press Enter: ")
+cons.out(single)
+<lst> allowed = ["KEY_LEFT", "KEY_RIGHT"]
+<str> filtered = key.press(allowed)
+if filtered == "KEY_LEFT" {
+    cons.out("left branch")
+} elif filtered == "KEY_RIGHT" {
+    cons.out("right branch")
+} else {
+    cons.out("unexpected key")
+}
+filtered = key.press(allowed, "Choose a direction: ")
+if filtered == "KEY_LEFT" {
+    cons.out("left branch")
+} elif filtered == "KEY_RIGHT" {
+    cons.out("right branch")
+} else {
+    cons.out("unexpected key")
+}
+<str> unicode = key.press(["KEY_ầ", "KEY_Z"])
+cons.out(unicode)
+<str> escape = key.press("KEY_ESCAPE")
+cons.out(escape)
+<str> name = key.input(<str>, "name: ")
+cons.out(name)
+try {
+    key.press([])
+} except RuntimeError {
+    cons.out("empty rejected")
+}
+try {
+    key.press("KEY_UNKNOWN")
+} except RuntimeError {
+    cons.out("unknown rejected")
+}

@@ -85,6 +85,8 @@ public:
     size_t lblFileWrite = 0;
     size_t lblIntToBuf = 0;
     size_t lblIntToStr = 0;
+    size_t lblUIntToStr = 0;
+    size_t lblUIntToBuf = 0;
     size_t lblFileWriteInt = 0;
     size_t lblFileFmtDouble = 0;
     size_t lblFileWriteDouble = 0;
@@ -153,6 +155,8 @@ public:
         lblFileWrite    = enc.createLabel();
         lblIntToBuf     = enc.createLabel();
         lblIntToStr     = enc.createLabel();
+        lblUIntToStr    = enc.createLabel();
+        lblUIntToBuf    = enc.createLabel();
         lblFileWriteInt = enc.createLabel();
         lblFileFmtDouble= enc.createLabel();
         lblFileWriteDouble = enc.createLabel();
@@ -254,7 +258,8 @@ public:
         emitFileClose();
         emitFileWrite();
         emitIntToBuf();
-        emitIntToStr();
+        emitIntToStr(false);
+        emitIntToStr(true);
         emitFileWriteInt();
         emitFileFmtDouble();
         emitFileWriteDouble();
@@ -533,6 +538,22 @@ private:
     // ==========================================
     void emitPrintDouble() {
         enc.bindLabel(lblPrintDouble);
+        const auto general = enc.createLabel();
+        enc.fmov_xd(arm64::X0, arm64::D0);
+        enc.mov_ri64(arm64::X1, 0x7FFFFFFFFFFFFFFFLL);
+        enc.and_rrr(arm64::X2, arm64::X0, arm64::X1);
+        enc.mov_ri64(arm64::X1, 0x412E848000000000LL); // 1e6
+        enc.cmp_rr(arm64::X2, arm64::X1);
+        enc.b_cond(arm64::CC, general);
+        enc.mov_ri64(arm64::X1, 0x426D1A94A2000000LL); // 1e12
+        enc.cmp_rr(arm64::X2, arm64::X1);
+        enc.b_cond(arm64::CS, general);
+        enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -16);
+        enc.bl(lblFileFmtDouble);
+        enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 16);
+        enc.b(lblPrintStr);
+
+        enc.bindLabel(general);
         enc.stp_pre(arm64::X29, arm64::X30, arm64::SP, -80);
         enc.mov_rr(arm64::X29, arm64::SP);
         enc.fstr_imm(arm64::D0, arm64::X29, 16);
@@ -782,94 +803,7 @@ private:
     // x86-compatible semantics: 1-based, inclusive, clamped to the string.
     // ==========================================
     void emitSubstrRange() {
-        enc.bindLabel(lblSubstrRange);
-        enc.stp_pre(arm64::X29, arm64::X30, arm64::SP, -96);
-        enc.mov_rr(arm64::X29, arm64::SP);
-        enc.str_imm(arm64::X0, arm64::X29, 16); // s
-        enc.str_imm(arm64::X1, arm64::X29, 24); // a
-        enc.str_imm(arm64::X2, arm64::X29, 32); // b
-
-        size_t emptyLbl = enc.createLabel();
-        size_t aOk = enc.createLabel();
-        size_t bOk = enc.createLabel();
-        size_t loopLbl = enc.createLabel();
-        size_t finLbl = enc.createLabel();
-
-        enc.cbz(arm64::X0, emptyLbl);
-        enc.bl(lblStrLen);                       // X0 = n
-        enc.str_imm(arm64::X0, arm64::X29, 40);
-        enc.cbz(arm64::X0, emptyLbl);
-
-        // a = max(a, 1)
-        enc.ldr_imm(arm64::X1, arm64::X29, 24);
-        enc.movz(arm64::X3, 1, 0);
-        enc.cmp_rr(arm64::X1, arm64::X3);
-        enc.b_cond(arm64::GE, aOk);
-        enc.str_imm(arm64::X3, arm64::X29, 24);
-        enc.bindLabel(aOk);
-
-        // b = min(b, n)
-        enc.ldr_imm(arm64::X2, arm64::X29, 32);
-        enc.ldr_imm(arm64::X3, arm64::X29, 40);
-        enc.cmp_rr(arm64::X2, arm64::X3);
-        enc.b_cond(arm64::LE, bOk);
-        enc.str_imm(arm64::X3, arm64::X29, 32);
-        enc.bindLabel(bOk);
-
-        // if (a > b) empty
-        enc.ldr_imm(arm64::X1, arm64::X29, 24);
-        enc.ldr_imm(arm64::X2, arm64::X29, 32);
-        enc.cmp_rr(arm64::X1, arm64::X2);
-        enc.b_cond(arm64::GT, emptyLbl);
-
-        // count = b - a + 1, start0 = a - 1
-        enc.sub_rrr(arm64::X3, arm64::X2, arm64::X1);
-        enc.add_rri(arm64::X3, arm64::X3, 1);
-        enc.str_imm(arm64::X3, arm64::X29, 48);
-        enc.sub_rri(arm64::X3, arm64::X1, 1);
-        enc.str_imm(arm64::X3, arm64::X29, 56);
-
-        enc.ldr_imm(arm64::X0, arm64::X29, 48);
-        enc.add_rri(arm64::X0, arm64::X0, 1);
-        enc.bl(lblMalloc);
-        enc.str_imm(arm64::X0, arm64::X29, 64); // out
-
-        enc.movz(arm64::X3, 0, 0);
-        enc.str_imm(arm64::X3, arm64::X29, 72);
-        enc.bindLabel(loopLbl);
-        enc.ldr_imm(arm64::X3, arm64::X29, 72);
-        enc.ldr_imm(arm64::X2, arm64::X29, 48);
-        enc.cmp_rr(arm64::X3, arm64::X2);
-        enc.b_cond(arm64::GE, finLbl);
-        enc.ldr_imm(arm64::X0, arm64::X29, 16);
-        enc.ldr_imm(arm64::X1, arm64::X29, 56);
-        enc.add_rrr(arm64::X0, arm64::X0, arm64::X1);
-        enc.add_rrr(arm64::X0, arm64::X0, arm64::X3);
-        enc.ldrb_imm(arm64::X4, arm64::X0, 0);
-        enc.ldr_imm(arm64::X5, arm64::X29, 64);
-        enc.add_rrr(arm64::X5, arm64::X5, arm64::X3);
-        enc.strb_imm(arm64::X4, arm64::X5, 0);
-        enc.add_rri(arm64::X3, arm64::X3, 1);
-        enc.str_imm(arm64::X3, arm64::X29, 72);
-        enc.b(loopLbl);
-
-        enc.bindLabel(finLbl);
-        enc.ldr_imm(arm64::X5, arm64::X29, 64);
-        enc.ldr_imm(arm64::X3, arm64::X29, 48);
-        enc.add_rrr(arm64::X5, arm64::X5, arm64::X3);
-        enc.movz(arm64::X4, 0, 0);
-        enc.strb_imm(arm64::X4, arm64::X5, 0);
-        enc.ldr_imm(arm64::X0, arm64::X29, 64);
-        enc.ldp_post(arm64::X29, arm64::X30, arm64::SP, 96);
-        enc.ret();
-
-        enc.bindLabel(emptyLbl);
-        enc.movz(arm64::X0, 1, 0);
-        enc.bl(lblMalloc);
-        enc.movz(arm64::X4, 0, 0);
-        enc.strb_imm(arm64::X4, arm64::X0, 0);
-        enc.ldp_post(arm64::X29, arm64::X30, arm64::SP, 96);
-        enc.ret();
+        arm64::emitSubstringRange(enc, lblSubstrRange, lblMalloc, lblMemCpy, offEmptyStr);
     }
 
     // ==========================================
@@ -1097,6 +1031,12 @@ private:
     // ==========================================
     void emitStrMul() {
         enc.bindLabel(lblStrMul);
+        const auto positive = enc.createLabel();
+        enc.cmp_ri(arm64::X1, 0);
+        enc.b_cond(arm64::GT, positive);
+        enc.adr_data(arm64::X0, offEmptyStr);
+        enc.ret();
+        enc.bindLabel(positive);
         enc.stp_pre(arm64::X29, arm64::X30, arm64::SP, -80);
         enc.mov_rr(arm64::X29, arm64::SP);
         enc.str_imm(arm64::X0, arm64::X29, 16); // s
@@ -1353,7 +1293,11 @@ private:
         size_t loopLbl = enc.createLabel();
         size_t doneLbl = enc.createLabel();
         size_t retLbl = enc.createLabel();
-        size_t plusLbl = enc.createLabel();
+        size_t checkWhite = enc.createLabel();
+        size_t skipWhite = enc.createLabel();
+        size_t checkSign = enc.createLabel();
+        size_t checkPlus = enc.createLabel();
+        size_t skipSign = enc.createLabel();
 
         enc.cbnz(arm64::X0, okLbl);
         enc.movz(arm64::X0, 0, 0);
@@ -1363,13 +1307,30 @@ private:
         enc.movz(arm64::X1, 0, 0);   // i
         enc.movz(arm64::X2, 0, 0);   // acc
         enc.movz(arm64::X5, 1, 0);   // sign
-        enc.ldrb_imm(arm64::X3, arm64::X0, 0);
-        enc.cmp_ri(arm64::X3, '-');
-        enc.b_cond(arm64::NE, plusLbl);
-        enc.movn(arm64::X5, 0, 0);
-        enc.movz(arm64::X1, 1, 0);
 
-        enc.bindLabel(plusLbl);
+        enc.bindLabel(checkWhite);
+        enc.add_rrr(arm64::X6, arm64::X0, arm64::X1);
+        enc.ldrb_imm(arm64::X3, arm64::X6, 0);
+        enc.cmp_ri(arm64::X3, ' ');
+        enc.b_cond(arm64::EQ, skipWhite);
+        enc.cmp_ri(arm64::X3, 9);
+        enc.b_cond(arm64::LT, checkSign);
+        enc.cmp_ri(arm64::X3, 13);
+        enc.b_cond(arm64::GT, checkSign);
+        enc.bindLabel(skipWhite);
+        enc.add_rri(arm64::X1, arm64::X1, 1);
+        enc.b(checkWhite);
+
+        enc.bindLabel(checkSign);
+        enc.cmp_ri(arm64::X3, '-');
+        enc.b_cond(arm64::NE, checkPlus);
+        enc.movn(arm64::X5, 0, 0);
+        enc.b(skipSign);
+        enc.bindLabel(checkPlus);
+        enc.cmp_ri(arm64::X3, '+');
+        enc.b_cond(arm64::NE, loopLbl);
+        enc.bindLabel(skipSign);
+        enc.add_rri(arm64::X1, arm64::X1, 1);
         enc.bindLabel(loopLbl);
         enc.add_rrr(arm64::X6, arm64::X0, arm64::X1);
         enc.ldrb_imm(arm64::X7, arm64::X6, 0);
@@ -1893,8 +1854,8 @@ private:
     // int_to_buf(buf X0, val X1) -> X0 = end pointer
     // ==========================================
     // int_to_str(X0 = value) -> X0 = heap string
-    void emitIntToStr() {
-        enc.bindLabel(lblIntToStr);
+    void emitIntToStr(bool unsignedValue) {
+        enc.bindLabel(unsignedValue ? lblUIntToStr : lblIntToStr);
         enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -32);
         enc.mov_rr(arm64::FP, arm64::SP);
         enc.str_imm(arm64::X0, arm64::FP, 16);
@@ -1902,14 +1863,20 @@ private:
         enc.bl(lblMalloc);
         enc.str_imm(arm64::X0, arm64::FP, 24); // keep the buffer start
         enc.ldr_imm(arm64::X1, arm64::FP, 16);
-        enc.bl(lblIntToBuf); // returns one past the last digit
+        enc.bl(unsignedValue ? lblUIntToBuf : lblIntToBuf);
         enc.ldr_imm(arm64::X0, arm64::FP, 24);
         enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 32);
         enc.ret();
     }
 
     void emitIntToBuf() {
+        const auto setup = enc.createLabel();
+        enc.bindLabel(lblUIntToBuf);
+        enc.movz(arm64::X8, 1, 0);
+        enc.b(setup);
         enc.bindLabel(lblIntToBuf);
+        enc.movz(arm64::X8, 0, 0);
+        enc.bindLabel(setup);
         // 80-byte scratch; the top (SP+64) stays below the caller's SP so the
         // caller's saved FP/LR (stored at [callerSP]) is never touched.
         enc.sub_rri(arm64::SP, arm64::SP, 80);
@@ -1922,6 +1889,7 @@ private:
         size_t copyLoop = enc.createLabel();
         size_t finLbl = enc.createLabel();
 
+        enc.cbnz(arm64::X8, posLbl);
         enc.cmp_ri(arm64::X2, 0);
         enc.b_cond(arm64::GE, posLbl);
         enc.movz(arm64::X10, 1, 0);
@@ -1990,16 +1958,11 @@ private:
 
         size_t noSign = enc.createLabel();
         size_t bigCase = enc.createLabel();
-        size_t zeroCase = enc.createLabel();
-        size_t powLoop = enc.createLabel();
-        size_t powDone = enc.createLabel();
-        size_t hasDec = enc.createLabel();
-        size_t scaledOk = enc.createLabel();
         size_t digLoop = enc.createLabel();
         size_t trimLoop = enc.createLabel();
         size_t finLbl = enc.createLabel();
 
-        enc.mov_ri64(arm64::X0, 64);
+        enc.mov_ri64(arm64::X0, 384);
         enc.bl(lblMalloc);
         enc.str_imm(arm64::X0, arm64::FP, 24); // out
         enc.movz(arm64::X0, 0, 0);
@@ -2031,50 +1994,26 @@ private:
         enc.fcmp_dd(arm64::D0, arm64::D1);
         enc.b_cond(arm64::GE, bigCase);
 
+        // Keep the whole part outside the scaling operation.
+        enc.movz(arm64::X8, 6, 0);
+        enc.str_imm(arm64::X8, arm64::FP, 40);
+        enc.fcvtzs_rd(arm64::X6, arm64::D0);
+        enc.scvtf_dr(arm64::D2, arm64::X6);
+        enc.fsub_ddd(arm64::D0, arm64::D0, arm64::D2);
         enc.adr_data(arm64::X16, offDoubleMillion);
         enc.fldr_imm(arm64::D1, arm64::X16, 0);
-        enc.fmul_ddd(arm64::D1, arm64::D0, arm64::D1);
+        enc.fmul_ddd(arm64::D0, arm64::D0, arm64::D1);
         enc.adr_data(arm64::X16, offDoubleHalf);
         enc.fldr_imm(arm64::D2, arm64::X16, 0);
-        enc.fadd_ddd(arm64::D1, arm64::D1, arm64::D2);
-        enc.fcvtzs_rd(arm64::X3, arm64::D1);
-        enc.cbz(arm64::X3, zeroCase);
-
-        // Fixed six decimal places (trailing zeros are trimmed below), the same
-        // rule the x86-64 PE/ELF and --cpp backends use for <str>(double).
-        enc.mov_ri64(arm64::X12, 6);
-        enc.str_imm(arm64::X12, arm64::FP, 40); // d
-
-        enc.mov_ri64(arm64::X11, 1);
-        enc.mov_ri64(arm64::X13, 10);
-        enc.mov_rr(arm64::X14, arm64::X12);
-        enc.cbz(arm64::X14, powDone);
-        enc.bindLabel(powLoop);
-        enc.mul_rrr(arm64::X11, arm64::X11, arm64::X13);
-        enc.sub_rri(arm64::X14, arm64::X14, 1);
-        enc.cbnz(arm64::X14, powLoop);
-        enc.bindLabel(powDone);
-        enc.str_imm(arm64::X11, arm64::FP, 48); // pow10
-
-        enc.cbnz(arm64::X12, hasDec);
-        enc.mov_ri64(arm64::X13, 1000000);
-        enc.udiv_rrr(arm64::X5, arm64::X3, arm64::X13);
-        enc.b(scaledOk);
-        enc.bindLabel(hasDec);
-        enc.ldr_imm(arm64::X11, arm64::FP, 48);
-        enc.scvtf_dr(arm64::D1, arm64::X11);
-        enc.fldr_imm(arm64::D2, arm64::FP, 16);
-        enc.fmul_ddd(arm64::D1, arm64::D2, arm64::D1);
-        enc.adr_data(arm64::X16, offDoubleHalf);
-        enc.fldr_imm(arm64::D2, arm64::X16, 0);
-        enc.fadd_ddd(arm64::D1, arm64::D1, arm64::D2);
-        enc.fcvtzs_rd(arm64::X5, arm64::D1);
-
-        enc.bindLabel(scaledOk);
-        enc.ldr_imm(arm64::X11, arm64::FP, 48);
-        enc.udiv_rrr(arm64::X6, arm64::X5, arm64::X11);
-        enc.mul_rrr(arm64::X7, arm64::X6, arm64::X11);
-        enc.sub_rrr(arm64::X7, arm64::X5, arm64::X7);
+        enc.fadd_ddd(arm64::D0, arm64::D0, arm64::D2);
+        enc.fcvtzs_rd(arm64::X7, arm64::D0);
+        enc.mov_ri64(arm64::X11, 1000000);
+        enc.cmp_rr(arm64::X7, arm64::X11);
+        const auto noCarry = enc.createLabel();
+        enc.b_cond(arm64::NE, noCarry);
+        enc.movz(arm64::X7, 0, 0);
+        enc.add_rri(arm64::X6, arm64::X6, 1);
+        enc.bindLabel(noCarry);
         enc.str_imm(arm64::X7, arm64::FP, 56); // frac
 
         enc.ldr_imm(arm64::X0, arm64::FP, 24);
@@ -2143,16 +2082,6 @@ private:
         enc.str_imm(arm64::X2, arm64::FP, 32);
         enc.b(trimLoop);
 
-        enc.bindLabel(zeroCase);
-        enc.ldr_imm(arm64::X0, arm64::FP, 24);
-        enc.ldr_imm(arm64::X1, arm64::FP, 32);
-        enc.add_rrr(arm64::X0, arm64::X0, arm64::X1);
-        enc.movz(arm64::X2, '0', 0);
-        enc.strb_imm(arm64::X2, arm64::X0, 0);
-        enc.add_rri(arm64::X0, arm64::X0, 1);
-        enc.movz(arm64::X2, 0, 0);
-        enc.strb_imm(arm64::X2, arm64::X0, 0);
-        enc.b(finLbl);
 
         enc.bindLabel(bigCase);
         enc.fldr_imm(arm64::D0, arm64::FP, 16);

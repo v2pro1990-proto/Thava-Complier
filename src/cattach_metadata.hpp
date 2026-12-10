@@ -1,0 +1,226 @@
+#pragma once
+
+// Versioned C ABI sidecar. Thava module metadata has a separate format.
+struct CAttachType {
+    ThavaType type = ThavaType::UNKNOWN;
+    int bits = 0;
+    bool signedInteger = false;
+    std::string recordName{};
+};
+
+struct CAttachFunction {
+    std::string dll;
+    std::string symbol;
+    CAttachType result;
+    std::vector<CAttachType> params;
+};
+
+struct CAttachFile {
+    std::filesystem::path path;
+    SourceSpan span;
+};
+
+inline std::vector<CAttachFile> g_cMetadataFiles;
+inline std::map<std::string, CAttachFunction> g_cMetadataFunctions;
+inline std::map<std::string, std::string> g_cMetadataConstants;
+inline std::map<std::string, std::string> g_cMetadataColors;
+inline std::map<std::string, StructInfo> g_cRecordLayouts;
+
+inline std::string cAttachImportKey(const std::filesystem::path& file, const std::string& name) {
+    return file.generic_string() + '\n' + name;
+}
+
+inline bool cAttachIdentifier(const std::string& value) {
+    return !value.empty() && value.find_first_not_of(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos &&
+        (value[0] < '0' || value[0] > '9');
+}
+
+inline void addCAttachRecord(StructInfo layout, SourceSpan span) {
+    const auto found = g_cRecordLayouts.find(layout.name);
+    if (found == g_cRecordLayouts.end()) {
+        g_cRecordLayouts.emplace(layout.name, layout);
+        return;
+    }
+    const auto& previous = found->second;
+    const auto sameField = [](const StructFieldInfo& a, const StructFieldInfo& b) {
+        return a.name == b.name && a.type == b.type && a.customType == b.customType && a.offset == b.offset &&
+               a.cBytes == b.cBytes && a.cSigned == b.cSigned && a.arrayCount == b.arrayCount &&
+               a.bitWidth == b.bitWidth && a.bitOffset == b.bitOffset;
+    };
+    if (previous.totalSize != layout.totalSize || previous.cAlignment != layout.cAlignment ||
+        previous.cUnion != layout.cUnion ||
+        !std::equal(previous.fields.begin(), previous.fields.end(),
+                    layout.fields.begin(), layout.fields.end(), sameField))
+        diag::fail("Conflicting C record layouts for '" + layout.name + "'.", span);
+}
+
+// Older sidecars encode this layout implicitly as rgba8 or a color constant.
+inline void addCAttachColorRecord(SourceSpan span) {
+    StructInfo layout;
+    layout.name = "Color";
+    layout.totalSize = 4;
+    layout.cAlignment = 1;
+    for (const auto* channel : {"r", "g", "b", "a"}) {
+        const auto index = layout.fields.size();
+        layout.fieldIndex.emplace(channel, index);
+        layout.fields.push_back({channel, ThavaType::INT, "", static_cast<int32_t>(index), 1});
+    }
+    addCAttachRecord(std::move(layout), span);
+}
+
+inline CAttachType parseCAttachType(const std::string& name, bool result, SourceSpan span, bool colors,
+                                  const std::set<std::string>* records = nullptr) {
+    if (name == "rgba8" && !result && colors) {
+        addCAttachColorRecord(span);
+        return {ThavaType::CUSTOM, 0, false, "Color"};
+    }
+    if (name == "vector2f" && result && colors) {
+        StructInfo vector;
+        vector.name = "Vector2";
+        vector.totalSize = 8;
+        vector.cAlignment = 4;
+        vector.fields = {{"x", ThavaType::FLOAT, "", 0, 4}, {"y", ThavaType::FLOAT, "", 4, 4}};
+        vector.fieldIndex = {{"x", 0}, {"y", 1}};
+        addCAttachRecord(std::move(vector), span);
+        return {ThavaType::CUSTOM, 0, false, "Vector2"};
+    }
+    if (records && name.rfind("record:", 0) == 0 && records->count(name.substr(7)))
+        return {ThavaType::CUSTOM, 0, false, name.substr(7)};
+    if (name == "void" && result) return {ThavaType::VOID};
+    if (name == "str" && !result) return {ThavaType::STRING};
+    if (name == "ptr") return {ThavaType::INT, 64};
+    if (name == "bool") return {ThavaType::BOOL, 8};
+    if (name == "f32") return {ThavaType::FLOAT};
+    if (name == "f64") return {ThavaType::DOUBLE};
+    for (int width : {8, 16, 32, 64}) {
+        if (name == "i" + std::to_string(width)) return {ThavaType::INT, width, true};
+        if (width < 64 && name == "u" + std::to_string(width)) return {ThavaType::INT, width};
+    }
+    diag::fail("Unsupported C ABI type in metadata: " + name, span);
+}
+
+inline void loadCAttachMetadata(const CAttachFile& input, const std::string& target) {
+    std::ifstream file(input.path);
+    auto error = [&](const std::string& reason) {
+        diag::fail("C metadata '" + input.path.string() + "': " + reason, input.span);
+    };
+    if (!file) error("cannot open file.");
+    std::string line;
+    if (!std::getline(file, line)) error("empty file.");
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const bool extended = line == "thava-c-abi 5";
+    const bool records = extended || line == "thava-c-abi 4";
+    const bool colors = records || line == "thava-c-abi 3";
+    const bool constants = colors || line == "thava-c-abi 2";
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 5.");
+    if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
+    auto readField = [&](const std::string& key) {
+        if (!std::getline(file, line)) error("missing " + key + " record.");
+        std::istringstream record(line);
+        std::string label, value, extra;
+        if (!(record >> label >> value) || label != key || (record >> extra))
+            error("invalid " + key + " record.");
+        return value;
+    };
+    const auto metadataTarget = readField("target");
+    if (metadataTarget != target) error("target is " + metadataTarget + ", expected " + target + ".");
+    const auto dll = readField("library");
+    if (dll.size() <= 4 || dll.substr(dll.size() - 4) != ".dll" ||
+        dll.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != std::string::npos)
+        error("expected a DLL basename ending in .dll.");
+
+    size_t count = 0;
+    std::set<std::string> declaredRecords;
+    while (std::getline(file, line)) {
+        std::istringstream record(line);
+        std::string keyword, name, symbol, result;
+        if (!(record >> keyword)) continue;
+        if ((keyword == "record" && records) || (keyword == "union" && extended)) {
+            StructInfo layout;
+            layout.cUnion = keyword == "union";
+            if (!(record >> layout.name >> layout.totalSize >> layout.cAlignment) ||
+                !cAttachIdentifier(layout.name) || !declaredRecords.insert(layout.name).second ||
+                layout.totalSize <= 0 || layout.totalSize > 64 || layout.cAlignment <= 0 ||
+                layout.cAlignment > 16 || (layout.cAlignment & (layout.cAlignment - 1)) ||
+                layout.totalSize % layout.cAlignment)
+                error("invalid C record layout.");
+            std::string field, typeName;
+            int endBit = 0;
+            while (record >> field) {
+                int offset;
+                if (!(record >> typeName >> offset) || !cAttachIdentifier(field) ||
+                    !layout.fieldIndex.emplace(field, layout.fields.size()).second)
+                    error("invalid field in C record " + layout.name + ".");
+                const bool array = extended && typeName.rfind("array:", 0) == 0;
+                const bool bits = extended && typeName.rfind("bits:", 0) == 0;
+                int extent = 1;
+                if (array || bits) {
+                    const auto prefix = array ? 6u : 5u;
+                    const auto separator = typeName.find(':', prefix);
+                    if (separator == std::string::npos) error("invalid C record field extent.");
+                    const auto* end = typeName.data() + typeName.size();
+                    const auto parsed = std::from_chars(typeName.data() + separator + 1, end, extent);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || extent <= 0 || extent > 64)
+                        error("invalid C record field extent.");
+                    typeName = typeName.substr(prefix, separator - prefix);
+                }
+                auto dependencies = &declaredRecords;
+                if (!extended || array || bits) dependencies = nullptr;
+                if (typeName == "record:" + layout.name) error("recursive C record layout.");
+                const auto fieldType = parseCAttachType(typeName, true, input.span, false, dependencies);
+                const int bytes = !fieldType.recordName.empty() ? g_cRecordLayouts.at(fieldType.recordName).totalSize :
+                                  fieldType.type == ThavaType::FLOAT ? 4 :
+                                  fieldType.type == ThavaType::DOUBLE ? 8 : fieldType.bits / 8;
+                if (offset < 0 || offset > 512 || bytes <= 0 ||
+                    (bits && (extent > 32 || extent > fieldType.bits ||
+                              (fieldType.type != ThavaType::INT && fieldType.type != ThavaType::BOOL))))
+                    error("invalid width in C record " + layout.name + ".");
+                const int firstBit = bits ? offset : offset * 8;
+                const int lastBit = firstBit + (bits ? extent : bytes * 8 * extent);
+                if ((!layout.cUnion && firstBit < endBit) || lastBit > layout.totalSize * 8)
+                    error("invalid field offset in C record " + layout.name + ".");
+                layout.fields.push_back({field, fieldType.type, fieldType.recordName, firstBit / 8, bytes,
+                                         fieldType.signedInteger, array ? extent : 0, bits ? extent : 0, firstBit % 8});
+                endBit = lastBit;
+            }
+            if (layout.fields.empty()) error("empty C record " + layout.name + ".");
+            addCAttachRecord(std::move(layout), input.span);
+            continue;
+        }
+        if ((keyword == "const" && constants) || (keyword == "color" && colors)) {
+            std::string value, extra;
+            if (!(record >> name >> value) || !cAttachIdentifier(name) || (record >> extra))
+                error("invalid integer constant record.");
+            int64_t number = 0;
+            const char* end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, number);
+            if (parsed.ec != std::errc{} || parsed.ptr != end)
+                error("constant " + name + " must fit in a signed 64-bit integer.");
+            if (keyword == "color" && (number < 0 || number > 0xffffffffLL))
+                error("color " + name + " must fit in an unsigned 32-bit RGBA value.");
+            const auto key = cAttachImportKey(input.path, name);
+            if (g_cMetadataFunctions.count(key) || g_cMetadataConstants.count(key) || g_cMetadataColors.count(key))
+                error("duplicate C import " + name + ".");
+            if (keyword == "color") addCAttachColorRecord(input.span);
+            (keyword == "color" ? g_cMetadataColors : g_cMetadataConstants).emplace(key, std::to_string(number));
+            ++count;
+            continue;
+        }
+        if (keyword != "fn" || !(record >> name >> symbol >> result) ||
+            !cAttachIdentifier(name) || !cAttachIdentifier(symbol))
+            error("invalid function record.");
+        CAttachFunction signature{dll, symbol, parseCAttachType(result, true, input.span, colors, &declaredRecords), {}};
+        std::string param;
+        while (record >> param) {
+            if (signature.params.size() == 32) error("at most 32 parameters are supported.");
+            signature.params.push_back(parseCAttachType(param, false, input.span, colors, &declaredRecords));
+        }
+        const auto key = cAttachImportKey(input.path, name);
+        if (g_cMetadataConstants.count(key) || g_cMetadataColors.count(key) ||
+            !g_cMetadataFunctions.emplace(key, std::move(signature)).second)
+            error("duplicate C function " + name + ".");
+        ++count;
+    }
+    if (file.bad() || count == 0) error("no readable import records.");
+}

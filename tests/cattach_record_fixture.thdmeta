@@ -1,0 +1,12 @@
+thava-c-abi 4
+target win-x64
+library record_fixture.dll
+record ByteValue 1 1 value u8 0
+record Pair 8 4 x f32 0 y f32 4
+record Wide 20 4 id u32 0 width i32 4 height i32 8 bias i16 12 ready bool 14 tag u8 15 format i32 16
+fn make_byte make_byte record:ByteValue u8
+fn make_pair make_pair record:Pair f32 f32
+fn make_wide make_wide record:Wide f32 i32 f64 i32 i32
+fn mix_records mix_records f64 f32 record:Wide i32 f64 i32 record:Wide
+fn pair_total pair_total f32 record:Pair
+fn read_byte read_byte i32 record:ByteValue

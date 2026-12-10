@@ -1,5 +1,11 @@
 #pragma once
 
+#include "random_runtime_data.hpp"
+
+#include "linux_message_box_data.hpp"
+
+#include "windows_message_box_codegen.hpp"
+
 #include "elf_i686_emitter.hpp"
 #include "i686_encoder.hpp"
 #include "i686_runtime_data.hpp"
@@ -96,15 +102,24 @@ class Codegen {
     size_t returnLabel = 0;
     size_t writeLabel = enc.label(), printStringLabel = enc.label(), printIntLabel = enc.label();
     size_t compareStringsLabel = enc.label(), divideLabel = enc.label(), errorLabel = enc.label();
+    size_t unsignedDivideLabel = enc.label();
     uint32_t stdoutSlot = 0, stdinSlot = 0;
     size_t readLineLabel = enc.label(), readByteLabel = enc.label();
     bool readUsed = false;
     uint32_t caseTable = UINT32_MAX;
     uint32_t environmentSlot = 0;
     uint32_t linuxPlatformSlot = 0;
+    std::optional<uint32_t> scalarRandomState;
+    size_t randomIntEntry = 0;
+    size_t randomRealEntry = 0;
+    size_t randomSecureEntry = 0;
     uint32_t randomState = UINT32_MAX;
     size_t allocateLabel = enc.label();
     bool allocatorUsed = false;
+    std::optional<size_t> decimalEntry;
+    std::optional<size_t> keyPressEntry;
+    std::optional<size_t> linuxMessageBoxEntry;
+    size_t keyReadEvent = 0;
     std::vector<DataFixup> textFixups;
     std::map<uint32_t, size_t> runtimeCalls;
 
@@ -118,7 +133,7 @@ class Codegen {
     }
 
     static bool scalar(ThavaType t) {
-        return t == ThavaType::INT || t == ThavaType::BOOL || t == ThavaType::STRING || floating(t);
+        return t == ThavaType::INT || t == ThavaType::BOOL || t == ThavaType::STRING || t == ThavaType::DECIMAL || floating(t);
     }
 
     static bool collection(ThavaType type) {
@@ -136,6 +151,7 @@ class Codegen {
             case ThavaType::FLOAT: case ThavaType::DOUBLE: return VALUE_REAL;
             case ThavaType::BOOL: return VALUE_BOOL;
             case ThavaType::STRING: return VALUE_STRING;
+            case ThavaType::DECIMAL: return VALUE_DECIMAL;
             case ThavaType::LIST: case ThavaType::MULTYPE: return VALUE_LIST;
             case ThavaType::TUPLE: return VALUE_TUPLE;
             case ThavaType::DICT: return VALUE_DICT;
@@ -188,6 +204,40 @@ class Codegen {
     void codeAddress(Reg reg, size_t label) {
         enc.lea(reg, EBX, 0);
         textFixups.push_back({enc.code.size() - 4, static_cast<uint32_t>(label)});
+    }
+
+    std::optional<size_t> messageBoxHook;
+
+    void emitMessageBoxHook() {
+        if (!messageBoxHook) return;
+        using namespace windows_message_box;
+        enc.bind(*messageBoxHook);
+        enc.push(EBX);
+        const auto pc = enc.label();
+        enc.call(pc);
+        enc.bind(pc);
+        enc.pop(EBX);
+        enc.alu(Sub, EBX, 0x12345678);
+        textFixups.push_back({enc.code.size() - 4, static_cast<uint32_t>(pc)});
+        constexpr int32_t tableSize = static_cast<int32_t>(std::size(iconImports) * 4);
+        enc.alu(Sub, ESP, tableSize);
+        int32_t offset = 0;
+        for (const auto& [library, name] : iconImports) {
+            loadOsImport(library, name, offset);
+            offset += 4;
+        }
+        enc.push(ESP);
+        for (int i = 0; i < 3; ++i) {
+            enc.load(EAX, ESP, tableSize + 20);
+            enc.push(EAX);
+        }
+        const auto body = enc.label();
+        enc.call(body);
+        enc.alu(Add, ESP, tableSize + 16);
+        enc.pop(EBX);
+        enc.bytes({0xc2, 12, 0}); // stdcall: discard the three hook parameters.
+        enc.bind(body);
+        enc.code.insert(enc.code.end(), std::begin(windows_message_box::i686) + i686Icon, std::end(windows_message_box::i686));
     }
 
     void pushAllocationContext() {
@@ -272,8 +322,14 @@ class Codegen {
             unsupported("This type conversion");
         if (expected == ThavaType::FLOAT) floatCast(2);
         if (expected == ThavaType::INT && width != "int64") {
-            if (width == "int16") enc.signExtendWord();
-            enc.signExtend();
+            const auto bits = unsignedWidth(width);
+            if (!bits) {
+                if (width == "int16") enc.signExtendWord();
+                enc.signExtend();
+            } else if (bits < 64) {
+                if (bits < 32) enc.alu(And, EAX, (uint32_t(1) << bits) - 1);
+                enc.alu(Xor, EDX, EDX);
+            }
         }
     }
 
@@ -307,7 +363,8 @@ class Codegen {
 
     void defaultValue(ThavaType type) {
         lastCustomType.clear();
-        if (type == ThavaType::STRING) stringValue("");
+        if (type == ThavaType::DECIMAL) stringValue("0");
+        else if (type == ThavaType::STRING) stringValue("");
         else if (collection(type)) {
             pushAllocationContext();
             callRuntime(runtime::rt_collection_new, 8);
@@ -338,7 +395,8 @@ class Codegen {
         return op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=";
     }
 
-    ThavaType emitBinary(const std::string& op, ThavaType left, ThavaType right) {
+    ThavaType emitBinary(const std::string& op, ThavaType left, ThavaType right,
+                         bool unsignedOperands = false) {
         if (left == ThavaType::UNKNOWN || right == ThavaType::UNKNOWN ||
             ((op == "==" || op == "!=") && collection(left) && collection(right)))
             return emitValueBinary(op, left, right);
@@ -413,7 +471,7 @@ class Codegen {
                 const auto low = enc.label(), no = enc.label();
                 enc.alu(Cmp, ESI, EDX);
                 enc.jump(Equal, low);
-                enc.jump(condition(op, false), yes);
+                enc.jump(condition(op, unsignedOperands), yes);
                 enc.jump(no);
                 enc.bind(low);
                 enc.alu(Cmp, ECX, EAX);
@@ -445,7 +503,7 @@ class Codegen {
             enc.unary(4, ECX); // MUL EDX:EAX = EAX * ECX
             enc.alu(Add, EDX, ESI);
         } else if (op == "/" || op == "//" || op == "%") {
-            enc.call(divideLabel);
+            enc.call(unsignedOperands ? unsignedDivideLabel : divideLabel);
             if (op == "%") {
                 enc.mov(EAX, EDI);
                 enc.mov(EDX, ECX);
@@ -467,8 +525,9 @@ class Codegen {
             enc.jump(Below, small);
             if (rightShift) {
                 enc.mov(EAX, EDX);
-                enc.shift(7, EDX, 31); // SAR
-                enc.shiftCL(7, EAX);
+                if (unsignedOperands) enc.alu(Xor, EDX, EDX);
+                else enc.shift(7, EDX, 31); // SAR
+                enc.shiftCL(unsignedOperands ? 5 : 7, EAX);
             } else {
                 enc.mov(EDX, EAX);
                 enc.alu(Xor, EAX, EAX);
@@ -477,7 +536,7 @@ class Codegen {
             enc.jump(done);
             enc.bind(small);
             enc.shiftPairCL(rightShift, rightShift ? EAX : EDX, rightShift ? EDX : EAX);
-            enc.shiftCL(rightShift ? 7 : 4, rightShift ? EDX : EAX);
+            enc.shiftCL(rightShift ? (unsignedOperands ? 5 : 7) : 4, rightShift ? EDX : EAX);
             enc.bind(done);
         } else {
             unsupported("Integer operator '" + op + "'");
@@ -515,9 +574,9 @@ class Codegen {
         return ThavaType::STRING;
     }
 
-    void readString(const std::string& prompt) {
+    void readString(ASTNode* prompt) {
         readUsed = true;
-        printText(prompt);
+        print(expression(prompt));
         enc.call(readLineLabel);
         enc.alu(Xor, EDX, EDX);
     }
@@ -598,8 +657,8 @@ class Codegen {
         return node->method == "startswith" || node->method == "endswith" ? ThavaType::BOOL : ThavaType::INT;
     }
 
-    void formatScalar(ThavaType type) {
-        if (type == ThavaType::STRING) return;
+    void formatScalar(ThavaType type, bool unsignedValue = false) {
+        if (type == ThavaType::STRING || type == ThavaType::DECIMAL) return;
         if (type == ThavaType::BOOL) {
             const auto isTrue = enc.label(), done = enc.label();
             enc.alu(Cmp, EAX, 0);
@@ -635,7 +694,8 @@ class Codegen {
         if (type != ThavaType::INT && !floating(type)) unsupported("Formatting this type");
         pushAllocationContext();
         saveValue();
-        callRuntime(floating(type) ? runtime::rt_format_float : runtime::rt_format_int, 16);
+        callRuntime(floating(type) ? runtime::rt_format_float :
+                    (unsignedValue ? runtime::rt_format_uint : runtime::rt_format_int), 16);
         enc.alu(Xor, EDX, EDX);
     }
 
@@ -662,6 +722,29 @@ class Codegen {
         }
         storeArgument(offset);
         enc.store(ESP, offset + 8, ECX);
+    }
+
+    void storeListValue(ThavaType type, int32_t offset) {
+        if (type != ThavaType::MULTYPE) {
+            storeTagged(type, offset);
+            return;
+        }
+        const auto sequence = enc.label();
+        const auto done = enc.label();
+        enc.push(EAX);
+        enc.push(EAX);
+        callRuntime(runtime::rt_is_multype_scalar, 4);
+        enc.alu(Cmp, EAX, 0);
+        enc.pop(EAX);
+        enc.jump(Equal, sequence);
+        enc.push(EAX);
+        callRuntime(runtime::rt_multype_singleton, 4);
+        storeTagged(ThavaType::UNKNOWN, offset);
+        enc.jump(done);
+        enc.bind(sequence);
+        enc.alu(Xor, EDX, EDX);
+        storeTagged(type, offset);
+        enc.bind(done);
     }
 
     void requireValue(const char* error) {
@@ -712,12 +795,18 @@ class Codegen {
             integer(index++);
             storeArgument(4);
             const auto element = expression(value.get());
-            storeTagged(element, 12);
+            storeListValue(element, 12);
             callRuntime(runtime::rt_list_insert, 32);
         }
         enc.pop(EAX);
+        if (node->scalarPayload != ThavaType::UNKNOWN) {
+            enc.push(EAX);
+            enc.push(EAX);
+            callRuntime(runtime::rt_mark_multype_scalar, 4);
+            enc.pop(EAX);
+        }
         enc.alu(Xor, EDX, EDX);
-        return type;
+        return node->scalarPayload == ThavaType::UNKNOWN ? type : ThavaType::MULTYPE;
     }
 
     ThavaType dictLiteral(DictNode* node) {
@@ -772,7 +861,7 @@ class Codegen {
         else integer(0x7fffffffffffffffULL);
         if (!dict && keyType != ThavaType::INT && keyType != ThavaType::UNKNOWN) unsupported("A non-integer list index");
         storeTagged(keyType, 4);
-        if (op != "=") {
+        if (op != "=" || (slot.type == ThavaType::MULTYPE && !insert)) {
             // Reuse the staged receiver and key without evaluating either again.
             pushAllocationContext();
             enc.alu(Sub, ESP, 20);
@@ -784,11 +873,11 @@ class Codegen {
             enc.store(ESP, 16, EAX);
             callRuntime(runtime::rt_collection_current, 28);
             requireValue("Invalid collection index or missing key");
-            saveValue();
+            if (op != "=") saveValue();
         }
         auto element = expression(value);
         if (op != "=") element = emitBinary(op.substr(0, op.size() - 1), ThavaType::UNKNOWN, element);
-        storeTagged(element, 16);
+        storeListValue(element, 16);
         enc.imm(EAX, dict ? COLLECTION_DICT_SET : insert ? COLLECTION_INSERT : COLLECTION_SET);
         enc.store(ESP, 28, EAX);
         callRuntime(runtime::rt_collection_write, 40);
@@ -800,10 +889,24 @@ class Codegen {
             ? sub->getElements().front().get() : nullptr;
     }
 
+    void requireSequence(Slot& slot) {
+        if (slot.type != ThavaType::MULTYPE) return;
+        loadValue(slot);
+        enc.push(EAX);
+        callRuntime(runtime::rt_is_multype_scalar, 4);
+        const auto sequence = enc.label();
+        enc.alu(Cmp, EAX, 0);
+        enc.jump(Equal, sequence);
+        LiteralNode message("Cannot mutate a scalar <multype> as a list", ThavaType::STRING);
+        raiseException(&message);
+        enc.bind(sequence);
+    }
+
     ThavaType listMethod(ListMethodNode* node) {
         auto& slot = lookup(node->varName);
         if (slot.type != ThavaType::LIST && slot.type != ThavaType::MULTYPE)
             unsupported("Mutating this collection type");
+        requireSequence(slot);
         const auto& method = node->method;
         if (method == "addval" || method == "assign") {
             const bool insert = method == "addval";
@@ -832,7 +935,7 @@ class Codegen {
                 enc.alu(Sub, ESP, 16);
                 loadValue(slot);
                 enc.store(ESP, 0, EAX);
-                storeTagged(expression(node->args[0].get()), 4);
+                storeListValue(expression(node->args[0].get()), 4);
                 callRuntime(runtime::rt_list_remove_value, 16);
             }
         } else unsupported("List method '" + method + "'");
@@ -921,32 +1024,57 @@ class Codegen {
     }
 
     ThavaType randomCall(RandCallNode* node) {
-        if (randomState == UINT32_MAX) randomState = addSlot();
-        if (node->funcName == "rand" || node->funcName == "randint") {
+        if (node->funcName == "rand" || node->funcName == "randint" || node->funcName == "randsecint") {
             const bool real = node->funcName == "rand";
+            const bool secure = node->funcName == "randsecint";
             const auto type = real ? ThavaType::DOUBLE : ThavaType::INT;
             if (!node->args.empty() && node->args.size() != 2)
                 unsupported("Random bounds other than a pair");
-            enc.alu(Sub, ESP, 20);
+            if (!scalarRandomState) {
+                scalarRandomState = reserveData(16);
+                randomIntEntry = enc.label();
+                randomRealEntry = enc.label();
+                randomSecureEntry = enc.label();
+            }
+            enc.alu(Sub, ESP, 24);
             if (node->args.empty()) {
-                integer(0);
-                storeArgument(0);
-                integer(real ? 0x3ff0000000000000ULL : 10ULL);
+                integer(secure ? uint64_t(INT64_MIN) : 0);
                 storeArgument(8);
+                integer(secure ? uint64_t(INT64_MAX) : (real ? 0x3ff0000000000000ULL : 10ULL));
+                storeArgument(16);
             } else {
                 for (size_t i = 0; i < 2; ++i) {
                     normalize(type, "int64", expression(node->args[i].get()));
-                    storeArgument(int32_t(8 * i));
+                    storeArgument(int32_t(8 + 8 * i));
                 }
             }
-            dataAddress(EAX, randomState);
-            enc.store(ESP, 16, EAX);
-            callRuntime(real ? runtime::rt_randfloat : runtime::rt_randint, 20);
+            if (secure) enc.lea(EAX, ESP, 8);
+            else dataAddress(EAX, *scalarRandomState);
+            enc.store(ESP, 0, EAX);
+            if (windows) loadOsImport("bcrypt.dll", "BCryptGenRandom", 4);
+            else {
+                enc.imm(EAX, 0);
+                enc.store(ESP, 4, EAX);
+            }
+            enc.call(secure ? randomSecureEntry : (real ? randomRealEntry : randomIntEntry));
+            if (secure) {
+                const auto success = enc.label();
+                enc.alu(Cmp, EAX, 0);
+                enc.jump(NotEqual, success);
+                enc.alu(Add, ESP, 24);
+                LiteralNode error("randsecint(): system randomness unavailable", ThavaType::STRING);
+                raiseException(&error);
+                enc.bind(success);
+                enc.load(EAX, ESP, 8);
+                enc.load(EDX, ESP, 12);
+            }
+            enc.alu(Add, ESP, 24);
             return type;
         }
 
         if (node->funcName != "randres" || node->args.size() != 1)
             unsupported("This randres invocation");
+        if (randomState == UINT32_MAX) randomState = addSlot();
         pushAllocationContext();
         enc.alu(Sub, ESP, 24);
         const auto type = expression(node->args[0].get());
@@ -1033,30 +1161,86 @@ class Codegen {
             {"getenv", {OS_ENV, 1, "getenv", true}},
             {"setenv", {OS_SETENV, 2, "_putenv", true}},
             {"system", {OS_SYSTEM, 1, "system", true}},
-            {"showmessagebox", {OS_MESSAGE, 4, "MessageBoxA"}},
+            {"showmessagebox", {OS_MESSAGE, 4, nullptr}},
         };
         auto found = methods.find(node->method);
         if (found == methods.end()) unsupported("OS method '" + node->method + "'");
         const auto& method = found->second;
         const bool defaultDirectory = method.operation == OS_LIST && node->args.empty();
-        if (node->args.size() != method.count && !defaultDirectory)
+        if (node->argumentCount() != method.count && !defaultDirectory)
             unsupported("Arguments to os." + node->method);
-        beginOsCall(method.operation);
-        if (defaultDirectory) {
-            stringValue(".");
+        if (!windows && method.operation == OS_MESSAGE) {
+            expression(node->args[0].get());
+            enc.alu(Sub, ESP, 16);
+            expectString(node->args[1].get());
+            enc.store(ESP, 0, EAX);
+            expectString(node->args[2].get());
             enc.store(ESP, 4, EAX);
+            const auto type = expression(node->args[3].get());
+            const bool string = type == ThavaType::STRING || type == ThavaType::UNKNOWN;
+            if (type == ThavaType::UNKNOWN) normalize(ThavaType::STRING, "", type);
+            else if (!string && type != ThavaType::INT) unsupported("Expected a string or integer button group");
+            enc.store(ESP, string ? 12 : 8, EAX);
+            enc.imm(EAX, 0);
+            enc.store(ESP, string ? 8 : 12, EAX);
+            if (!linuxMessageBoxEntry) linuxMessageBoxEntry = enc.label();
+            enc.call(*linuxMessageBoxEntry);
+            enc.alu(Add, ESP, 16);
+            enc.alu(Xor, EDX, EDX);
+            return ThavaType::INT;
         }
-        for (size_t i = 0; i < node->args.size(); ++i) {
-            expectString(node->args[i].get());
+        const bool dialog = windows && method.operation == OS_MESSAGE;
+        constexpr int32_t apiSize = static_cast<int32_t>((std::size(windows_message_box::mainImports) + 1) * 4);
+        if (dialog) enc.alu(Sub, ESP, apiSize);
+        beginOsCall(method.operation);
+        uint32_t messageOperandFlags = 0;
+        for (size_t i = 0; i < node->argumentCount(); ++i) {
+            auto* argument = node->args[i].get();
+            if (method.operation == OS_MESSAGE && (i == 0 || i == 3)) {
+                const auto type = expression(argument);
+                if (type == ThavaType::INT) {
+                    messageOperandFlags |= i == 0 ? OS_MESSAGE_NUMERIC_ICON : OS_MESSAGE_NUMERIC_BUTTONS;
+                } else if (i == 0 && type == ThavaType::NONE) {
+                    integer(0);
+                    messageOperandFlags |= OS_MESSAGE_NUMERIC_ICON;
+                } else if (type == ThavaType::UNKNOWN) {
+                    normalize(ThavaType::STRING, "", type);
+                } else if (type != ThavaType::STRING) {
+                    unsupported("Expected a string or integer flag for os." + node->method);
+                }
+            } else {
+                expectString(argument);
+            }
             enc.store(ESP, static_cast<int32_t>(4 + 4 * i), EAX);
+        }
+        if (windows && messageOperandFlags) {
+            enc.imm(EAX, method.operation | messageOperandFlags);
+            enc.store(ESP, 0, EAX);
         }
         if (windows && method.operation == OS_LIST) {
             loadOsImport("kernel32.dll", "FindNextFileA", 24);
             loadOsImport("kernel32.dll", "FindClose", 28);
         }
-        const char* library = method.crt ? "msvcrt.dll" :
-                              method.operation == OS_MESSAGE ? "user32.dll" : "kernel32.dll";
-        finishOsCall(library, method.api);
+        if (dialog) {
+            pe.requireCommonControlsV6();
+            int32_t offset = 40;
+            const auto options = node->messageBoxOptions();
+            for (const auto& [library, name] : windows_message_box::mainImports) {
+                loadOsImport(library, name, offset);
+                offset += 4;
+            }
+            if (options & 2) {
+                if (!messageBoxHook) messageBoxHook = enc.label();
+                codeAddress(EAX, *messageBoxHook);
+            } else enc.imm(EAX, 0);
+            enc.store(ESP, offset, EAX);
+            enc.lea(EAX, ESP, 40);
+            enc.store(ESP, 20, EAX);
+            enc.imm(EAX, options);
+            enc.store(ESP, 24, EAX);
+        }
+        finishOsCall(method.crt ? "msvcrt.dll" : "kernel32.dll", method.api);
+        if (dialog) enc.alu(Add, ESP, apiSize);
         return node->getType(nullptr);
     }
 
@@ -1393,12 +1577,192 @@ class Codegen {
         return ThavaType::CUSTOM;
     }
 
+    ThavaType emitKeyPress(KeyPressNode& node) {
+        if (!keyPressEntry) {
+            keyPressEntry = enc.label();
+            keyReadEvent = enc.label();
+            if (windows) pe.addImport("kernel32.dll", "ReadConsoleInputW");
+        }
+        allocatorUsed = true;
+        enc.alu(Sub, ESP, 20);
+        if (node.filter) expression(node.filter.get());
+        else enc.alu(Xor, EAX, EAX);
+        enc.store(ESP, 0, EAX);
+        if (node.prompt) print(expression(node.prompt.get()));
+        enc.push(EBX);
+        enc.pushImm(THAVA_KEY_BUFFER);
+        enc.call(allocateLabel);
+        enc.alu(Add, ESP, 8);
+        enc.store(ESP, 4, EAX);
+        if (windows) {
+            enc.pushImm(-10);
+            callWindows("GetStdHandle");
+            enc.store(ESP, 8, EAX);
+            codeAddress(EAX, keyReadEvent);
+            enc.store(ESP, 12, EAX);
+        }
+        enc.imm(EAX, node.filterKind());
+        enc.store(ESP, 16, EAX);
+        enc.push(ESP);
+        enc.call(*keyPressEntry);
+        enc.alu(Add, ESP, 4);
+        enc.load(EDX, ESP, 4);
+        enc.alu(Add, ESP, 20);
+
+        const auto success = enc.label();
+        enc.alu(Cmp, EAX, 0);
+        enc.jump(Equal, success);
+        for (size_t i = 1; i < std::size(keyPressErrors); ++i) {
+            const auto next = enc.label();
+            enc.alu(Cmp, EAX, static_cast<uint32_t>(i));
+            enc.jump(NotEqual, next);
+            LiteralNode message(keyPressErrors[i], ThavaType::STRING);
+            raiseException(&message);
+            enc.bind(next);
+        }
+        enc.bind(success);
+        enc.mov(EAX, EDX);
+        enc.alu(Xor, EDX, EDX);
+        return ThavaType::STRING;
+    }
+
+    ThavaType emitDecimalOperation(int op, ASTNode* left, ASTNode* right = nullptr) {
+        if (!decimalEntry) decimalEntry = enc.label();
+        const bool comparison = decimalComparison(op);
+        enc.alu(Sub, ESP, 12);
+        expression(left);
+        enc.store(ESP, 0, EAX);
+        if (right) {
+            expression(right);
+            enc.store(ESP, 4, EAX);
+        }
+        if (!comparison) {
+            allocatorUsed = true;
+            enc.push(EBX);
+            enc.pushImm(THAVA_DECIMAL_BUFFER);
+            enc.call(allocateLabel);
+            enc.alu(Add, ESP, 8);
+            enc.store(ESP, 8, EAX);
+        }
+
+        enc.load(ECX, ESP, 0);
+        if (right) enc.load(EDX, ESP, 4);
+        else enc.alu(Xor, EDX, EDX);
+        if (comparison) enc.pushImm(0);
+        else {
+            enc.load(EAX, ESP, 8);
+            enc.push(EAX);
+        }
+        enc.push(EDX);
+        enc.push(ECX);
+        enc.pushImm(op);
+        enc.call(*decimalEntry);
+        enc.alu(Add, ESP, 16);
+
+        const auto done = enc.label();
+        enc.alu(Cmp, EAX, 0);
+        enc.jump(Equal, done);
+        if (comparison) {
+            enc.alu(Cmp, EAX, 1);
+            enc.jump(Equal, done);
+        }
+        for (const auto& error : decimalErrors) {
+            const auto next = enc.label();
+            enc.alu(Cmp, EAX, error.first);
+            enc.jump(NotEqual, next);
+            enc.alu(Add, ESP, 12);
+            LiteralNode message(error.second, ThavaType::STRING);
+            raiseException(&message);
+            enc.bind(next);
+        }
+        enc.bind(done);
+        if (!comparison) enc.load(EAX, ESP, 8);
+        enc.alu(Add, ESP, 12);
+        enc.alu(Xor, EDX, EDX);
+        return comparison ? ThavaType::BOOL : ThavaType::DECIMAL;
+    }
+
+    ThavaType emitUnionAccess(ASTNode* value, ThavaType member, bool test, const UnionTypes* names = nullptr) {
+        expression(value);
+        const auto invalid = enc.label();
+        const auto done = enc.label();
+        enc.alu(Cmp, EAX, 0);
+        enc.jump(Equal, invalid);
+        enc.load(ECX, EAX, 0);
+        enc.alu(Cmp, ECX, 2);
+        enc.jump(NotEqual, invalid);
+        enc.load(EAX, EAX, 8); // Collection::entries
+        enc.load(ECX, EAX, 12); // first Entry::value.bits
+        if (names) {
+            for (auto type : *names) {
+                const auto next = enc.label();
+                enc.alu(Cmp, ECX, static_cast<unsigned>(type));
+                enc.jump(NotEqual, next);
+                stringValue("<" + typeToString(type) + ">");
+                enc.jump(done);
+                enc.bind(next);
+            }
+            enc.bind(invalid);
+            stringValue("<unknown>");
+            enc.bind(done);
+            return ThavaType::STRING;
+        }
+        enc.alu(Cmp, ECX, static_cast<unsigned>(member));
+        enc.jump(NotEqual, invalid);
+        if (!test) {
+            enc.alu(Add, EAX, 36); // second Entry::value
+            enc.jump(done);
+            enc.bind(invalid);
+            LiteralNode error("Union member changed before use", ThavaType::STRING);
+            raiseException(&error);
+            enc.bind(done);
+            normalize(member, "int64", ThavaType::UNKNOWN);
+            return member;
+        }
+        integer(1);
+        enc.jump(done);
+        enc.bind(invalid);
+        integer(0);
+        enc.bind(done);
+        return ThavaType::BOOL;
+    }
+
     ThavaType expression(ASTNode* node) {
+        if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
+            const bool names = test->tested == ThavaType::UNKNOWN;
+            if (!test->members.empty())
+                return emitUnionAccess(test->base.get(), test->tested, true, names ? &test->members : nullptr);
+            expression(test->base.get());
+            LiteralNode result(names ? test->staticName : (test->staticName == test->testedName ? "true" : "false"),
+                               names ? ThavaType::STRING : ThavaType::BOOL);
+            return expression(&result);
+        }
+        if (auto* var = dynamic_cast<VarNode*>(node); var && var->narrowedType != ThavaType::UNKNOWN) {
+            VarNode storage(var->getName());
+            return emitUnionAccess(&storage, var->narrowedType, false);
+        }
+
+        diag::Scope location(node ? node->span : SourceSpan{});
+        if (auto literal = dynamic_cast<DecimalParseNode*>(node))
+            return emitDecimalOperation(THAVA_DECIMAL_PARSE, literal->text.get());
+        if (auto minus = dynamic_cast<UnaryMinusNode*>(node); minus && minus->decimalArithmetic)
+            return emitDecimalOperation(THAVA_DECIMAL_NEGATE, minus->expr.get());
+        if (auto binary = dynamic_cast<BinaryOpNode*>(node); binary && binary->decimalOp >= 0)
+            return emitDecimalOperation(binary->decimalOp, binary->left.get(), binary->right.get());
+        if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(node)) {
+            formatScalar(expression(interpolation->parts.front().get()), interpolation->parts.front()->unsignedBits != 0);
+            for (size_t i = 1; i < interpolation->parts.size(); ++i) {
+                saveValue();
+                formatScalar(expression(interpolation->parts[i].get()), interpolation->parts[i]->unsignedBits != 0);
+                emitBinary("+", ThavaType::STRING, ThavaType::STRING);
+            }
+            return ThavaType::STRING;
+        }
         if (auto lit = dynamic_cast<LiteralNode*>(node)) {
             const auto type = lit->getLitType();
             const auto value = lit->getVal();
             if (type == ThavaType::STRING) stringValue(value);
-            else if (type == ThavaType::INT) integer(std::stoll(value));
+            else if (type == ThavaType::INT) integer(lit->unsignedBits ? std::stoull(value) : uint64_t(std::stoll(value)));
             else if (type == ThavaType::BOOL) integer(value == "true");
             else if (type == ThavaType::NONE) integer(0);
             else if (floating(type)) {
@@ -1512,21 +1876,22 @@ class Codegen {
             }
             saveValue();
             const auto right = expression(op->right.get());
-            return emitBinary(op->op, left, right);
+            return emitBinary(op->op, left, right, op->unsignedOperands);
         }
+        if (auto press = dynamic_cast<KeyPressNode*>(node)) return emitKeyPress(*press);
         if (auto input = dynamic_cast<InputNode*>(node)) {
-            readString(input->prompt);
+            readString(input->prompt.get());
             parseScalar(input->inputType);
             return input->inputType;
         }
         if (auto input = dynamic_cast<InputCaseNode*>(node)) {
-            readString(input->prompt);
+            readString(input->prompt.get());
             convertCase(input->mode);
             return ThavaType::STRING;
         }
         if (auto cast = dynamic_cast<CastNode*>(node)) {
             const auto type = expression(cast->expr.get());
-            if (cast->targetType == ThavaType::STRING) formatScalar(type);
+            if (cast->targetType == ThavaType::STRING) formatScalar(type, cast->expr->unsignedBits != 0);
             else if (type == ThavaType::STRING && (cast->targetType == ThavaType::INT || floating(cast->targetType))) {
                 parseScalar(cast->targetType);
                 if (cast->targetType == ThavaType::INT)
@@ -1539,6 +1904,26 @@ class Codegen {
         if (auto index = dynamic_cast<IndexNode*>(node)) {
             const auto type = expression(index->base.get());
             if (type == ThavaType::STRING) return substring(nullptr, index->indexExpr.get(), nullptr, true);
+            if (index->singletonType != ThavaType::UNKNOWN) {
+                enc.push(EAX);
+                callRuntime(runtime::rt_multype_singleton, 4);
+                requireValue("Expected exactly one <multype> element");
+
+                const auto valueType = index->singletonType;
+                const auto valid = enc.label();
+                enc.load(ECX, EAX, 8);
+                enc.alu(Cmp, ECX, valueKind(valueType));
+                enc.jump(Equal, valid);
+                if (floating(valueType) || valueType == ThavaType::INT) {
+                    enc.alu(Cmp, ECX, valueType == ThavaType::INT ? VALUE_REAL : VALUE_INT);
+                    enc.jump(Equal, valid);
+                }
+                LiteralNode typeError("Incompatible <multype> element type", ThavaType::STRING);
+                raiseException(&typeError);
+                enc.bind(valid);
+                normalize(valueType, "int64", ThavaType::UNKNOWN);
+                return valueType;
+            }
             if (collection(type) || type == ThavaType::UNKNOWN) return collectionGet(type, index->indexExpr.get());
             unsupported("Indexing this type");
         }
@@ -1554,6 +1939,18 @@ class Codegen {
         if (auto len = dynamic_cast<LenNode*>(node)) {
             const auto type = expression(len->arg.get());
             if (type != ThavaType::STRING && type != ThavaType::UNKNOWN && !collection(type)) unsupported("Length of this type");
+            if (type == ThavaType::MULTYPE) {
+                const auto sequence = enc.label();
+                enc.push(EAX);
+                enc.push(EAX);
+                callRuntime(runtime::rt_is_multype_scalar, 4);
+                enc.alu(Cmp, EAX, 0);
+                enc.pop(EAX);
+                enc.jump(Equal, sequence);
+                LiteralNode error("Cannot take the length of a scalar <multype>", ThavaType::STRING);
+                raiseException(&error);
+                enc.bind(sequence);
+            }
             enc.push(EAX);
             callRuntime(type == ThavaType::STRING ? runtime::rt_len : type == ThavaType::UNKNOWN ?
                         runtime::rt_value_len : runtime::rt_collection_len, 4);
@@ -1577,10 +1974,10 @@ class Codegen {
         unsupported("This expression");
     }
 
-    void print(ThavaType type) {
-        if (type == ThavaType::INT) enc.call(printIntLabel);
+    void print(ThavaType type, bool unsignedValue = false) {
+        if (type == ThavaType::INT && !unsignedValue) enc.call(printIntLabel);
         else {
-            formatScalar(type);
+            formatScalar(type, unsignedValue);
             enc.call(printStringLabel);
         }
     }
@@ -1592,24 +1989,14 @@ class Codegen {
         }
     }
 
-    void printLine(ASTNode* node) {
-        if (auto literal = dynamic_cast<LiteralNode*>(node); literal && literal->getLitType() == ThavaType::STRING) {
-            const auto text = literal->getVal();
-            size_t cursor = 0;
-            while (cursor < text.size()) {
-                const auto open = text.find("@{", cursor);
-                const auto close = open == std::string::npos ? open : text.find('}', open + 2);
-                if (close == std::string::npos) {
-                    printText(text.substr(cursor));
-                    break;
-                }
-                printText(text.substr(cursor, open - cursor));
-                auto snippet = parseThavaExpression(text.substr(open + 2, close - open - 2));
-                print(expression(snippet.get()));
-                cursor = close + 1;
-            }
-        } else print(expression(node));
-        printText("\n");
+    void printLine(ASTNode* node, ASTNode* ending) {
+        if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(node)) {
+            for (const auto& part : interpolation->parts) print(expression(part.get()), part->unsignedBits != 0);
+        } else {
+            print(expression(node), node->unsignedBits != 0);
+        }
+        if (ending) print(expression(ending));
+        else printText("\n");
     }
 
     void requireBoolean(ThavaType type) {
@@ -1946,7 +2333,19 @@ class Codegen {
     }
 
     void statement(ASTNode* node) {
-        if (auto decl = dynamic_cast<VarDeclNode*>(node)) {
+        if (dynamic_cast<SkipNode*>(node)) return;
+        diag::Scope location(node ? node->span : SourceSpan{});
+        if (auto termination = dynamic_cast<ExitNode*>(node)) {
+            if (termination->status) expression(termination->status.get());
+            else enc.alu(Xor, EAX, EAX);
+            const auto finish = enc.label();
+            enc.alu(Cmp, EAX, 0);
+            enc.jump(NotEqual, finish);
+            printText("\n[Thava Native] Build and run successful!\n");
+            enc.alu(Xor, EAX, EAX);
+            enc.bind(finish);
+            exitProcessWithStatus();
+        } else if (auto decl = dynamic_cast<VarDeclNode*>(node)) {
             auto& slot = lookup(decl->varName);
             if (decl->initExpr) storeValue(slot, expression(decl->initExpr.get()));
             else if (slot.type == ThavaType::CUSTOM && structs.count(slot.width))
@@ -1990,7 +2389,9 @@ class Codegen {
         } else if (auto defer = dynamic_cast<DeferNode*>(node)) {
             registerDefer(defer);
         } else if (auto index = dynamic_cast<IndexAssignNode*>(node)) {
-            mutateCollection(lookup(index->varName), index->indexExpr.get(), index->valExpr.get(), false, index->op);
+            auto& slot = lookup(index->varName);
+            requireSequence(slot);
+            mutateCollection(slot, index->indexExpr.get(), index->valExpr.get(), false, index->op);
         } else if (auto body = dynamic_cast<BlockNode*>(node)) {
             for (const auto& child : body->statements) statement(child.get());
         } else if (auto branch = dynamic_cast<IfNode*>(node)) {
@@ -2017,8 +2418,33 @@ class Codegen {
             if (loops.empty()) unsupported("Loop control outside a loop");
             leaveScopes(loops.back().scopes);
             enc.jump(dynamic_cast<BreakNode*>(node) ? loops.back().end : loops.back().next);
+        } else if (dynamic_cast<ConsClearNode*>(node)) {
+            if (windows) {
+                pe.addImport("kernel32.dll", "GetConsoleMode");
+                pe.addImport("kernel32.dll", "SetConsoleMode");
+                const auto write = enc.label();
+                enc.alu(Sub, ESP, 8);
+                enc.pushImm(-11);
+                callWindows("GetStdHandle");
+                enc.store(ESP, 0, EAX);
+                enc.lea(ECX, ESP, 4);
+                enc.push(ECX);
+                enc.push(EAX);
+                callWindows("GetConsoleMode");
+                enc.alu(Cmp, EAX, 0);
+                enc.jump(Equal, write);
+                enc.load(ECX, ESP, 4);
+                enc.alu(Or, ECX, 5); // Processed output and virtual terminal processing.
+                enc.load(EAX, ESP, 0);
+                enc.push(ECX);
+                enc.push(EAX);
+                callWindows("SetConsoleMode");
+                enc.bind(write);
+                enc.alu(Add, ESP, 8);
+            }
+            printText("\x1b[2J\x1b[H");
         } else if (auto out = dynamic_cast<ConsOutNode*>(node)) {
-            printLine(out->getExpr());
+            printLine(out->getExpr(), out->getEnding());
         } else if (auto ret = dynamic_cast<ReturnNode*>(node)) {
             if (inDefer) unsupported("Returning from a deferred action");
             if (!currentFunction) unsupported("Return outside a function");
@@ -2190,7 +2616,7 @@ class Codegen {
     }
 
     void registerClass(const ClassDeclNode& decl) {
-        ClassLayout layout{{enc.label(), 8, reserveData(28)}, &decl};
+        ClassLayout layout{{enc.label(), 8, reserveData(28), {}, {}}, &decl, {}, {}};
         layout.schema = "class:" + decl.className;
         if (!decl.baseClassName.empty()) {
             const auto& base = classLayout(decl.baseClassName);
@@ -2213,7 +2639,7 @@ class Codegen {
     }
 
     void registerStruct(const StructDeclNode& decl) {
-        StructLayout layout{{enc.label(), 8, reserveData(28)}, &decl};
+        StructLayout layout{{enc.label(), 8, reserveData(28), {}, {}}, &decl};
         layout.schema = "struct:" + decl.structName;
         for (const auto& field : decl.fields) {
             if (layout.fields.count(field.name)) unsupported("Duplicate struct field '" + field.name + "'");
@@ -2338,11 +2764,16 @@ class Codegen {
     }
 
     void exitProcess(uint32_t status) {
+        enc.imm(EAX, status);
+        exitProcessWithStatus();
+    }
+
+    void exitProcessWithStatus() {
         if (windows) {
-            enc.pushImm(status);
+            enc.push(EAX);
             callWindows("ExitProcess");
         } else {
-            enc.imm(EBX, status);
+            enc.mov(EBX, EAX);
             enc.imm(EAX, 1); // sys_exit
             enc.syscall();
         }
@@ -2458,10 +2889,10 @@ class Codegen {
         enc.ret();
     }
 
-    void emitDivision() {
-        // Signed division via unsigned restoring division. Inputs ESI:ECX and
+    void emitDivision(bool unsignedOperands) {
+        // Restoring division with optional sign handling. Inputs ESI:ECX and
         // EDX:EAX. Return quotient EDX:EAX and remainder ECX:EDI.
-        enc.bind(divideLabel);
+        enc.bind(unsignedOperands ? unsignedDivideLabel : divideLabel);
         const auto lhsReady = enc.label(), rhsReady = enc.label(), nonzero = enc.label();
         const auto step = enc.label(), subtract = enc.label(), advance = enc.label();
         const auto quotientReady = enc.label(), remainderReady = enc.label();
@@ -2474,14 +2905,16 @@ class Codegen {
         enc.mov(EDI, EAX);
         enc.mov(EAX, ECX);
         enc.mov(ECX, EDX);
-        enc.alu(Cmp, ESI, 0);
-        enc.jump(GreaterEqual, lhsReady);
-        negate(EAX, ESI);
-        enc.bind(lhsReady);
-        enc.alu(Cmp, ECX, 0);
-        enc.jump(GreaterEqual, rhsReady);
-        negate(EDI, ECX);
-        enc.bind(rhsReady);
+        if (!unsignedOperands) {
+            enc.alu(Cmp, ESI, 0);
+            enc.jump(GreaterEqual, lhsReady);
+            negate(EAX, ESI);
+            enc.bind(lhsReady);
+            enc.alu(Cmp, ECX, 0);
+            enc.jump(GreaterEqual, rhsReady);
+            negate(EDI, ECX);
+            enc.bind(rhsReady);
+        }
         enc.mov(EDX, EDI);
         enc.alu(Or, EDX, ECX);
         enc.jump(NotEqual, nonzero);
@@ -2509,16 +2942,18 @@ class Codegen {
         enc.mov(EDI, EBX);
         enc.mov(ECX, EDX);
         enc.mov(EDX, ESI);
-        enc.load(ESI, EBP, -8);
-        enc.alu(Cmp, ESI, 0);
-        enc.jump(GreaterEqual, remainderReady);
-        negate(EDI, ECX);
-        enc.bind(remainderReady);
-        enc.load(EBX, EBP, -12);
-        enc.alu(Xor, ESI, EBX);
-        enc.jump(NotSign, quotientReady);
-        negate(EAX, EDX);
-        enc.bind(quotientReady);
+        if (!unsignedOperands) {
+            enc.load(ESI, EBP, -8);
+            enc.alu(Cmp, ESI, 0);
+            enc.jump(GreaterEqual, remainderReady);
+            negate(EDI, ECX);
+            enc.bind(remainderReady);
+            enc.load(EBX, EBP, -12);
+            enc.alu(Xor, ESI, EBX);
+            enc.jump(NotSign, quotientReady);
+            negate(EAX, EDX);
+            enc.bind(quotientReady);
+        }
         enc.load(EBX, EBP, -4);
         enc.leave();
         enc.ret();
@@ -2985,8 +3420,8 @@ class Codegen {
         for (const auto& [name, import] : imports) {
             const auto slot = moduleSlots.at(import.info->libPath);
             if (windows) {
-                windowsExport(slot, name);
-                requireValue(("Cannot resolve library function '" + name + "'").c_str());
+                windowsExport(slot, import.info->name);
+                requireValue(("Cannot resolve library function '" + import.info->name + "'").c_str());
             } else {
                 dataAddress(ECX, slot);
                 enc.load(EAX, ECX);
@@ -3234,7 +3669,8 @@ public:
             for (const auto& method : entry.second.methods) emitFunction(method.second);
         }
         emitOutput();
-        emitDivision();
+        emitDivision(false);
+        emitDivision(true);
         emitUnwind();
         emitInput();
         emitFileCallbacks();
@@ -3254,6 +3690,57 @@ public:
             for (const auto& [offset, label] : runtimeCalls) enc.bindAt(label, base + offset);
             enc.code.insert(enc.code.end(), std::begin(runtime::code), std::end(runtime::code));
         }
+        if (keyPressEntry) {
+            if (windows) {
+                enc.bind(keyReadEvent);
+                // The freestanding C caller can use EBX for its own GOT.
+                enc.push(EBX);
+                const auto pc = enc.label();
+                enc.call(pc);
+                enc.bind(pc);
+                enc.pop(EBX);
+                enc.alu(Sub, EBX, 0x12345678);
+                textFixups.push_back({enc.code.size() - 4, static_cast<uint32_t>(pc)});
+                for (int i = 0; i < 4; ++i) {
+                    enc.load(EAX, ESP, 20);
+                    enc.push(EAX);
+                }
+                callWindows("ReadConsoleInputW");
+                enc.pop(EBX);
+                enc.ret();
+            }
+            constexpr size_t alignment = 16;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const bool windowsKeys = windows;
+            const auto* first = windowsKeys ? key_press_runtime::i686Windows : key_press_runtime::i686Linux;
+            const auto size = windowsKeys ? sizeof(key_press_runtime::i686Windows) : sizeof(key_press_runtime::i686Linux);
+            const auto offset = windowsKeys ? key_press_runtime::i686WindowsEntry : key_press_runtime::i686LinuxEntry;
+            enc.bindAt(*keyPressEntry, enc.code.size() + offset);
+            enc.code.insert(enc.code.end(), first, first + size);
+        }
+        if (decimalEntry) {
+            constexpr size_t alignment = 16;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(decimal_runtime::i686);
+            const auto last = std::end(decimal_runtime::i686);
+            enc.bindAt(*decimalEntry, enc.code.size() + decimal_runtime::i686Entry);
+            enc.code.insert(enc.code.end(), first, last);
+        }
+        if (linuxMessageBoxEntry) {
+            using namespace linux_message_box;
+            enc.code.resize((enc.code.size() + 15) & ~size_t{15});
+            enc.bindAt(*linuxMessageBoxEntry, enc.code.size() + i686Entry);
+            enc.code.insert(enc.code.end(), std::begin(linux_message_box::i686), std::end(linux_message_box::i686));
+        }
+        if (scalarRandomState) {
+            using namespace random_runtime;
+            const auto base = enc.code.size();
+            enc.bindAt(randomIntEntry, base + i686_int);
+            enc.bindAt(randomRealEntry, base + i686_real);
+            enc.bindAt(randomSecureEntry, base + i686_secure);
+            enc.code.insert(enc.code.end(), std::begin(random_runtime::i686), std::end(random_runtime::i686));
+        }
+        emitMessageBoxHook();
         for (const auto& fixup : textFixups)
             enc.patch(fixup.at, ElfI686Emitter::textRva + static_cast<uint32_t>(enc.offset(fixup.offset)));
         if (!enc.resolveBranches()) throw std::runtime_error("Unresolved native i686 branch.");
@@ -3264,7 +3751,9 @@ public:
             dataRva = pe.getRdataRva();
         }
         if (g_isLibraryMode) {
-            addString(metadata + "data:" + std::to_string(dataRva) + "\ninit:0\n__THAVA_METADATA_END__\n");
+            auto complete = metadata + "data:" + std::to_string(dataRva) + "\ninit:0\n__THAVA_METADATA_END__\n";
+            if (g_externalLibraryMetadata) g_libraryMetadata = std::move(complete);
+            else addString(complete);
         }
         if (windows) pe.layoutRdata();
         for (const auto& fixup : dataFixups) enc.patch(fixup.at, dataRva + fixup.offset);

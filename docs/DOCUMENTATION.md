@@ -22,6 +22,7 @@ Welcome to the official language specification and technical documentation for *
    - [String Manipulation & Interpolation](#string-manipulation--interpolation)
 5. [Statements & Control Flow](#5-statements--control-flow)
    - [Variable Declarations & Assignments](#variable-declarations--assignments)
+   - [Constants](#constants)
    - [Global Variables](#global-variables)
    - [Branching (`if`, `elif`, `else`)](#branching-if-elif-else)
    - [Loops (`for`, `range`, `while`)](#loops-for-range-while)
@@ -60,9 +61,10 @@ Welcome to the official language specification and technical documentation for *
     - [Compiler Invocation & Flags](#compiler-invocation--flags)
     - [Optimization Levels (`-O0` to `-O3`)](#optimization-levels--o0-to--o3)
     - [Embedded Binary Metadata Format](#embedded-binary-metadata-format)
-13. [Target Platforms & ARM64 Roadmap](#13-target-platforms--arm64-roadmap)
-    - [Current Supported Platforms](#current-supported-platforms)
-    - [AArch64 / ARM64 Backend Architecture & Next Steps](#aarch64--arm64-backend-architecture--next-steps)
+13. [Target Platforms & ARM64 Architecture](#13-target-platforms--arm64-architecture)
+    - [Supported Target Platforms](#supported-target-platforms)
+    - [32-bit x86 (i686)](#32-bit-x86-i686)
+    - [AArch64 / ARM64 Backend Architecture](#aarch64--arm64-backend-architecture)
 
 ---
 
@@ -72,7 +74,7 @@ Welcome to the official language specification and technical documentation for *
 
 ### Core Architectural Pillars
 1. **Self-Contained Direct Code Generation:**
-   `thavac` possesses an integrated x86-64 machine code assembler and file format emitter. It generates standalone Windows PE32+ (`.exe`, `.thdl`) and Linux ELF64 binaries directly to disk with **zero toolchain dependencies** (no external linker, assembler, or C runtime library required).
+   `thavac` emits machine code for x86-64, ARM64, and i686 directly to Windows PE32/PE32+ or Linux ELF32/ELF64. Native builds require no external linker or assembler. Windows targets use system DLLs, while standalone Linux targets call the kernel directly.
 2. **Dual-Backend Resilience:**
    While the direct native backend produces zero-dependency machine code with microsecond build times, Thava also features a transpiler targeting standard C++17. This fallback automatically activates when interfacing with native C++ headers via `@cattach`.
 3. **Determinism and Zero-Cost Abstractions:**
@@ -101,24 +103,74 @@ Identifiers start with an ASCII letter or underscore (`[a-zA-Z_]`) followed by a
 
 ## 3. Type System
 
-Thava employs explicit, static typing with a clean angle-bracket syntax `<type>` that clearly differentiates type annotations from variable identifiers.
+Thava uses angle brackets for type annotations. Write `<type> name = value` for a variable or `<type> const name = value` for a [read-only variable](#constants).
 
 ### Primitive Types
-| Type | Keyword | Size | Description |
+| Type | Keyword | Alias | Description |
 | :--- | :--- | :--- | :--- |
-| **Integer** | `<int>` | 64-bit | Signed two's-complement integer (`long long`). |
-| **Float** | `<fl>` | 32-bit | Single-precision IEEE 754 floating-point. |
-| **Double** | `<dbl>` | 64-bit | Double-precision IEEE 754 floating-point. |
-| **Boolean** | `<bl>` | 8-bit / 1-bit | Logical truth value (`true` or `false`). |
-| **String** | `<str>` | Dynamic | Heap-allocated UTF-8 character string. |
+| Signed 16-bit integer | `<int16>` | | Range −32,768 to 32,767. |
+| Signed 32-bit integer | `<int>` | | Range −2,147,483,648 to 2,147,483,647. |
+| Signed 64-bit integer | `<int64>` | | Range −9,223,372,036,854,775,808 to 9,223,372,036,854,775,807. |
+| Unsigned 8-bit integer | `<uint8>` | | Range 0 to 255. |
+| Unsigned 16-bit integer | `<uint16>` | | Range 0 to 65,535. |
+| Unsigned 32-bit integer | `<uint32>` | | Range 0 to 4,294,967,295. |
+| Unsigned 64-bit integer | `<uint64>` | | Range 0 to 18,446,744,073,709,551,615. |
+| Float | `<fl>` | `<float>` | Single-precision type. See the precision note below. |
+| Double | `<dbl>` | `<double>` | Double-precision floating-point. |
+| Decimal | `<flr>` | | Base-10 decimal with up to 128 digits. |
+| Boolean | `<bl>` | `<bool>` | `true` or `false`. |
+| String | `<str>` | `<string>` | UTF-8 text. See [String Manipulation](#string-manipulation-str) for indexing and lengths. |
+
+Integer widths apply to declared values. Use `<int64>` to keep a value such as `5000000000` or a 64-bit native handle.
+
+Unsigned declarations and casts keep the low bits of the destination width. An operation on integer operands with an unsigned operand uses 64-bit unsigned arithmetic, including comparisons, division, and right shift. A signed operand is converted modulo 2⁶⁴ in these expressions. A decimal or hexadecimal literal between `INT64_MAX + 1` and `UINT64_MAX` is unsigned.
+The unsigned width is preserved for scalar declarations, casts, and statically typed function arguments and returns. Dynamic collection and union payloads still use the existing integer representation. Unsigned casts currently take an integer operand.
+
+```thava
+<uint8> byte = 255
+byte += 1
+<uint64> maximum = 0xFFFFFFFFFFFFFFFF
+cons.out("@{byte} @{maximum / 3}")
+```
+
+Integer literals can use hexadecimal notation with `0x` or `0X`. They follow the same signed width rules as decimal literals. Use a leading minus for negative values.
+
+```thava
+<int16> offset = -0x78
+<int> count = 0x1F4
+<int64> const limit = 0X12A05F200
+<float> ratio = 2.4
+<double> exact = 12
+```
+
+Values stored in `<fl>` variables and passed through `<fl>` parameters and returns round to single precision. Intermediate expression evaluation can still differ across backends.
+
+Decimal literals such as `1000000.25` start as `<dbl>`. When formatting finite real values with absolute magnitudes from `1000000` to below `1000000000000`, `cons.out` and string interpolation display ordinary decimal notation and trim trailing fractional zeros. For example, `1000000.0` displays as `1000000` and `-12345678.125` keeps its fraction.
+
+### High-precision decimal (`<flr>`)
+
+A decimal literal used in an `<flr>` expression retains its base-10 digits. Integers can participate directly. Use `<flr>(text)` to parse a string in decimal notation, with an optional sign, or read a decimal directly with `key.input(<flr>, "Amount: ")`. A previously computed `<fl>` or `<dbl>` value cannot be promoted implicitly.
+
+```thava
+<flr> exact = 0.1 + 0.2
+<flr> balance = <flr>("12345678901234567890.00000000000000000001")
+<flr> third = 1 / 3
+cons.out("@{exact} @{exact == 0.3}") # 0.3 true
+cons.out(balance * 2)             # 24691357802469135780.00000000000000000002
+cons.out(third)                   # 0.33333333333333333333333333333333
+```
+
+Addition, subtraction, multiplication, and comparison are exact within the 128-digit capacity. Division truncates toward zero after 32 fractional digits. A result exceeding the capacity, division by zero, or invalid decimal text raises `RuntimeError`. Printing, interpolation, and `<str>(value)` use ordinary decimal notation and trim trailing fractional zeros.
 
 ### Collection Types
-| Type | Keyword | Description |
-| :--- | :--- | :--- |
-| **List** | `<lst>` | Dynamic array of heterogeneous `ThavaValue` elements (`[1, "two", 3.0]`). |
-| **Tuple** | `<tple>` | Fixed-size immutable sequence (`(10, 20, "label")`). |
-| **Dictionary** | `<dict>` | Associative key-value map (`{"id": 101, "role": "admin"}`). |
-| **Multi-Type** | `<multype>` | Generic variant container holding any supported primitive or collection. |
+| Type | Keyword | Alias | Literal example |
+| :--- | :--- | :--- | :--- |
+| List | `<lst>` | `<list>` | `[1, "two", 3.0]` |
+| Tuple | `<tple>` | `<tuple>` | `{10, 20, "label"}` |
+| Dictionary | `<dict>` | `<map>` | `{"id": 101, "role": "admin"}` |
+| Dynamic value | `<multype>` | | A tagged scalar or collection, such as `1` or `[1, "two"]`. |
+
+Lists and tuples are ordered and indexed from zero. Use a list for portable element updates because tuple mutation depends on the backend. `{}` creates an empty dictionary. Declare a mixed collection as `<multype>` when creating it so native targets keep a type tag on every element.
 
 ### First-Class Function Type (`<func>`)
 Thava treats functions as first-class citizens without the cryptic syntax of C function pointers. The `<func>` type (aliases: `<fn>`, `<callback>`) stores references to functions with arbitrary signatures:
@@ -135,26 +187,58 @@ Thava treats functions as first-class citizens without the cryptic syntax of C f
 ```
 
 ### Special Types
-* `<void>`: Indicates that a function returns no value.
-* `none`: Represents the absence of a value (`ThavaNoneType`). Equivalent to `None` in Python or `nullptr`.
+* `<void>` indicates that a function returns no value.
+* `none` is a literal for an absent value. Examples include a missing dictionary value and an empty callback. Whether it can initialize a typed variable depends on that type and backend.
+* A class or struct name can appear as a type annotation, such as `<Point>`. See [Classes & Single Inheritance](#classes--single-inheritance) and [Native Structs](#native-structs).
 
 ### Type Casting
-Thava provides explicit type casting using either `<target_type>(expr)` or `<target_type> expr`:
+Use `<target_type>(expr)` to cast a whole expression or `<target_type> value` to cast one operand. Numeric types can also convert when initializing a variable or passing an argument. Converting a finite, in-range floating-point value to an integer drops the fractional part toward zero.
+
 ```thava
 <dbl> precise = 9.99
 <int> truncated = <int>(precise) # 9
+<int> negative = <int>(-9.75) # -9
 
 <int> number = 42
 <str> as_string = <str>(number) # "42"
 ```
 
-Casting a `<dbl>` to `<str>` renders up to six decimal places with trailing zeros (and a bare trailing dot) removed — `0.333333`, `7`, `99.99`, `-3.25`, `1234.5678`, `123456.789` — identically on all three backends. Integer magnitudes print their full digits with no fraction, including values past `int64` range (`1e18`, `1e19`, `1e20` all match byte for byte on every backend):
+Casting a `<dbl>` to `<str>` formats the numeric value as text. The examples below show rounding and the removal of trailing zeros.
+
 ```thava
 cons.out(<str>(1.0 / 3.0))   # 0.333333
 cons.out(<str>(2.0 * 3.5))   # 7
 ```
 
 ---
+
+### Union types
+
+Declare a variable or function return with a fixed set of types, separated by semicolons. The supported members are `<int>`, `<fl>`, `<dbl>`, `<flr>`, `<bl>`, `<str>`, and `<tple>`.
+
+```thava
+{<dbl>; <str>} func division(<dbl> a, <dbl> b) {
+    if b == 0 {
+        return "Division by zero!"
+    }
+    return a / b
+}
+
+{<dbl>; <str>} result = division(21, 3)
+if type(result) is <dbl> {
+    cons.out(result * 2.0)
+} else {
+    cons.out(result)
+}
+```
+
+The type test examines the stored member. Within the matching branch, expressions may use the variable as that scalar type. In the other branch of a two-member union, expressions may use it as the remaining type. After the conditional, use another type test to access the value. An assignment is checked against the declared members. Exact matches win. A fractional value can convert to `<fl>` when the union omits `<dbl>` but includes `<fl>`. An assignment from another union requires all of its possible members to fit. This syntax is available for variables and ordinary function returns.
+
+String interpolation such as `"Kết quả: @{result}"` formats the stored member using its actual type.
+
+A comma-separated `return a, b` produces a tuple in a `<tple>` function or in a union-returning function whose union includes `<tple>`. For a plain `<tple>` return, all entries must share one of `<int>`, `<fl>`, `<dbl>`, or `<str>`. Use `<multype>` or a union with `<tple>` to return mixed entries. Functions declared with a scalar return type return a single value.
+
+`type(value)` returns the type name as a string, such as `"<int>"`. As a standalone statement it prints the name. For a union it reports the current member. The expression `type(value) is <type>` compares the exact type. For example, `type(0.2) is <dbl>` is true, and `type(<fl> 0.2) is <fl>` is true after the explicit cast.
 
 ## 4. Expressions & Operators
 
@@ -190,19 +274,48 @@ Thava supports Pythonic inline conditional expressions:
 ```
 
 ### String Manipulation & Interpolation
-Strings support UTF-8-safe methods and string interpolation inside `cons.out`:
-```thava
-<str> s = "  hello world  "
-cons.out(s.strip().title()) # "Hello World" (Method chaining supported)
+Use `@{expression}` in a string literal to insert a value when the string is evaluated. Interpolated strings can initialize variables, be passed as arguments, be returned by functions, and appear in collections or input prompts. The expressions are evaluated once each, from left to right.
 
-# String Interpolation using @{...}
+```thava
+<str> player = "Trần Minh"
 <int> score = 95
-cons.out("Player score is: @{score} points (@{score + 5} next level)")
+<str> message = "@{player}: @{score} points"
+cons.out(message)
+
+<str> func summary(<str> name, <int> points) {
+    return "@{name}: @{points} points"
+}
+
+<str> answer = key.input(<str>, "@{player}, continue? ")
 ```
+
+Use `\@{` to write a literal `@{`, and escape quotes inside the enclosing string as `\"`. String, numeric, boolean, and `none` values can be interpolated in string expressions. Formatting collections in string expressions depends on the backend.
 
 ---
 
 ## 5. Statements & Control Flow
+
+### Empty statement
+
+Use `skip` as a placeholder in a branch, loop, or function body. Execution
+continues with the next statement, including within the current loop iteration.
+
+```thava
+if a == 10 {
+    skip
+} else {
+    cons.out("non skip")
+}
+```
+
+### Exiting the program
+
+Use `exit()` to end the process with status `0`. Use `exit(code)` with
+an integer to return a different status to the caller or shell, including from
+inside a function. Exit immediately terminates the process and skips pending
+Thava `defer` actions. Status codes from 0 to 255 are portable between
+Windows and Linux. A zero status prints the success banner before exiting.
+
 
 ### Variable Declarations & Assignments
 ```thava
@@ -217,6 +330,16 @@ greeting += ", "
 greeting += name      # "Hello, <name>"
 ```
 `+=` on an `<int>`/`<dbl>` accepts a list element (`total += xs[i]`) on every backend, including `--cpp`. Operators that have no meaning on strings (`-=`, `/=`, `%=`) are rejected at compile time.
+
+#### Constants
+
+Place `const` between the type and the name. A const variable requires an initializer, which can be a runtime expression. The compiler rejects reassignment, compound assignment, and direct writes such as changing a list element through its const name. A const global can be read from functions without a `global` declaration. Objects and collections may still be changed through a shared mutable reference.
+
+```thava
+<int> const a = 10
+<fl> const b = 2.4
+<dbl> const so_thuc = 12
+```
 
 #### Function-Level Scoping
 Blocks do **not** open a new scope: a variable declared inside `if`, `while` or `for` lives until the end of the enclosing function (or until the end of the program at top level).
@@ -250,7 +373,7 @@ class Report {
 }
 ```
 
-Reading a global (including `.len()`, indexing `names[i]`, and passing it to a function) works identically on all three backends: native x86-64, native ARM64 and `--cpp`.
+Functions can read globals, index global collections, and pass them as arguments on native x86-64, ARM64, and i686, as well as through the C++ transpiler.
 
 To write a global inside a function, method or constructor, declare it in that body before the first write. The type must match the top-level declaration, including integer width. Reading a global needs no declaration. A parameter or local variable with the same name cannot also be declared global in that body.
 
@@ -464,6 +587,45 @@ func compute_arrow(<int> a, <int> b) -> <int> {
 }
 ```
 
+#### Returning mixed values with `<multype>`
+
+A `<multype>` value keeps its runtime type. A variable can be rebound to a different type without a cast.
+
+```thava
+<multype> value = 1
+value = "ready"
+value = true
+value = <flr>("1.234567890123456789")
+value = [1, "two"]
+cons.out(value[1])
+```
+
+A `<multype>` function can return a scalar on one branch and a collection or another scalar type on a different branch. `return a, b, c` still returns a list with three elements.
+
+```thava
+<multype> func divide(<dbl> a, <dbl> b) {
+    if b != 0 { return a / b }
+    return "Cannot divide by zero"
+}
+<dbl> quotient = divide(21, 3)
+<str> message = divide(21, 0)
+```
+
+When a scalar type is expected, Thava checks the stored runtime type. A list containing one element can still be extracted for compatibility. An empty list, a list with multiple elements, or an incompatible type raises `RuntimeError`. Use `<multype>` to keep the result in its original form.
+
+Rebuild applications that consume scalar `<multype>` values from a `.thdl` module. Updated consumers can still read lists returned by existing modules.
+
+```thava
+<multype> func report() {
+    return 42, "ok", true
+}
+
+<multype> result = report()
+cons.out(result[1]) # ok
+```
+
+Native x86-64, ARM64, and i686 preserve element types when building, returning, and indexing `<multype>` values. A collection literal in a `<multype>` declaration, argument, or return receives tags for its individual elements. Use a type annotation or explicit cast when doing arithmetic with an indexed element. Lists stored in `<multype>` support indexed assignment, compound updates, `addval(value)`, `addval([index], value)`, `assign([index], value)`, `removeval(value)`, `removeval([index])`, and `delval()` on the native and C++ backends. Negative indexes count from the end. Rebuild native x86-64 and ARM64 modules and their consumers when sharing growable `<multype>` lists across module boundaries.
+
 ### Default Arguments
 Trailing parameters can specify default values:
 ```thava
@@ -527,6 +689,9 @@ Pass functions as arguments to implement event loops, filters, and strategy patt
 
 ### Classes & Single Inheritance
 Classes support single inheritance with encapsulation and polymorphism:
+
+#### Constructors, `locvar`, and `parvar`
+
 ```thava
 class Vehicle {
     <str> brand;
@@ -607,12 +772,13 @@ Import resolution depends on the target:
 
 - **Windows PE x86-64** loads the `.thdl`/`.dll` at run time through the Windows loader (IAT thunks), exactly like before.
 - **Windows PE ARM64** builds an ARM64 `.thdl` as a DLL with a PE export table. The consumer imports the functions by name and calls each module's initializer once before running its own top-level code. The module's global values persist across calls. Place the DLLs, including transitive dependencies, beside the executable. Rebuild any ARM64 `.thdl` from before this support with `thavac library.thv --target win-arm64 --lib -o library.thdl`. Native ARM64 calls pass arguments beyond the first eight on the stack, including collection references.
+- **Native i686** uses PE32 DLLs on Windows and position-independent ELF32 modules on Linux. Build both sides with the same i686 target. Include matching class and struct declarations with `@attach` when a signature shares those types across the module boundary.
 - **`--backend cpp`** keeps its dynamic linking through the host compiler.
 - **Native Linux ELF64 (x86-64 and AArch64)** are zero-libc, so the generated program carries its own loader: at start-up it maps the `.so` with `mmap`, applies the module's relocations, runs its top-level initializer once, and calls the exports through the mapped image. The library is **not** inlined, so — exactly like on Windows — the `.so` has to exist at run time; the executable itself stays a single self-contained file. The `.so` is located by its absolute path at compile time, so the directory you run the executable from does not matter.
 
-The Linux loader first opens the absolute path recorded at compile time and, if that fails (for example a binary built on Windows and run under Linux), retries the plain file name in the current directory.
+The Linux ELF64 loaders first open the absolute path recorded at compile time. If that fails, they retry the library by file name in the current working directory.
 
-On Linux, every attached library gets its own fixed window (`0x10000000`, `0x14000000`, ...) while the executable keeps `0x400000`. Attaching the same library twice is de-duplicated. If a library cannot be mapped the program prints
+The native Linux ELF64 loaders reserve a separate address window for each attached library. Attaching the same library twice is de-duplicated. If a library cannot be mapped the program prints
 ```
 [Thava Runtime] cannot load library '/path/to/thava_math.so'
 ```
@@ -626,7 +792,128 @@ error: dynamic library 'thava_math.so' was built for 'x86-64-elf', but this targ
 ```
 The same mechanism handles `@attach <lib.thdl>` / `@attach <lib.so>` on those targets.
 
+#### External library metadata
+
+Use `--lib --secure` to write Thava's library metadata to a separate file. For example,
+`thavac greet.thv --lib --secure --target win-arm64 -o greet.thdl` produces
+`greet.thdl` and `greet.thdmeta`. A Linux build named `greet.so` also produces
+`greet.thdmeta`. Use separate directories if you keep different builds with the same base name.
+
+Keep the matching `.thdmeta` beside the library when compiling a consumer with
+`@dlattach` or inspecting it with `thavac --info`. Standard builds continue to embed
+metadata. The flag controls Thava metadata placement. Platform export tables and
+any symbols required by the loader are still present.
+
 ### C/C++ Interoperability (`@cattach`, `cfunc`, `c.`)
+
+#### Attachment namespaces
+
+Call an attached Thava source function, a Thava dynamic library export, or a C metadata function through the attachment's namespace:
+
+```thava
+@attach "helpers.thv"
+@dlattach "math.thdl" as "calc"
+@cattach "ray-vector.thdmeta" as "rv"
+
+cons.out(helpers.twice(21))
+cons.out(calc.add(20, 22))
+<Vector2> position = rv.GetMousePosition()
+```
+
+The default namespace is the filename stem. Use `as "name"` for a different name or when the stem contains a hyphen. Two different attachments cannot claim the same namespace. The source form qualifies top-level function calls. Source types and variables retain their existing names. Dynamic namespaces qualify exported functions, and C metadata namespaces qualify functions and constants. Raw C header attachments continue to use `c.`.
+
+Existing unqualified Thava calls and `c.` metadata calls still work when the name resolves uniquely. Use qualified calls to select among matching imports. Importing matching exports from two dynamic libraries into the same program requires a Native build.
+
+#### Native imports from C ABI metadata
+
+On native Windows x64 and ARM64, use `@cattach "vendor.thdmeta"` to call exported C ABI functions from a DLL. Build the optional generator once with the libclang development package. For example, on a host with LLVM in `/usr/lib/llvm-21`:
+
+```sh
+c++ -std=c++17 tools/cattach_meta.cpp -I/usr/lib/llvm-21/include -L/usr/lib/llvm-21/lib -lclang -o cattach-meta
+./cattach-meta win-x64 vendor.h vendor.dll vendor.thdmeta vendor_add -- -Ivendor/include
+```
+
+The generator reads declarations for the explicit target and writes a versioned sidecar for the selected functions. It reads headers as C++ by default. For plain C headers, pass `-- -x c -std=c17` with any required include paths or preprocessor defines. Use the same relevant defines as the DLL build. Generate a separate sidecar per architecture.
+
+Pass a DLL path such as `./vendor.dll` to check its PE architecture and selected named exports before writing metadata. An existing DLL basename in the working directory is also checked. A basename without a local file keeps the header-only workflow. The sidecar always stores the runtime DLL basename. Export verification reads the file without loading it and does not validate the DLL's function signatures or resolve forwarded exports.
+
+With a local DLL, `--all-exports` selects functions whose external C declarations match DLL exports by name. A matching declaration with an unsupported signature stops conversion and names the function. Use an explicit list to select a subset. If a DLL exports a function under a different name than the header uses, pass `DECLARATION=EXPORT`. Thava uses the declaration name for the call and Windows looks up the export name. Both names must be identifiers, and the declaration must describe the actual exported function's ABI.
+
+```sh
+./cattach-meta win-x64 vendor.h ./vendor.dll vendor.thdmeta --all-exports
+./cattach-meta win-x64 vendor.h ./vendor.dll aliased.thdmeta vendor_add=Vendor_Add_v2
+```
+
+To generate a usable subset from a large header, add `--skip-unsupported` to
+`--all-exports`. The generator lists each skipped matching export and its reason
+on standard error, then summarizes the result. Explicit function selections,
+constants, header errors and DLL verification errors still fail the command.
+
+```sh
+./cattach-meta win-x64 raylib.h ./raylib.dll raylib.thdmeta --all-exports --skip-unsupported --color RAYWHITE --color BLACK -- -x c -std=c17
+```
+
+```thava
+@cattach "vendor.thdmeta"
+cons.out(c.vendor_add(20, 22))
+```
+
+Build with `thavac example.thv --target win-x64 --native -o example.exe` and place the matching DLL alongside the executable. Windows resolves the DLL and its named exports when starting the executable. Consumers need only Thava and the DLL with its runtime dependencies. The metadata sidecar and libclang are build inputs for their respective steps.
+
+The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Variadic functions, by-value structs, callbacks, unsigned 64-bit values and mangled C++ functions are outside this format. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
+
+The original header form of `@cattach` retains its C++ backend behavior. Use one import form per build. C ABI sidecars and Thava module sidecars both use `.thdmeta` and have distinct contents and directives.
+
+Enums in function signatures use their underlying C integer type. Existing ABI width rules apply, including the current restriction on unsigned 64-bit parameters and return values. To import a member's integer value from the header, pass `--constant MEMBER` before the optional Clang flags. Repeat this option for each member. Member names must be unambiguous and values must fit in a signed 64-bit integer. Use `<int64>` to store a value outside the signed 32-bit range.
+
+```sh
+./cattach-meta win-x64 vendor.h vendor.dll vendor.thdmeta vendor_set_mode --constant VENDOR_FAST
+```
+
+```thava
+@cattach "vendor.thdmeta"
+c.vendor_set_mode(c.VENDOR_FAST)
+```
+
+Constants are compiled into the caller and do not need DLL exports. Sidecars containing constants use version 2. This compiler also accepts version 1 sidecars.
+
+`--constant` also accepts an object-like macro that expands to an integer constant expression, such as `#define VENDOR_FLAGS (0x10U | 0x04U)`. The generator evaluates it using the selected target, include paths and defines. The result must fit in a signed 64-bit integer. String and floating-point macros, function-like macros, and expressions requiring runtime values are outside this option.
+
+On Windows x64, `--color NAME` imports a constant Raylib `Color` macro. The generator checks that `Color` is a C struct with four unsigned byte fields `r`, `g`, `b`, and `a` at consecutive offsets. Windows x64 passes that value through an integer argument slot. Sidecars with these arguments or constants use version 3.
+
+```sh
+./cattach-meta win-x64 raylib.h ./raylib.dll raylib.thdmeta InitWindow BeginDrawing ClearBackground DrawText EndDrawing CloseWindow --color RAYWHITE --color BLACK -- -x c -std=c17
+```
+
+Raylib `Color` parameters use the same by-value record support as other C
+structs. With `@cattach "raylib.thdmeta" as "ray"`, use `ray.RAYWHITE`
+directly, assign it to a `<Color>` variable, or use `Color(24, 28, 38, 255)`.
+Previous sidecars with `rgba8` parameters also support these forms.
+
+Windows x64 supports passing and returning named C structs by value through
+version 4 or 5 metadata. The converter records the size, alignment, field types
+and field offsets. Version 5 adds named unions, embedded records, fixed arrays
+of scalar or pointer elements, and integer bit fields up to 32 bits. The layout
+limit is 64 bytes with alignment up to 16 bytes. Previous sidecar versions
+remain readable.
+
+Read a fixed array with a zero-based index such as `result.v[0]`. Indexes
+outside the array raise a runtime error. C fills arrays returned by the DLL,
+and default-constructed records start with zeroed array storage. Bit fields
+support direct assignment with `=`. For a C union, a positional constructor
+initializes its first member. Set the intended member explicitly before sending
+the union to a C API that expects a particular member.
+
+Callbacks, variadic functions, arrays of records, multidimensional arrays
+and flexible array members remain outside these metadata formats.
+
+For Raylib, call `ray.GetMousePosition()` to receive a `<Vector2>`, use
+`Vector2(3, 4)` to construct one, and pass the value to `math.Vector2Length()`.
+The converter uses the C struct tag as the Thava type name, so `Texture2D`
+from Raylib's header becomes `<Texture>`. Pass that value directly to
+`ray.DrawTexture()` and `ray.UnloadTexture()`. Pointer fields expose numeric
+handles.
+
 To call external C libraries or C++ headers, attach the header and declare signatures with `cfunc`:
 ```thava
 @cattach <math.h>
@@ -650,7 +937,7 @@ c.drive(10)
 Thava comes equipped with built-in standard modules that provide essential runtime and operating system capabilities.
 
 ### `cons` (Console I/O)
-* `cons.out(expr)`: Writes exactly one expression to standard output, followed by a newline. To combine text and values, use one string literal with interpolation (`@{expression}`) — `cons.out` takes a single argument, not a comma-separated list.
+* `cons.out(expr)` writes one expression followed by a newline. Use `cons.out(expr, end="")` to stay on the same line, or supply any `<str>` expression as the ending. Use interpolation (`@{expression}`) to combine values. With no expression, `cons.out()` writes a newline and `cons.out(end="...")` writes just the supplied text.
 * `cons.clear()`: Clears the terminal screen and moves the cursor to the top-left corner (ANSI `ESC[2J ESC[H`). Takes no arguments and is only valid as a statement.
 
 ```thava
@@ -658,12 +945,36 @@ Thava comes equipped with built-in standard modules that provide essential runti
 <int> count = 42
 cons.out("Hello @{name}, count: @{count}")
 cons.out("Interpolated: @{name} has @{count * 2} items")
+cons.out("Progress", end=": ")
+cons.out(count)
 ```
 
 ### `key` (Keyboard Input)
-* `key.input(<type>, prompt)`: Displays `prompt` to standard output and reads input from standard input, parsing it into the requested type `<int>`, `<fl>`, `<dbl>`, `<bl>`, or `<str>`.
+* `key.press()` waits for the next recognized key in the console and returns a `<str>` key name immediately. The key does not need to be followed by Enter, and it is not echoed. Pass `"KEY_ENTER"` to wait for one key or `["KEY_LEFT", "KEY_RIGHT"]` to wait for one of several keys. Keys outside the filter are consumed while the call continues to wait. ASCII letters use uppercase names such as `KEY_A`. Other printable characters use `KEY_` followed by the character. Named keys include `KEY_ESCAPE`, `KEY_ENTER`, `KEY_SPACE`, `KEY_TAB`, `KEY_BACKSPACE`, the arrow keys, Home, End, Insert, Delete, Page Up/Down, and F1–F12 when the terminal sends them. The console reports only keys it delivers to the program. A standalone modifier or a system shortcut may not produce a key. Invalid or empty filters and redirected standard input raise `RuntimeError`. `key.input()` can read a line after the call returns.
+
+  The optional second argument is a `<str>` prompt. It is displayed as written before waiting, without an added newline. Use `ANY` as the first argument to show a prompt and accept any recognized key.
+
+  ```thava
+  key.press(ANY, "Press any key to continue")
+  key.press("KEY_A", "Press A to continue")
+  key.press(["KEY_LEFT", "KEY_RIGHT"], "Choose a direction: ")
+  ```
+
+  Assign the returned key name to a `<str>` and compare it to choose an action. Each call waits for one press.
+
+  ```thava
+  <str> pressed = key.press(["KEY_LEFT", "KEY_RIGHT"])
+  if pressed == "KEY_LEFT" {
+      cons.out("Left")
+  } elif pressed == "KEY_RIGHT" {
+      cons.out("Right")
+  }
+  ```
+
+* `key.input(<type>, prompt)`: Displays `prompt` to standard output and reads input from standard input, parsing it into the requested type `<int>`, `<fl>`, `<dbl>`, `<flr>`, `<bl>`, or `<str>`.
 * `key.input.upper(<str>, prompt)`: Reads a line of input and converts all characters to uppercase.
 * `key.input.lower(<str>, prompt)`: Reads a line of input and converts all characters to lowercase.
+* `key.input.title(<str>, prompt)` applies Unicode titlecase on native i686 and the C++ backend. Native x86-64 and ARM64 return the line unchanged for this form. To apply titlecase on every backend, use `key.input(<str>, prompt).title()`.
 
 ```thava
 <int> age = key.input(<int>, "Enter your age: ")
@@ -689,7 +1000,11 @@ Provides high-performance platform utilities:
 * `os.getpid() -> <int>`: Returns the unique process ID of the current running process.
 * `os.cpu_count() -> <int>`: Returns the number of logical CPU cores available.
 * `os.sleep(<int> milliseconds)`: Suspends execution for the specified time interval.
-* `os.showmessagebox(<int> icon, <str> title, <str> content, <int> buttons)`: Displays a native operating system message dialog.
+* `os.showmessagebox(icon, title, content, buttons[, mode[, titleIcon]])`: Displays a standard Windows message box. Omit the mode or pass `A` for the Windows ANSI code page. Pass `W` for Unicode, including Vietnamese text. The mode can also be written as `"A"` or `"W"`. The Windows title bar icon defaults to `D` (hidden). Pass `E` to show the Windows application icon, independently of the icon in the message body. Both options are also accepted as strings. Linux uses UTF-8 and accepts both Windows options for portable source code. Native Linux targets prompt in the terminal. The C++ backend uses Zenity when available on a graphical desktop and falls back to the same terminal prompts. Terminal input accepts the full button name or its first letter, and `OK` alone waits for Enter. The return value is `IDOK` (1), `IDCANCEL` (2), `IDRETRY` (4), `IDYES` (6), or `IDNO` (7). End of input before a choice returns 0. Call `os.showmessageboxtop()` with the same arguments to keep the dialog above other windows on Windows. On Linux it behaves like `os.showmessagebox()`.
+
+  ```thava
+  os.showmessagebox(None, "Thava", "Xin chào Việt Nam!", OK, W, E)
+  ```
 
 ### `time` (Clocks & Dates)
 * `time.timestamp() -> <int>`: Returns the current Unix epoch time in seconds.
@@ -704,7 +1019,8 @@ Provides high-performance platform utilities:
 * `time.second() -> <int>`: Current second (`0` - `59`).
 
 ### `clib` (Dynamic Library Interop & Raw Memory FFI)
-The `clib` library allows calling arbitrary shared libraries (`.dll` on Windows, `.so` on Linux) and accessing physical memory addresses:
+Where supported, `clib` loads shared libraries (`.dll` on Windows, `.so` on Linux) and reads or writes memory in the current process. For i686, use the C++ backend for C interop. Store library handles and pointers in `<int64>` on 64-bit targets.
+
 * `clib.load(<str> path) -> <int>`: Loads a dynamic shared library into the address space and returns an opaque library handle.
 * `clib.free(<int> handle) -> <bl>`: Unloads the library from memory.
 * `clib.has(<int> handle, <str> symbol) -> <bl>`: Checks if an exported function symbol exists in the library.
@@ -723,24 +1039,38 @@ The `clib` library allows calling arbitrary shared libraries (`.dll` on Windows,
 
 ---
 
+### Secure random integers
+
+`randsecint(min, max)` draws an integer uniformly from the inclusive range. Both bounds must be integers. Reversed bounds are exchanged. With no arguments, `randsecint()` draws from the full signed 64-bit range.
+
+```thava
+<int64> value = randsecint()
+<int> index = randsecint(0, alphabet.len() - 1)
+```
+
+Thava reads directly from the operating system, using `BCryptGenRandom` on Windows and `/dev/urandom` on Linux and iSH. If the source is unavailable, the call raises `RuntimeError`. Use this function to choose characters for passwords or generate random authentication codes. `rand()` and `randint()` remain available for ordinary random sampling.
+
 ## 10. Built-in Collection & String API
 
 Thava variables of string and collection types feature built-in methods with seamless dot-notation syntax:
 
 ### String Manipulation (`<str>`)
-* `s.len() -> <int>`: Returns character count.
+* `s.len() -> <int>` returns the UTF-8 byte count.
 * `s.upper() -> <str>`: Returns an uppercase copy.
 * `s.lower() -> <str>`: Returns a lowercase copy.
 * `s.strip() -> <str>`: Trims leading and trailing whitespace.
 * `s.title() -> <str>`: Applies titlecase to the first character of each whitespace-delimited word and lowercase to the rest.
 
-The three methods and `key.input.upper` / `key.input.lower` use the same Unicode 17.0 UTF-8 case mappings on every backend. Mappings can expand a character, such as `ß` to `SS` in uppercase. Thava applies unconditional case mappings without Unicode normalization or locale-specific rules.
+The three string case methods and `key.input.upper` / `key.input.lower` use Unicode 17.0 UTF-8 case mappings. Mappings can expand a character, such as `ß` to `SS` in uppercase. Thava applies unconditional case mappings without Unicode normalization or locale-specific rules.
+
 * `s.find(<str> substr) -> <int>`: Returns the 0-based index of the first occurrence of `substr` (-1 if not found).
 * `s.count(<str> substr) -> <int>`: Counts non-overlapping occurrences of `substr`.
 * `s.replace(<str> old_str, <str> new_str) -> <str>`: Replaces all occurrences of `old_str` with `new_str`.
 * `s.split(<str> delimiter) -> <lst>`: Splits string into a list of substrings.
 * `s.startswith(<str> prefix) -> <bl>`: Returns `true` if string starts with `prefix`.
 * `s.endswith(<str> suffix) -> <bl>`: Returns `true` if string ends with `suffix`.
+* `s[index] -> <str>` returns one Unicode code point at a zero-based index. Negative or out-of-range indexes return `""`.
+* `s.getsubstring(<int> start, <int> end) -> <str>` takes a one-based, inclusive range of Unicode code points on all backends. Bounds are clipped to the string, and an empty or reversed range returns `""`. A combining mark or a code point within a joined emoji counts as a separate position. `s.len()` returns the byte count.
 
 ### List Operations (`<lst>`)
 * `lst.len() -> <int>`: Returns element count.
@@ -752,7 +1082,7 @@ The three methods and `key.input.upper` / `key.input.lower` use the same Unicode
 * `lst.count(<multype> val) -> <int>`: Counts occurrences of `val`.
 * `lst.clear()`: Empties the list.
 
-**Element typing and indexed access.** A list's element type is inferred from its declaration (`<lst> xs = [1, 2]` → `<int>`, `[1.5, 2.5]` → `<dbl>`, `["a"]` → `<str>`), and `xs[i]` evaluates to that type. This holds inside functions and methods, for globals and for lists passed as parameters, on all three backends (native x86-64, native ARM64 and `--cpp`):
+**Element typing and indexed access.** For homogeneous lists, the compiler can infer the element type from the declaration (`<lst> xs = [1, 2]` → `<int>`, `[1.5, 2.5]` → `<dbl>`, `["a"]` → `<str>`). The inferred type also helps the compiler handle indexed access when lists are passed to functions or methods:
 ```thava
 <lst> rates = [1.5, 2.5, 3.5]
 <dbl> func rate(<int> i) -> <dbl> {
@@ -802,10 +1132,10 @@ Thava handles file input/output through RAII-guarded context blocks (`file.open 
 
 ### Stream Methods
 * `f.read() -> <str>`: Reads the entire file content into a string.
-* `f.readline() -> <str>` / `f.read_line()`: Reads a single line including newline.
+* `f.readline() -> <str>` / `f.read_line()` returns a single line with the line ending removed.
 * `f.readlines() -> <lst>` / `f.read_lines()`: Reads all lines and returns a list of strings.
 * `f.write(<str> text)`: Writes string to the stream.
-* `f.writeline(<str> text)`: Writes string followed by a newline character.
+* `f.writeline(<str> text)` / `f.write_line(<str> text)` writes a string followed by a newline.
 
 ```thava
 # Writing to a file
@@ -817,7 +1147,7 @@ file.open("output.txt", "w") as f {
 # Reading lines from a file
 file.open("output.txt", "r") as f {
     for <str> line in f.readlines() {
-        cons.out("Read line:", line.strip())
+        cons.out("Read line: " + line.strip())
     }
 } # Stream is closed deterministically here
 ```
@@ -828,86 +1158,88 @@ file.open("output.txt", "r") as f {
 
 ### Compiler Invocation & Flags
 ```text
-Usage: thavac <source.thv> [-o <output_binary>] [--arch x86_64|arm64] [--backend native|elf|pe|arm64|cpp] [--lib] [-O0|-O1|-O2|-O3]
+Usage: thavac <source.thv> [--target <target>] [--native|--cpp] [-o <output>] [--lib] [-O0|-O1|-O2|-O3]
        thavac --info <file.thdl|.so>
 ```
 
 | Flag | Description |
 | :--- | :--- |
 | `-o <filename>` | Specify output executable or dynamic library name. |
-| `--arch arm64` | Target Linux AArch64 / ARM64 architecture (Zero-dependency direct ELF64 emitter). |
-| `--arch x86_64` | Target x86-64 architecture (Default). |
-| `--backend native` | Direct Native machine code generation for host OS (Default). |
+| `--arch x86_64`, `--arch arm64`, `--arch i686` | Select an architecture. Use `--target` to specify both the operating system and architecture. |
+| `--native` / `--backend native` | Select direct machine code generation. Without a target, the default is native x86-64 for the compiler host OS. |
+| `--target win-x64` / `--target linux-x64` | Target Windows or Linux x86-64. |
+| `--target win-arm64` / `--target linux-arm64` | Target Windows or Linux ARM64. |
 | `--backend arm64` / `--backend elf-arm64` | Direct Native Linux AArch64 (ARM64) ELF64 code generation. |
-| `--backend pe-arm64` / `--target win-arm64` | Direct Native Windows ARM64 (PE32+ `0xAA64`) code generation [Experimental]. |
-| `--target win-i686` / `--target linux-i686` | 32-bit x86 executables via a target C++17 toolchain (PE32 or ELF32). |
-| `--backend pe-i686` / `--backend elf-i686` | Direct Windows PE32 or Linux ELF32 code generation (experimental). |
+| `--backend pe-arm64` | Select the native Windows ARM64 emitter (PE32+). |
+| `--target win-i686` / `--target linux-i686` | Target native Windows or Linux i686. Add `--cpp` to use the C++ toolchain. |
+| `--backend pe-i686` / `--backend elf-i686` | Select native Windows PE32 or Linux ELF32 directly. |
 | `--backend elf` | Direct Native Linux x86-64 ELF64 binary. |
 | `--backend pe` | Direct Native Windows x86-64 PE32+ binary. |
-| `--backend cpp` | Transpile to optimized C++17 and build via host C++ compiler. |
-| `--backend cpp-arm64` | Transpile to C++17 and cross-compile via `aarch64-linux-gnu-g++`. |
+| `--cpp` / `--backend cpp` | Transpile to C++17 and build with a C++ toolchain for the target. |
+| `--cxx <compiler>` | Select the C++ compiler. `CXX` can also set this value. |
 | `--lib` | Build as a Dynamic Library (`.thdl` on Windows, `.so` on Linux). |
+| `--secure` | Write library metadata to a separate `.thdmeta` file. |
 | `-O0` to `-O3` | AST Optimization levels (Dead Code Elimination, Inlining, Constant Folding). |
-| `--info <file>` | Inspect embedded metadata of a Thava Dynamic Library (`.thdl` / `.so`). |
+| `--info <file>` | Inspect Thava metadata of a Thava Dynamic Library (`.thdl` / `.so`). |
 
 ### Optimization Levels (`-O0` to `-O3`)
-* **`-O0` (No Optimizations):** Fast debug builds. Generates direct stack frame instructions for every statement.
-* **`-O1` (Peephole & Constant Folding):** Folds compile-time arithmetic (`2 + 3 * 4` -> `14`), algebraic identities (`x + 0`, `x * 1`, `x * 0`), and constant boolean conditions.
-* **`-O2` (AST Inlining & Dead Code Elimination):** Expands `inline func` declarations directly into call sites, prunes dead conditional branches, and optimizes variable copies.
-* **`-O3` (Instruction Scheduling & Memory-Direct Arithmetic):** Replaces memory loads and stores with single compound instructions and maximizes register utilization.
+* **`-O0`** skips AST optimization.
+* **`-O1`** folds literal expressions, eliminates branches with constant conditions, and expands eligible `inline func` declarations. Native backends can also apply instruction-level optimizations.
+* **`-O2`** adds constant propagation for ordinary `<int>` and `<bl>` locals in straight-line function code. For example, after `<int> base = 40`, it folds `return base + 2` into `return 42`. A call or control-flow boundary ends the region where those values are tracked.
+* **`-O3`** also tries to inline eligible leaf functions automatically.
 
 ### Embedded Binary Metadata Format
-When generating dynamic libraries (`--lib`), `thavac` embeds an internal metadata section bounded by `__THAVA_METADATA_START__` and `__THAVA_METADATA_END__`. When another Thava program links against the library using `@dlattach`, the compiler automatically discovers and types every exported symbol without requiring separate header files or `.meta` companion files.
+When generating dynamic libraries (`--lib`), `thavac` embeds an internal metadata section bounded by `__THAVA_METADATA_START__` and `__THAVA_METADATA_END__`. `@dlattach` reads export signatures from this section. Native i686 code that shares typed class or struct values also includes their declarations with `@attach`.
 
 Besides one `func:<name>|ret:<type>|params:<...>` line per export, the section carries what the zero-libc loaders need to enter the module:
 
-* `machine:<id>` — the target the library was built for (`x86-64-elf`, `arm64-elf`, `x86-64-pe`, `arm64-pe`). Attaching a library of another target is a compile error instead of a crash.
+* `machine:<id>` identifies the target and, where applicable, the module ABI. Examples include `x86-64-elf`, `arm64-elf`, `x86-64-pe`, `arm64-pe`, `i686-pe-v2`, and `i686-elf-v2`. The compiler rejects libraries built for a different target.
 * `image:0x...` — the base address the library was linked for (`0x400000`).
 * `text:0x...` — image offset of the library's `.text`.
 * `data:0x...` — image offset of its data section.
 * `init:0x...` — offset of the module initializer (its top-level statements), if the library has any.
 * `|off:0x...` on a `func:` line — offset of that export inside `.text`.
-* `reloc:0x...,0x...` — image offsets of the 8-byte absolute words the loader must relocate (the module's internal function-pointer slots). Code itself is position independent: all data references are PC-relative.
+* `reloc:0x...,0x...` records relocation offsets for native ELF64 modules. Each entry identifies an 8-byte absolute word the loader must adjust.
 
 ---
 
 ## 13. Target Platforms & ARM64 Architecture
 
 ### Supported Target Platforms
-1. **Windows x86-64 (Active):**
-   - Emits standalone PE32+ `.exe` executables and `.thdl` dynamic libraries.
-   - Zero-dependency assembler directly writes DOS stub, PE headers, COFF sections (`.text`, `.rdata`, `.data`, `.pdata`, `.xdata`), and import/export directory tables.
-2. **Linux x86-64 (Active):**
-   - Emits standalone ELF64 executables and `.so` shared objects.
-   - Program headers, dynamic symbols, PLT/GOT tables, and GNU hash tables are emitted directly.
-   - Produced executables are already marked executable (`chmod +x` is applied automatically), so they can be run straight away.
-   - The zero-libc runtime formats `<dbl>` values itself (up to six decimal places, trailing zeros trimmed), so `<str>(dbl)` and string concatenation of doubles are byte-identical with the other backends.
-3. **Linux AArch64 / ARM64 (Active):**
-   - Emits standalone ELF64 executables for 64-bit ARM architecture (`EM_AARCH64` = 183 / 0xB7).
-   - Generates pure 32-bit fixed-width A64 instructions with zero external assembler or linker dependencies.
-   - Universal 64KB page alignment (`PAGE_ALIGN = 0x10000`) for seamless execution across all standard Linux distributions, Android kernels, and macOS/Apple Silicon VMs.
-4. **Windows ARM64 (Experimental):**
-   - The global-write fixture (`_t5/gw.thv`) compiles for this target. Its PE machine field has been verified as `0xAA64`. GitHub Actions runs this fixture natively on Windows ARM64 at -O0 and -O3 and checks its output.
-   - Emits standalone PE32+ `.exe` executables with `IMAGE_FILE_MACHINE_ARM64` (`0xAA64`) for Windows on ARM (Snapdragon X Elite, Surface Pro ARM).
-   - Resolves IAT thunk slots via relative `ADR` + `LDR` + `BLR` to invoke standard Windows C runtime functions (`msvcrt.dll` `printf`, `exit`).
-   - AAPCS64 Win64 compliant frame layouts and stack discipline.
-   - `key.input`, `key.input.lower` and `key.input.upper` read Unicode from the Windows console. Redirected input is read as UTF-8. Numeric input is parsed with `_atoi64` / `atof`. String helpers for case conversion, trimming, search, replacement, split and join are shared with Linux ARM64. List and string membership (`in`), `rand()`, `randint()` and `randres()` with optional numeric weights are supported. Dictionaries use the same ARM64 runtime helpers on Linux and Windows. `file.open`, read and write methods use the Windows C runtime. Windows ARM64 provides `os.name`, `system`, `getpid`, `cpu_count`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `remove`, `rename`, `exists`, `is_file`, `is_dir`, `getsize`, `getenv`, and `sleep`. It also supports `time.timestamp()`, `time.sleep()`, and local time components (`year`, `month`, `day`, `hour`, `minute`, `second`, and `millis`). It also supports `os.listdir()`, `os.setenv()`, `os.showmessagebox()`, and formatting dates and times with `time.now()` and `time.date()`. Native `clib` can load ARM64 DLLs and call fixed-signature scalar C functions, including mixed integer and floating-point arguments. Use `<int64>` for handles and pointers. Native `cfunc` / `c.` resolves C runtime symbols from `msvcrt.dll` or existing Windows imports. Header-driven calls (`@cattach`), C global variables, and C++ types use the C++ backend.
-5. **C++17 Transpiler Fallback (Active):**
-   - Automatic fallback when complex native C++ template headers are attached via `@cattach`.
+
+| Native target | Binary format | Library built with `--lib` |
+| :--- | :--- | :--- |
+| `win-x64` | PE32+ x86-64 | `.thdl` |
+| `win-arm64` | PE32+ ARM64 (`0xAA64`) | `.thdl` |
+| `win-i686` | PE32 i686 | `.thdl` |
+| `linux-x64` | ELF64 x86-64 | `.so` |
+| `linux-arm64` | ELF64 AArch64 (`EM_AARCH64`) | `.so` |
+| `linux-i686` | ELF32 i686 | `.so` |
+
+CI builds compiler packages for all six targets. It runs native Windows ARM64 fixtures for globals, Unicode input, file I/O, OS and time operations, dynamic libraries, and scalar C interop. The source fixtures are in [`tests/`](../tests/).
+
+On Windows ARM64, native `clib` can load ARM64 DLLs and call scalar C functions with fixed signatures, including mixed integer and floating-point arguments. Use `<int64>` for handles and pointers. Native `cfunc` and `c.` resolve C runtime symbols from `msvcrt.dll` or existing Windows imports. Use the C++ backend for `@cattach`, C global variables, or C++ types.
 
 ### 32-bit x86 (i686)
 
-The experimental native backend writes i686 machine code and executable headers directly, with no C++ compiler, assembler or linker.
+The native backend writes i686 machine code and executable headers directly. Building a native i686 program requires no external C++ compiler, assembler, or linker.
 
-- `thavac program.thv --target win-i686 --native -o program.exe`: Windows PE32. The executable calls Kernel32 for console output and process exit. `--backend pe-i686` selects the same backend.
-- `thavac program.thv --target linux-i686 --native -o program`: standalone Linux ELF32 using Linux system calls. `--backend elf-i686` selects the same backend.
+- `thavac program.thv --target win-i686 -o program.exe`: Windows PE32. The executable calls Kernel32 for console output and process exit. `--backend pe-i686` selects the same backend.
+- `thavac program.thv --target linux-i686 -o program`: standalone Linux ELF32 using Linux system calls. `--backend elf-i686` selects the same backend.
 - `--backend native-i686` selects native i686 for the current OS. Use `--os windows` or `--os linux` to override that OS.
 
-The native backend supports integer widths including `<int64>`, integer `+`, `-`, `*`, `/`, `//` and `%`, comparisons, bitwise operations, booleans, UTF-8 string literals and comparisons, scalar functions and recursion, globals, `if`, `while`, C-style `for` and interpolated `cons.out`. The native backend also supports `<fl>` and `<dbl>` arithmetic (+, -, *, /), comparisons and numeric casts, integer exponentiation, string concatenation and repetition, byte length, UTF-8 indexing and `getsubstring()`, substring search and replacement, `strip()`, Unicode case conversion, and `key.input` for strings, integers, real numbers and booleans. Windows console input uses `ReadConsoleW`; redirected input and Linux input use UTF-8 bytes. Native i686 supports lists, tuples, and dictionaries with mixed, nested, object and function values, negative collection indexes, compound indexed assignment, collection returns, list mutation and parameter rebinding, dictionary lookup/mutation and projections, `split()`/`join()`, `foreach` and numeric `range` loops. Scoped `file.open` supports read/write/append, line reads and writes, and `read_lines()`. The scope closes its file on normal exit, `return`, `break` or `continue`. Random operations include `rand()`, `randint()` and `randres()` with optional numeric weights. OS operations cover process information, filesystem paths and directory listings, environment variables, `os.system()` and `os.sleep()`. `os.showmessagebox()` displays a dialog on Windows and returns zero on Linux. The time module includes Unix timestamps, millisecond sleep, calendar fields and formatted date/time strings. Calendar values use local time on Windows and UTC on standalone Linux. Native i686 supports typed `try`/`except`, `throw`, runtime `raise_error` and integer division-by-zero errors. Deferred actions run last-in, first-out when the function or program exits, including when unwound by an exception. A defer inside `file.open` runs before that file closes. Reaching the same defer site again before its scope exits leaves a single pending action. Native i686 supports class instances with scalar, collection and object fields, field defaults, typed constructor overloads, single inheritance, virtual method dispatch and explicit parent access via `parvar`. Class values may be passed to and returned from functions, and a member access through `none` raises `RuntimeError`. Native structs support positional and default field initialization, member reads and writes, and passing or returning struct references. Fields can hold scalars, collections, classes and nested struct references. Named enum members can be used as integer constants. A `<func>` variable can hold a Thava function, be reassigned, returned, or passed as a callback. Use `--lib` with a native i686 target to build a module and `@dlattach` to load one built for the same platform. Windows modules use PE32 DLLs. Linux modules use position-independent ELF32 images loaded by Thava. Native module exports support scalars, collections, function values, class instances and struct references. Include the same class and struct declarations with `@attach` in the library and its callers when sharing typed objects. The compiler checks the object layout when an imported signature is used. Rebuild attached modules with this compiler to propagate typed exceptions and deferred cleanup across module boundaries. Existing scalar and collection modules remain loadable. C interop still uses the C++ path. Unsupported native constructs report a compilation error.
+The native backend supports integer widths including `<int64>`, integer `+`, `-`, `*`, `/`, `//` and `%`, comparisons, bitwise operations, booleans, UTF-8 string literals and comparisons, scalar functions and recursion, globals, `if`, `while`, C-style `for` and interpolated `cons.out`. The native backend also supports `<fl>` and `<dbl>` arithmetic (+, -, *, /), comparisons and numeric casts, integer exponentiation, string concatenation and repetition, byte length, UTF-8 indexing and `getsubstring()`, substring search and replacement, `strip()`, Unicode case conversion, and `key.input` for strings, integers, real numbers and booleans. Windows console input uses `ReadConsoleW`; redirected input and Linux input use UTF-8 bytes. Native i686 supports lists, tuples, and dictionaries with mixed, nested, object and function values, negative collection indexes, compound indexed assignment, collection returns, list mutation and parameter rebinding, dictionary lookup/mutation and projections, `split()`/`join()`, `foreach` and numeric `range` loops. Scoped `file.open` supports read/write/append, line reads and writes, and `read_lines()`. The scope closes its file on normal exit, `return`, `break` or `continue`. Random operations include `rand()`, `randint()` and `randres()` with optional numeric weights. OS operations cover process information, filesystem paths and directory listings, environment variables, `os.system()` and `os.sleep()`. `os.showmessagebox()` displays a dialog on Windows and prompts for a button choice in the terminal on Linux and iSH. The time module includes Unix timestamps, millisecond sleep, calendar fields and formatted date/time strings. Calendar values use local time on Windows and UTC on standalone Linux. Native i686 supports typed `try`/`except`, `throw`, runtime `raise_error` and integer division-by-zero errors. Deferred actions run last-in, first-out when the function or program exits, including when unwound by an exception. A defer inside `file.open` runs before that file closes. Reaching the same defer site again before its scope exits leaves a single pending action. Native i686 supports class instances with scalar, collection and object fields, field defaults, typed constructor overloads, single inheritance, virtual method dispatch and explicit parent access via `parvar`. Class values may be passed to and returned from functions, and a member access through `none` raises `RuntimeError`. Native structs support positional and default field initialization, member reads and writes, and passing or returning struct references. Fields can hold scalars, collections, classes and nested struct references. Named enum members can be used as integer constants. A `<func>` variable can hold a Thava function, be reassigned, returned, or passed as a callback. Use `--lib` with a native i686 target to build a module and `@dlattach` to load one built for the same platform. Windows modules use PE32 DLLs. Linux modules use position-independent ELF32 images loaded by Thava. Native module exports support scalars, collections, function values, class instances and struct references. Include the same class and struct declarations with `@attach` in the library and its callers when sharing typed objects. The compiler checks the object layout when an imported signature is used. Rebuild attached modules with this compiler to propagate typed exceptions and deferred cleanup across module boundaries. Existing scalar and collection modules remain loadable. C interop still uses the C++ path. Unsupported native constructs report a compilation error.
 
-ELF32 programs detect iSH using its Linux release string. On iSH, they use `gettimeofday`, `nanosleep` and `stat64` for time, sleep and file metadata. On the iSH App Store kernel, time values follow its 32-bit clock ABI. Use `--target linux-i686 --native` when building a program for iSH.
+ELF32 programs detect iSH using its Linux release string. On iSH, they use `gettimeofday`, `nanosleep` and `stat64` for time, sleep and file metadata. On the iSH App Store kernel, time values follow its 32-bit clock ABI. Use `--target linux-i686` when building a program for iSH.
 
-The existing C++ path remains the default for `--target win-i686` and `--target linux-i686`. Select it explicitly with `--cpp` or use `--backend cpp-i686` for the current OS. Windows builds use `i686-w64-mingw32-g++` or an x86 MSVC developer environment. Linux builds use `i686-linux-gnu-g++` or GCC with 32-bit C++ libraries (`g++-multilib` on Ubuntu).
+The Linux i686 release includes `build-ish.sh`. Keep the script beside `thavac-linux-i686`. The script selects the native i686 target and disables glibc rseq for the compiler process.
+
+```sh
+sh ./build-ish.sh --i686_ish.thv -o test-ish
+./test-ish
+```
+
+Both i686 targets and `--arch i686` select native code generation by default. Choose `--cpp` or `--backend cpp-i686` to use C++. A source using `@cattach` selects C++ automatically. Combine it with `--native` to have the compiler reject header-based C interop. Windows builds use `i686-w64-mingw32-g++` or an x86 MSVC developer environment. Linux builds use `i686-linux-gnu-g++` or GCC with 32-bit C++ libraries (`g++-multilib` on Ubuntu).
 
 For Windows ARM64 code that uses C/C++ headers, use `--cpp --target win-arm64` with the ARM64 MSVC developer environment or an ARM64 MinGW-w64 toolchain. The transpiler verifies the C++ compiler's target architecture and OS before linking.
 
@@ -941,10 +1273,8 @@ flowchart TD
    - Relative Addressing: `ADR` with forward/backward label fixup resolution.
 2. **AAPCS64 Calling Convention & Stack Discipline:**
    - Parameter passing: registers `X0` through `X7` for integer/pointer parameters and return values.
-   - Canonical Frame Layout:
-     - Prologue: `stp x29, x30, [sp, #-16]! ; mov x29, sp ; sub sp, sp, #512`.
-     - Epilogue: `mov sp, x29 ; ldp x29, x30, [sp], #16 ; ret`.
-   - Guaranteed separation between local variables (`[FP - 8]` .. `[FP - 512]`) and temporary stack pushes below `SP`.
+   - The prologue saves the frame pointer and link register before reserving space for locals. Frame size depends on the generated code and is rounded to a 16-byte boundary.
+   - Calls place arguments beyond register capacity on the stack. The epilogue restores the stack pointer, frame pointer, and link register.
 3. **Direct Linux Syscall Runtime (`arm64_runtime.hpp`):**
    - Pure, zero-libc runtime using direct kernel syscalls (`SVC #0`):
      - `sys_write` (syscall 64) for stdout console output.
@@ -954,8 +1284,7 @@ flowchart TD
    - Developers can build on Windows or Linux x86-64 and execute bit-accurately via `qemu-aarch64`:
      ```powershell
      # Compile directly on Windows
-     .\thavac.exe my_program.thv --arch arm64 -o my_program
+     .\thavac.exe my_program.thv --target linux-arm64 -o my_program
      # Execute inside WSL via user-space emulation
      wsl qemu-aarch64 ./my_program
      ```
-
