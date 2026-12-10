@@ -155,10 +155,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install 32-bit build dependencies and QEMU
+      - name: Update package lists for Linux i686
+        timeout-minutes: 5
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends g++-multilib qemu-user
+          sudo apt-get update --error-on=any \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+
+      - name: Install 32-bit build dependencies and QEMU
+        timeout-minutes: 5
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+            g++-multilib qemu-user
 
       - name: Build and test the Linux i686 compiler
         run: |
