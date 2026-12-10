@@ -111,6 +111,10 @@ Thava uses angle brackets for type annotations. Write `<type> name = value` for 
 | Signed 16-bit integer | `<int16>` | | Range −32,768 to 32,767. |
 | Signed 32-bit integer | `<int>` | | Range −2,147,483,648 to 2,147,483,647. |
 | Signed 64-bit integer | `<int64>` | | Range −9,223,372,036,854,775,808 to 9,223,372,036,854,775,807. |
+| Unsigned 8-bit integer | `<uint8>` | | Range 0 to 255. |
+| Unsigned 16-bit integer | `<uint16>` | | Range 0 to 65,535. |
+| Unsigned 32-bit integer | `<uint32>` | | Range 0 to 4,294,967,295. |
+| Unsigned 64-bit integer | `<uint64>` | | Range 0 to 18,446,744,073,709,551,615. |
 | Float | `<fl>` | `<float>` | Single-precision type. See the precision note below. |
 | Double | `<dbl>` | `<double>` | Double-precision floating-point. |
 | Decimal | `<flr>` | | Base-10 decimal with up to 128 digits. |
@@ -118,6 +122,17 @@ Thava uses angle brackets for type annotations. Write `<type> name = value` for 
 | String | `<str>` | `<string>` | UTF-8 text. See [String Manipulation](#string-manipulation-str) for indexing and lengths. |
 
 Integer widths apply to declared values. Use `<int64>` to keep a value such as `5000000000` or a 64-bit native handle.
+
+Unsigned declarations and casts keep the low bits of the destination width. An operation on integer operands with an unsigned operand uses 64-bit unsigned arithmetic, including comparisons, division, and right shift. A signed operand is converted modulo 2⁶⁴ in these expressions. A decimal or hexadecimal literal between `INT64_MAX + 1` and `UINT64_MAX` is unsigned.
+The unsigned width is preserved for scalar declarations, casts, and statically typed function arguments and returns. Dynamic collection and union payloads still use the existing integer representation. Unsigned casts currently take an integer operand.
+
+```thava
+<uint8> byte = 255
+byte += 1
+<uint64> maximum = 0xFFFFFFFFFFFFFFFF
+cons.out("@{byte} @{maximum / 3}")
+```
+
 Integer literals can use hexadecimal notation with `0x` or `0X`. They follow the same signed width rules as decimal literals. Use a leading minus for negative values.
 
 ```thava

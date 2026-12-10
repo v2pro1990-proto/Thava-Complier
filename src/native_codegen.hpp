@@ -138,11 +138,14 @@ public:
     // sign-extends it back: <int> = 32-bit, <int16> = 16-bit, <int64> = 64-bit.
     void narrowIntReg(x86::Reg r, const std::string& width) {
         if (width == "int64") return;
-        uint8_t bits = (width == "int16") ? 16 : 32;
+        const auto unsignedBits = unsignedWidth(width);
+        if (unsignedBits == 64) return;
+        const uint8_t bits = unsignedBits ? unsignedBits : (width == "int16" ? 16 : 32);
         // Shift the whole 64-bit register so the sign bit of the target width
         // lands in bit 63, then shift back to sign-extend.
         enc.shl_ri(r, 64 - bits);
-        enc.sar_ri(r, 64 - bits);
+        if (unsignedBits) enc.shr_ri(r, 64 - bits);
+        else enc.sar_ri(r, 64 - bits);
     }
 
     // Top-level variables (globals) live in the program frame. A data cell holds
@@ -2386,7 +2389,7 @@ public:
     // ==========================================
     // EXPRESSION CODE GENERATION
     // ==========================================
-    ThavaType emitStringCast(ThavaType srcType) {
+    ThavaType emitStringCast(ThavaType srcType, bool unsignedValue = false) {
         if (srcType == ThavaType::STRING || srcType == ThavaType::DECIMAL) return ThavaType::STRING;
         if (srcType == ThavaType::NONE) {
             uint32_t offNone = pe.addStringLiteralOffset("none");
@@ -2408,7 +2411,7 @@ public:
             enc.mov_mr_rbp(bufSlot, x86::RAX);
 
             enc.mov_rr(x86::RCX, x86::RAX);
-            enc.lea_rip_rdata(x86::RDX, offFmtInt);
+            enc.lea_rip_rdata(x86::RDX, unsignedValue ? pe.addStringLiteralOffset("%llu") : offFmtInt);
             enc.mov_rm_rbp(x86::R8, valSlot);
             enc.call_iat_func("sprintf");
 
@@ -2464,7 +2467,7 @@ public:
         } else if (type == ThavaType::INT || type == ThavaType::FLOAT || type == ThavaType::DOUBLE ||
                    type == ThavaType::BOOL || type == ThavaType::STRING || type == ThavaType::DECIMAL || type == ThavaType::NONE) {
             const auto savedOffset = currentFrameOffset;
-            emitStringCast(type);
+            emitStringCast(type, part->unsignedBits != 0);
             currentFrameOffset = savedOffset;
         } else {
             std::cerr << "[Native Codegen Error]: This value cannot be interpolated as a string on x86-64.\n";
@@ -3097,7 +3100,7 @@ public:
             }
             if (t == ThavaType::INT) {
                 try {
-                    int64_t iVal = std::stoll(val);
+                    auto iVal = lit->unsignedBits ? std::stoull(val) : uint64_t(std::stoll(val));
                     if (optLevel >= 1 && iVal == 0) {
                         enc.xor_r32(x86::RAX, x86::RAX);
                     } else {
@@ -3146,7 +3149,10 @@ public:
                 if (type == ThavaType::INT) narrowIntReg(x86::RAX, cast->customTarget);
                 return type;
             }
-            if (cast->targetType == srcType) return srcType;
+            if (cast->targetType == srcType) {
+                if (srcType == ThavaType::INT) narrowIntReg(x86::RAX, cast->customTarget);
+                return srcType;
+            }
 
             // A cast to a collection type is only a type annotation (e.g. <lst>[...]);
             // anything else would silently produce a bogus pointer.
@@ -3206,7 +3212,7 @@ public:
             }
 
             // Target: STRING
-            if (cast->targetType == ThavaType::STRING) return emitStringCast(srcType);
+            if (cast->targetType == ThavaType::STRING) return emitStringCast(srcType, cast->expr->unsignedBits != 0);
 
             // Target: BOOL
             if (cast->targetType == ThavaType::BOOL) {
@@ -4041,7 +4047,7 @@ public:
             std::string op = bin->op;
 
             // --- OPTIMIZATION (optLevel >= 1): Immediate & Direct Local Variable Operations ---
-            if (optLevel >= 1) {
+            if (optLevel >= 1 && !bin->unsignedOperands) {
                 // 1. Right operand is an integer literal
                 if (auto litR = dynamic_cast<LiteralNode*>(bin->right.get())) {
                     if (litR->getLitType() == ThavaType::INT) {
@@ -4283,7 +4289,7 @@ public:
             if (op == "-") { enc.sub_rr(x86::RAX, x86::R10); return ThavaType::INT; }
             if (op == "*") { enc.imul_rr(x86::RAX, x86::R10); return ThavaType::INT; }
             if (op == "//" || op == "/" || op == "%") {
-                emitIntegerDivision(x86::R10, op == "%");
+                emitIntegerDivision(x86::R10, op == "%", bin->unsignedOperands);
                 return ThavaType::INT;
             }
             if (op == "band") { enc.and_rr(x86::RAX, x86::R10); return ThavaType::INT; }
@@ -4296,7 +4302,8 @@ public:
             }
             if (op == "bshr") {
                 enc.mov_rr(x86::RCX, x86::R10);
-                enc.sar_cl(x86::RAX);
+                if (bin->unsignedOperands) enc.shr_cl(x86::RAX);
+                else enc.sar_cl(x86::RAX);
                 return ThavaType::INT;
             }
             if (op == "**") {
@@ -4354,10 +4361,10 @@ public:
             }
             if (op == "==") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::E); return ThavaType::BOOL; }
             if (op == "!=") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::NE); return ThavaType::BOOL; }
-            if (op == "<")  { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::L); return ThavaType::BOOL; }
-            if (op == "<=") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::LE); return ThavaType::BOOL; }
-            if (op == ">")  { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::G); return ThavaType::BOOL; }
-            if (op == ">=") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(x86::Cond::GE); return ThavaType::BOOL; }
+            if (op == "<")  { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(bin->unsignedOperands ? x86::Cond::B : x86::Cond::L); return ThavaType::BOOL; }
+            if (op == "<=") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(bin->unsignedOperands ? x86::Cond::BE : x86::Cond::LE); return ThavaType::BOOL; }
+            if (op == ">")  { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(bin->unsignedOperands ? x86::Cond::A : x86::Cond::G); return ThavaType::BOOL; }
+            if (op == ">=") { enc.cmp_rr(x86::RAX, x86::R10); enc.setcc_to_rax(bin->unsignedOperands ? x86::Cond::AE : x86::Cond::GE); return ThavaType::BOOL; }
             if (op == "and") {
                 enc.test_rr(x86::RAX, x86::RAX);
                 enc.setcc_to_rax(x86::Cond::NE);
@@ -4477,7 +4484,7 @@ public:
                 return ThavaType::INT;
             }
 
-            // Built-in min()/max() — unless the program defines its own function with that name
+            // Built-in min()/max() â€” unless the program defines its own function with that name
             if ((call->name == "min" || call->name == "max") && functions.find(call->name) == functions.end()) {
                 if (call->args.size() != 2) {
                     std::cerr << "[Native Codegen Error]: " << call->name
@@ -6213,7 +6220,7 @@ public:
 
     std::set<std::pair<std::string, std::string>> qualifiedPEImports;
 
-    void emitIntegerDivision(x86::Reg divisor, bool remainder = false) {
+    void emitIntegerDivision(x86::Reg divisor, bool remainder = false, bool unsignedOperands = false) {
         const auto nonzero = enc.createLabel();
         enc.test_rr(divisor, divisor);
         enc.jne(nonzero);
@@ -6221,8 +6228,13 @@ public:
         emitThrowCall(nullptr, nullptr, "Division by zero");
         currentFrameOffset = saved;
         enc.bindLabel(nonzero);
-        enc.cqo();
-        enc.idiv_r(divisor);
+        if (unsignedOperands) {
+            enc.xor_r32(x86::RDX, x86::RDX);
+            enc.div_r(divisor);
+        } else {
+            enc.cqo();
+            enc.idiv_r(divisor);
+        }
         if (remainder) enc.mov_rr(x86::RAX, x86::RDX);
     }
 
@@ -7989,7 +8001,10 @@ public:
                         else emitMultypeString();
                         emitCallPrintf(offFmtStr, x86::RAX, true);
                     } else if (et == ThavaType::INT) {
-                        emitCallPrintf(offFmtInt, x86::RAX, true);
+                        if (part->unsignedBits) {
+                            emitStringCast(et, true);
+                            emitCallPrintf(offFmtStr, x86::RAX, true);
+                        } else emitCallPrintf(offFmtInt, x86::RAX, true);
                     } else if (et == ThavaType::BOOL) {
                         size_t trueLbl = enc.createLabel();
                         size_t endLbl = enc.createLabel();
@@ -8023,7 +8038,10 @@ public:
                     else emitMultypeString();
                     emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RAX, true);
                 } else if (et == ThavaType::INT) {
-                    emitCallPrintf(ending ? offFmtInt : offFmtIntNL, x86::RAX, true);
+                    if (consOut->getExpr()->unsignedBits) {
+                        emitStringCast(et, true);
+                        emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RAX, true);
+                    } else emitCallPrintf(ending ? offFmtInt : offFmtIntNL, x86::RAX, true);
                 } else if (et == ThavaType::BOOL) {
                     size_t trueLbl = enc.createLabel();
                     size_t endLbl = enc.createLabel();

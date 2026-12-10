@@ -1285,8 +1285,11 @@ public:
         enc.mov_rr(x86::RAX, x86::R8);
         enc.mov_rr(x86::RDI, x86::RCX);
 
-        enc.test_rr(x86::RAX, x86::RAX);
         size_t spNotNeg = enc.createLabel();
+        enc.movzx_rm8(x86::R10, x86::RDX, 3);
+        enc.cmp_ri32(x86::R10, 'u');
+        enc.je(spNotNeg);
+        enc.test_rr(x86::RAX, x86::RAX);
         enc.jns(spNotNeg);
         enc.mov_ri64(x86::R10, '-');
         enc.mov_mr8(x86::RDI, 0, x86::R10);

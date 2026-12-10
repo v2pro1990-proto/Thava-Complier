@@ -31,7 +31,7 @@
 // 1. LEXER (Lexical Analysis)
 // ==========================================
 enum class TokenType {
-    TYPE_INT, TYPE_INT64, TYPE_INT16, TYPE_FL, TYPE_DBL, TYPE_FLR, TYPE_BL, TYPE_STR, TYPE_LST, TYPE_TPLE, TYPE_MULTYPE, TYPE_DICT, TYPE_VOID, TYPE_FUNC, TYPE_CUSTOM,
+    TYPE_INT, TYPE_INT64, TYPE_INT16, TYPE_UINT, TYPE_FL, TYPE_DBL, TYPE_FLR, TYPE_BL, TYPE_STR, TYPE_LST, TYPE_TPLE, TYPE_MULTYPE, TYPE_DICT, TYPE_VOID, TYPE_FUNC, TYPE_CUSTOM,
     INT_LIT, HEX_INT_LIT, FLOAT_LIT, BOOL_LIT, STR_LIT, NONE_LIT, IDENTIFIER,
     ASSIGN, PLUS_ASSIGN, MINUS_ASSIGN, STAR_ASSIGN, SLASH_ASSIGN, MODULO_ASSIGN, POW_ASSIGN,
     PLUS, MINUS, STAR, SLASH, MODULO, FLOOR_DIV, POW,
@@ -76,7 +76,7 @@ inline bool g_cNameIsVariable = false;
 
 inline bool detectCNameVariable(const std::vector<Token>& toks) {
     auto isTypeTok = [](TokenType t) {
-        return t == TokenType::TYPE_INT || t == TokenType::TYPE_INT64 || t == TokenType::TYPE_INT16 ||
+        return t == TokenType::TYPE_INT || t == TokenType::TYPE_INT64 || t == TokenType::TYPE_INT16 || t == TokenType::TYPE_UINT ||
                t == TokenType::TYPE_FL || t == TokenType::TYPE_DBL || t == TokenType::TYPE_FLR || t == TokenType::TYPE_BL ||
                t == TokenType::TYPE_STR || t == TokenType::TYPE_LST || t == TokenType::TYPE_TPLE ||
                t == TokenType::TYPE_MULTYPE || t == TokenType::TYPE_DICT || t == TokenType::TYPE_FUNC ||
@@ -177,7 +177,8 @@ inline std::string typeToString(ThavaType type) {
 
 inline ThavaType stringToType(const std::string& s) {
     if (s == "flr") return ThavaType::DECIMAL;
-    if (s == "int" || s == "int16" || s == "int64") return ThavaType::INT;
+    if (s == "int" || s == "int16" || s == "int64" ||
+        s == "uint8" || s == "uint16" || s == "uint32" || s == "uint64") return ThavaType::INT;
     if (s == "fl" || s == "float") return ThavaType::FLOAT;
     if (s == "dbl" || s == "double") return ThavaType::DOUBLE;
     if (s == "bl" || s == "bool") return ThavaType::BOOL;
@@ -227,6 +228,10 @@ inline std::unordered_map<std::string, StructInfo> g_structs;
 inline bool g_usesNativeUnsupportedFeature = false;
 
 inline std::string cppIntName(const std::string& width) {
+    if (width == "uint8") return "uint8_t";
+    if (width == "uint16") return "uint16_t";
+    if (width == "uint32") return "uint32_t";
+    if (width == "uint64") return "uint64_t";
     if (width == "int64") return "long long";
     if (width == "int16") return "short";
     return "int"; // <int> is 32-bit by default
@@ -310,6 +315,14 @@ inline std::map<std::string, ThavaType> g_funcReturnTypes;
 // Declared integer width of each function's return type: "" = <int> (32-bit),
 // "int64" = <int64>, "int16" = <int16>. Used by the native backends to narrow
 // returned integer values to the declared width.
+inline unsigned unsignedWidth(const std::string& width) {
+    if (width == "uint8") return 8;
+    if (width == "uint16") return 16;
+    if (width == "uint32") return 32;
+    if (width == "uint64") return 64;
+    return 0;
+}
+
 inline std::map<std::string, std::string> g_funcReturnWidths;
 inline std::map<std::string, std::vector<ThavaType>> g_funcParamTypes;
 // Element type of each list/tuple parameter, inferred from the call sites that
@@ -545,7 +558,7 @@ inline void parseDLMetadata(const std::string& content, const std::string& libPa
                 width = name.substr(7);
                 return ThavaType::CUSTOM;
             }
-            if (name == "int16" || name == "int64") width = name;
+            if (name == "int16" || name == "int64" || unsignedWidth(name)) width = name;
             return stringToType(name);
         };
 
@@ -944,6 +957,7 @@ public:
                     if (typeStr == "int") tokens.push_back({TokenType::TYPE_INT, "<int>", line});
                     else if (typeStr == "int64") tokens.push_back({TokenType::TYPE_INT64, "<int64>", line});
                     else if (typeStr == "int16") tokens.push_back({TokenType::TYPE_INT16, "<int16>", line});
+                    else if (unsignedWidth(typeStr)) tokens.push_back({TokenType::TYPE_UINT, typeStr, line});
                     else if (typeStr == "fl" || typeStr == "float") tokens.push_back({TokenType::TYPE_FL, "<fl>", line});
                     else if (typeStr == "dbl" || typeStr == "double") tokens.push_back({TokenType::TYPE_DBL, "<dbl>", line});
                     else if (typeStr == "flr") tokens.push_back({TokenType::TYPE_FLR, "<flr>", line});
@@ -1671,6 +1685,7 @@ namespace diag {
 
 struct ASTNode {
     SourceSpan span;
+    unsigned unsignedBits = 0;
     virtual ~ASTNode() = default;
     virtual std::string generateCode() = 0;
     virtual ThavaType getType(std::shared_ptr<Environment> env) = 0;
@@ -1701,7 +1716,11 @@ class LiteralNode : public ASTNode {
     std::string val;
     ThavaType type;
 public:
-    LiteralNode(std::string v, ThavaType t) : val(std::move(v)), type(t) {}
+    bool integerOverflow = false;
+
+    LiteralNode(std::string v, ThavaType t, unsigned bits = 0) : val(std::move(v)), type(t) {
+        unsignedBits = bits;
+    }
     
     std::string getVal() const { return val; }
     ThavaType getLitType() const { return type; }
@@ -1711,6 +1730,7 @@ public:
         if (type == ThavaType::BOOL) return val;
         if (type == ThavaType::FLOAT || type == ThavaType::DOUBLE) return val;
         if (type == ThavaType::INT) {
+            if (unsignedBits) return val + "ULL";
             if (val == "-9223372036854775808") return "(-9223372036854775807LL - 1LL)";
             return val + "LL";
         }
@@ -1774,7 +1794,10 @@ public:
             narrowedType = found == env->narrowed.end() ? ThavaType::UNKNOWN : found->second;
             return narrowedType == ThavaType::UNKNOWN ? ThavaType::UNION : narrowedType;
         }
-        if (env->count(name)) return env->get(name);
+        if (env->count(name)) {
+            unsignedBits = unsignedWidth(env->getCustomType(name));
+            return env->get(name);
+        }
         if (g_funcReturnTypes.count(name)) return ThavaType::FUNC;
         std::cerr << "Error: Variable '" << name << "' is not declared!\n";
         exit(1);
@@ -1821,11 +1844,13 @@ public:
     UnaryMinusNode(ASTPtr e) : expr(std::move(e)) {}
     std::string generateCode() override {
         if (decimalArithmetic) return "_thava_decimal_negate(" + expr->generateCode() + ")";
+        if (unsignedBits) return "(0ULL - static_cast<unsigned long long>(" + expr->generateCode() + "))";
         return "(-(" + expr->generateCode() + "))";
     }
     ThavaType getType(std::shared_ptr<Environment> env) override {
         diag::Scope location(span);
         ThavaType t = expr->getType(env);
+        unsignedBits = expr->unsignedBits ? 64 : 0;
         if (t == ThavaType::DECIMAL) {
             decimalArithmetic = true;
             g_usesDecimal = true;
@@ -1864,11 +1889,13 @@ public:
     ASTPtr expr;
     UnaryBNotNode(ASTPtr e) : expr(std::move(e)) {}
     std::string generateCode() override {
+        if (unsignedBits) return "(~static_cast<unsigned long long>(" + expr->generateCode() + "))";
         return "(~(" + expr->generateCode() + "))";
     }
     ThavaType getType(std::shared_ptr<Environment> env) override {
         diag::Scope location(span);
         ThavaType t = expr->getType(env);
+        unsignedBits = expr->unsignedBits ? 64 : 0;
         if (t != ThavaType::INT && t != ThavaType::UNKNOWN) {
             std::cerr << "[Static Type Error]: 'bnot' operator only applies to integer <int>!\n";
             exit(1);
@@ -1919,6 +1946,7 @@ public:
     ASTPtr left, right;
     std::string op;
     int decimalOp = -1;
+    bool unsignedOperands = false;
     BinaryOpNode(ASTPtr l, std::string o, ASTPtr r) : left(std::move(l)), right(std::move(r)), op(std::move(o)) {}
     std::string generateCode() override {
         if (decimalOp >= 0) {
@@ -1926,6 +1954,16 @@ public:
             return "([&]() { auto _thava_decimal_left = " + left->generateCode() +
                    "; auto _thava_decimal_right = " + right->generateCode() + "; return " + helper +
                    "(" + std::to_string(decimalOp) + ", _thava_decimal_left, _thava_decimal_right); }())";
+        }
+        if (unsignedOperands) {
+            const auto lhs = "static_cast<unsigned long long>(" + left->generateCode() + ")";
+            const auto rhs = "static_cast<unsigned long long>(" + right->generateCode() + ")";
+            if (op == "/" || op == "//" || op == "%")
+                return "_thava_unsigned_div(" + lhs + ", " + rhs + ", " + (op == "%" ? "true" : "false") + ")";
+            if (op == "bshl" || op == "bshr")
+                return "(" + lhs + (op == "bshl" ? " << " : " >> ") + "(" + rhs + " & 63ULL))";
+            const auto symbol = op == "band" ? "&" : op == "bor" ? "|" : op == "bxor" ? "^" : op;
+            return "(" + lhs + " " + symbol + " " + rhs + ")";
         }
         if (op == "//") {
             return "(static_cast<long long>(_thava_div(" + left->generateCode() + ", " + right->generateCode() + ")))";
@@ -1953,6 +1991,17 @@ public:
         diag::Scope location(span);
         ThavaType lt = left->getType(env);
         ThavaType rt = right->getType(env);
+        if (left->unsignedBits || right->unsignedBits) {
+            if (lt != ThavaType::INT || rt != ThavaType::INT)
+                diag::fail("Use explicit casts to combine unsigned integers with other types.", span);
+            if (op == "**" || op == "and" || op == "or")
+                diag::fail("This operator is not supported for unsigned integers.", span);
+            unsignedOperands = true;
+            if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=")
+                return ThavaType::BOOL;
+            unsignedBits = 64;
+            return ThavaType::INT;
+        }
         if (lt == ThavaType::DECIMAL || rt == ThavaType::DECIMAL) {
             decimalOp = decimalOperator(op);
             if (decimalOp < 0) {
@@ -3653,6 +3702,10 @@ public:
                 }
             }
         }
+        if (const auto width = g_funcReturnWidths.find(name); width != g_funcReturnWidths.end())
+            unsignedBits = unsignedWidth(width->second);
+        else if (const auto imported = g_dlFunctions.find(name); imported != g_dlFunctions.end())
+            unsignedBits = unsignedWidth(imported->second.returnWidth);
         return g_unionReturns.count(name) ? ThavaType::UNION : returnType;
     }
 };
@@ -3670,17 +3723,24 @@ public:
         std::string innerCode = expr->generateCode();
         switch (targetType) {
             case ThavaType::INT:
+                if (unsignedBits || expr->unsignedBits)
+                    return "static_cast<" + cppIntName(customTarget) + ">(" + innerCode + ")";
                 return "((" + cppIntName(customTarget) + ")_thava_to_int(" + innerCode + "))";
             case ThavaType::FLOAT: return "(_thava_to_float(" + innerCode + "))";
             case ThavaType::DOUBLE: return "(_thava_to_double(" + innerCode + "))";
             case ThavaType::BOOL: return "(_thava_to_bool(" + innerCode + "))";
-            case ThavaType::STRING: return "(_thava_to_string(" + innerCode + "))";
+            case ThavaType::STRING:
+                if (expr->unsignedBits) return "std::to_string(static_cast<unsigned long long>(" + innerCode + "))";
+                return "(_thava_to_string(" + innerCode + "))";
             default: return innerCode;
         }
     }
 
     ThavaType getType(std::shared_ptr<Environment> env) override {
         diag::Scope location(span);
+        unsignedBits = unsignedWidth(customTarget);
+        if (unsignedBits && expr->getType(env) != ThavaType::INT)
+            diag::fail("Unsigned casts require an integer operand.", span);
         if (targetType == ThavaType::DECIMAL) {
             coerceDecimal(expr, env, true);
         } else if (expr && checkValueContext(expr, targetType, env) == ThavaType::DECIMAL &&
@@ -3688,6 +3748,8 @@ public:
             std::cerr << "[Static Type Error]: Convert <flr> to <str> before converting to another numeric type.\n";
             exit(1);
         }
+        if (expr->unsignedBits && targetType != ThavaType::INT && targetType != ThavaType::STRING)
+            diag::fail("Cast unsigned integers to a signed integer or string first.", span);
         return targetType;
     }
 };
@@ -3957,7 +4019,10 @@ public:
         std::string targetClass = resolveTargetClass(target.get(), env);
         if (!targetClass.empty()) {
             auto res = lookupField(targetClass, memberName);
-            if (res.found) return res.type;
+            if (res.found) {
+                unsignedBits = res.type == ThavaType::INT ? unsignedWidth(res.customType) : 0;
+                return res.type;
+            }
         }
         return ThavaType::UNKNOWN;
     }
@@ -4053,7 +4118,10 @@ public:
         std::string targetClass = resolveTargetClass(target.get(), env);
         if (!targetClass.empty()) {
             auto res = lookupMethod(targetClass, methodName);
-            if (res.found) return res.type;
+            if (res.found) {
+                unsignedBits = res.type == ThavaType::INT ? unsignedWidth(res.customType) : 0;
+                return res.type;
+            }
         }
         return ThavaType::UNKNOWN;
     }
@@ -4405,6 +4473,8 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                       const std::string& currentBaseClassName = "", bool allowUnion = false) {
     if (!expr) return;
     diag::Scope location(expr->span);
+    if (auto* literal = dynamic_cast<LiteralNode*>(expr); literal && literal->integerOverflow)
+        diag::fail("Integer literal is outside the unsigned 64-bit range.", expr->span);
     if (auto* random = dynamic_cast<RandCallNode*>(expr); random && random->funcName == "randsecint") {
         random->getType(env);
         for (const auto& arg : random->args)
@@ -4483,6 +4553,8 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                 if (const auto found = g_funcReturnWidths.find(call->name); found != g_funcReturnWidths.end())
                     name = found->second;
             }
+            if (name.empty() && test->base->unsignedBits)
+                name = "uint" + std::to_string(test->base->unsignedBits);
             if (type == ThavaType::CUSTOM && name.empty())
                 name = resolveTargetClass(test->base.get(), env, currentClassName, currentBaseClassName);
             test->staticName = "<" + (name.empty() ? typeToString(type) : name) + ">";
@@ -4799,7 +4871,7 @@ class Parser {
     }
 
     bool isTypeToken(TokenType t) {
-        return t == TokenType::TYPE_INT || t == TokenType::TYPE_INT64 || t == TokenType::TYPE_INT16 ||
+        return t == TokenType::TYPE_INT || t == TokenType::TYPE_INT64 || t == TokenType::TYPE_INT16 || t == TokenType::TYPE_UINT ||
                t == TokenType::TYPE_FL ||
                t == TokenType::TYPE_DBL || t == TokenType::TYPE_FLR || t == TokenType::TYPE_BL ||
                t == TokenType::TYPE_STR || t == TokenType::TYPE_LST ||
@@ -4853,6 +4925,7 @@ class Parser {
         if (match(TokenType::TYPE_INT)) return ThavaType::INT;
         if (match(TokenType::TYPE_INT64)) { if (outCustomName) *outCustomName = "int64"; return ThavaType::INT; }
         if (match(TokenType::TYPE_INT16)) { if (outCustomName) *outCustomName = "int16"; return ThavaType::INT; }
+        if (match(TokenType::TYPE_UINT)) { if (outCustomName) *outCustomName = previous().lexeme; return ThavaType::INT; }
         if (match(TokenType::TYPE_FL)) return ThavaType::FLOAT;
         if (match(TokenType::TYPE_DBL)) return ThavaType::DOUBLE;
         if (match(TokenType::TYPE_FLR)) return ThavaType::DECIMAL;
@@ -5020,9 +5093,22 @@ class Parser {
             return std::make_unique<ParVarNode>(currentParsingBaseClass);
         }
 
-        if (match(TokenType::INT_LIT)) return std::make_unique<LiteralNode>(tokens[current-1].lexeme, ThavaType::INT);
-        if (match(TokenType::HEX_INT_LIT))
-            return std::make_unique<LiteralNode>(std::to_string(parseIntegerLiteral(previous())), ThavaType::INT);
+        if (match(TokenType::INT_LIT) || match(TokenType::HEX_INT_LIT)) {
+            const auto& token = previous();
+            const bool hex = token.type == TokenType::HEX_INT_LIT;
+            uint64_t magnitude = 0;
+            const char* end = token.lexeme.data() + token.lexeme.size();
+            const auto result = std::from_chars(token.lexeme.data() + (hex ? 2 : 0), end, magnitude, hex ? 16 : 10);
+            if (hex && (result.ec == std::errc::invalid_argument || result.ptr != end))
+                diag::fail("Invalid hexadecimal integer literal.", token.span);
+            if (hex && result.ec != std::errc{})
+                diag::fail("Integer literal is outside the unsigned 64-bit range.", token.span);
+            const auto bits = result.ec == std::errc{} && magnitude > uint64_t(INT64_MAX) ? 64u : 0u;
+            auto literal = std::make_unique<LiteralNode>(
+                hex ? std::to_string(magnitude) : token.lexeme, ThavaType::INT, bits);
+            literal->integerOverflow = result.ec == std::errc::result_out_of_range;
+            return located(token.span, std::move(literal));
+        }
         if (match(TokenType::FLOAT_LIT)) return std::make_unique<LiteralNode>(tokens[current-1].lexeme, ThavaType::DOUBLE);
         if (match(TokenType::BOOL_LIT)) return std::make_unique<LiteralNode>(tokens[current-1].lexeme, ThavaType::BOOL);
         if (match(TokenType::STR_LIT)) return parseStringLiteral(tokens[current - 1]);
@@ -5648,8 +5734,9 @@ class Parser {
         }
         if (check(TokenType::MINUS)) {
             advance();
-            if (check(TokenType::HEX_INT_LIT) &&
-                parseIntegerLiteral(peek(), true) == std::numeric_limits<int64_t>::min()) {
+            if ((check(TokenType::INT_LIT) && peek().lexeme == "9223372036854775808") ||
+                (check(TokenType::HEX_INT_LIT) &&
+                 parseIntegerLiteral(peek(), true) == std::numeric_limits<int64_t>::min())) {
                 advance();
                 return located(token.span, std::make_unique<LiteralNode>("-9223372036854775808", ThavaType::INT));
             }
@@ -7181,8 +7268,14 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
                            varDecl->initExpr->span);
             if (varDecl->varType == ThavaType::DECIMAL) coerceDecimal(varDecl->initExpr, env);
             ThavaType exprType = ThavaType::MULTYPE;
-            if (varDecl->unionTypes.empty()) exprType = checkValueContext(varDecl->initExpr, varDecl->varType, env);
-            else checkUnionValue(varDecl->initExpr, varDecl->unionTypes, env);
+            if (varDecl->unionTypes.empty()) {
+                exprType = checkValueContext(varDecl->initExpr, varDecl->varType, env);
+                if (varDecl->varType == ThavaType::INT && !unsignedWidth(varDecl->customTypeName) &&
+                    varDecl->initExpr->unsignedBits && dynamic_cast<LiteralNode*>(varDecl->initExpr.get()))
+                    diag::fail("Integer literal is outside the signed 64-bit range.", varDecl->initExpr->span);
+            } else {
+                checkUnionValue(varDecl->initExpr, varDecl->unionTypes, env);
+            }
             if (!isCompatible(varDecl->varType, exprType) && exprType != ThavaType::UNKNOWN) {
                 diag::Scope initializer(varDecl->initExpr->span);
                 std::cerr << "[Static Type Error]: Variable '" << varDecl->varName 
@@ -7229,6 +7322,13 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
             if (elemT != ThavaType::UNKNOWN) env->defineListElem(assign->name, elemT);
         }
         ThavaType varType = env->get(assign->name);
+        if (varType == ThavaType::INT && unsignedWidth(env->getCustomType(assign->name)) && assign->op != "=") {
+            const auto span = assign->expr->span;
+            assign->expr = located(span, std::make_unique<BinaryOpNode>(
+                std::make_unique<VarNode>(assign->name), assign->op.substr(0, assign->op.size() - 1),
+                std::move(assign->expr)));
+            assign->op = "=";
+        }
         if (varType == ThavaType::CUSTOM) {
             const auto expected = env->getCustomType(assign->name);
             const auto actual = resolveTargetClass(assign->expr.get(), env, currentClassName, currentBaseClassName);
@@ -8407,6 +8507,11 @@ inline std::string _thava_decimal_negate(const std::string& text) {
               << "inline std::string _thava_to_string(double v) { std::string s = std::to_string(v); if (s.find('.') != std::string::npos) { while (s.back() == '0') s.pop_back(); if (s.back() == '.') s.pop_back(); } return s; }\n"
               << "inline std::string _thava_to_string(float v) { return _thava_to_string((double)v); }\n"
               << "template<class T> const T& _thava_console_value(const T& v) { return v; }\n"
+              << "inline unsigned _thava_console_value(unsigned char v) { return v; }\n"
+              << "inline unsigned long long _thava_unsigned_div(unsigned long long left, unsigned long long right, bool remainder) {\n"
+              << "    if (!right) throw ThavaException(\"RuntimeError\", \"Division by zero\");\n"
+              << "    return remainder ? left % right : left / right;\n"
+              << "}\n"
               << "inline std::string _thava_console_value(double v) {\n"
               << "    if (std::fabs(v) >= 1000000.0 && std::fabs(v) < 1e12) return _thava_to_string(v);\n"
               << "    std::ostringstream out; out << v; return out.str();\n"

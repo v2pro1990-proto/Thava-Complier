@@ -84,6 +84,7 @@ public:
     size_t lblFileWrite = 0;
     size_t lblIntToBuf = 0;
     size_t lblIntToStr = 0;
+    size_t lblUIntToStr = 0;
     size_t lblFileWriteInt = 0;
     size_t lblFileFmtDouble = 0;
     size_t lblFileWriteDouble = 0;
@@ -168,6 +169,7 @@ public:
         lblFileWrite     = enc.createLabel();
         lblIntToBuf      = enc.createLabel();
         lblIntToStr      = enc.createLabel();
+        lblUIntToStr     = enc.createLabel();
         lblFileWriteInt  = enc.createLabel();
         lblFileFmtDouble = enc.createLabel();
         lblFileWriteDouble = enc.createLabel();
@@ -1277,6 +1279,7 @@ private:
         tailCallImport("fwrite");
 
         emitNumberToString(lblIntToStr, offFmtIntString);
+        emitNumberToString(lblUIntToStr, pe.addStringLiteralOffset("%llu"));
         emitNumberToString(lblFileFmtDouble, offFmtFloat, true);
         emitFileWriteNumber(lblFileWriteInt, lblIntToStr);
         emitFileWriteNumber(lblFileWriteDouble, lblFileFmtDouble);

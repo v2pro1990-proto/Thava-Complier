@@ -130,14 +130,17 @@ public:
 
     // Truncates X0 to the declared integer width and sign-extends it back:
     // <int> = 32-bit, <int16> = 16-bit, <int64> = 64-bit.
+    void narrowIntReg(arm64::Reg reg, const std::string& width) {
+        const auto bits = unsignedWidth(width);
+        if (width == "int64" || bits == 64) return;
+        const auto shift = 64 - (bits ? bits : (width == "int16" ? 16 : 32));
+        enc.lsl_ri(reg, reg, shift);
+        if (bits) enc.lsr_ri(reg, reg, shift);
+        else enc.asr_ri(reg, reg, shift);
+    }
+
     void narrowIntX0(const std::string& width) {
-        if (width == "int64") return;
-        uint32_t bits = (width == "int16") ? 16 : 32;
-        // Shift the whole 64-bit register so the sign bit of the target width
-        // lands in bit 63, then shift back to sign-extend.
-        uint32_t shift = 64 - bits;
-        enc.lsl_ri(arm64::X0, arm64::X0, shift);
-        enc.asr_ri(arm64::X0, arm64::X0, shift);
+        narrowIntReg(arm64::X0, width);
     }
 
     void storeIntVar(int32_t off, VarInfo* v) {
@@ -554,22 +557,14 @@ public:
                 enc.str_imm(arm64::X9, arm64::FP, off);
             } else if (p < 7) {
                 arm64::Reg pReg = static_cast<arm64::Reg>(p + 1);
-                if (params[p].first == ThavaType::INT && pct != "int64") {
-                    uint32_t bits = (pct == "int16") ? 16 : 32;
-                    enc.lsl_ri(pReg, pReg, 64 - bits);
-                    enc.asr_ri(pReg, pReg, 64 - bits);
-                }
+                if (params[p].first == ThavaType::INT) narrowIntReg(pReg, pct);
                 if (params[p].first == ThavaType::FLOAT) roundFloat(pReg);
                 enc.str_imm(pReg, arm64::FP, off);
             } else {
                 // Extra parameters arrive on the caller's stack (AAPCS64: [SP] at entry,
                 // which is [FP + 16] after our stp fp, lr frame).
                 enc.ldr_imm(arm64::X9, arm64::FP, (int32_t)(16 + 8 * (int)(p - 7)));
-                if (params[p].first == ThavaType::INT && pct != "int64") {
-                    uint32_t bits = (pct == "int16") ? 16 : 32;
-                    enc.lsl_ri(arm64::X9, arm64::X9, 64 - bits);
-                    enc.asr_ri(arm64::X9, arm64::X9, 64 - bits);
-                }
+                if (params[p].first == ThavaType::INT) narrowIntReg(arm64::X9, pct);
                 if (params[p].first == ThavaType::FLOAT) roundFloat(arm64::X9);
                 enc.str_imm(arm64::X9, arm64::FP, off);
             }
@@ -822,7 +817,7 @@ public:
     // Evaluates expression and leaves result in X0 (integer/string/bool/ptr)
     // Returns the static ThavaType of the expression
     // ==========================================
-    void emitStringCast(ThavaType srcT) {
+    void emitStringCast(ThavaType srcT, bool unsignedValue = false) {
         if (srcT == ThavaType::STRING || srcT == ThavaType::DECIMAL) return;
         // value -> heap string
         if (srcT == ThavaType::DOUBLE || srcT == ThavaType::FLOAT) {
@@ -837,7 +832,7 @@ public:
             enc.adr_data(arm64::X0, runtime.offStrTrue);
             enc.bindLabel(endLbl);
         } else {
-            enc.bl(runtime.lblIntToStr);
+            enc.bl(unsignedValue ? runtime.lblUIntToStr : runtime.lblIntToStr);
         }
     }
 
@@ -851,7 +846,7 @@ public:
             enc.adr_data(arm64::X0, emitter.addStringLiteralOffset("none"));
         } else if (type == ThavaType::INT || type == ThavaType::FLOAT || type == ThavaType::DOUBLE ||
                    type == ThavaType::BOOL || type == ThavaType::STRING || type == ThavaType::DECIMAL) {
-            emitStringCast(type);
+            emitStringCast(type, part->unsignedBits != 0);
         } else {
             std::cerr << "[ARM64 Codegen Error]: This value cannot be interpolated as a string on ARM64.\n";
             exit(1);
@@ -1430,8 +1425,8 @@ public:
             std::string valStr = lit->getVal();
 
             if (lt == ThavaType::INT) {
-                int64_t val = 0;
-                try { val = std::stoll(valStr); } catch (...) {}
+                uint64_t val = 0;
+                try { val = lit->unsignedBits ? std::stoull(valStr) : uint64_t(std::stoll(valStr)); } catch (...) {}
                 enc.mov_ri64(arm64::X0, val);
                 return ThavaType::INT;
             } else if (lt == ThavaType::BOOL) {
@@ -1635,13 +1630,19 @@ public:
                 return ThavaType::INT;
             } else if (op == "/" || op == "//") {
                 checkIntegerDivisor(arm64::X0);
-                enc.sdiv_rrr(arm64::X0, arm64::X1, arm64::X0);
+                if (bin->unsignedOperands) enc.udiv_rrr(arm64::X0, arm64::X1, arm64::X0);
+                else enc.sdiv_rrr(arm64::X0, arm64::X1, arm64::X0);
                 return ThavaType::INT;
             } else if (op == "%") {
                 checkIntegerDivisor(arm64::X0);
-                enc.sdiv_rrr(arm64::X2, arm64::X1, arm64::X0);
+                if (bin->unsignedOperands) enc.udiv_rrr(arm64::X2, arm64::X1, arm64::X0);
+                else enc.sdiv_rrr(arm64::X2, arm64::X1, arm64::X0);
                 enc.mul_rrr(arm64::X2, arm64::X2, arm64::X0);
                 enc.sub_rrr(arm64::X0, arm64::X1, arm64::X2);
+                return ThavaType::INT;
+            } else if (op == "bshl" || op == "bshr") {
+                if (op == "bshl") enc.lsl_rrr(arm64::X0, arm64::X1, arm64::X0);
+                else enc.rightShift_rrr(arm64::X0, arm64::X1, arm64::X0, !bin->unsignedOperands);
                 return ThavaType::INT;
             } else if (op == "band") {
                 enc.and_rrr(arm64::X0, arm64::X1, arm64::X0);
@@ -1662,19 +1663,19 @@ public:
                 return ThavaType::BOOL;
             } else if (op == "<") {
                 enc.cmp_rr(arm64::X1, arm64::X0);
-                enc.cset(arm64::X0, arm64::LT);
+                enc.cset(arm64::X0, bin->unsignedOperands ? arm64::CC : arm64::LT);
                 return ThavaType::BOOL;
             } else if (op == "<=") {
                 enc.cmp_rr(arm64::X1, arm64::X0);
-                enc.cset(arm64::X0, arm64::LE);
+                enc.cset(arm64::X0, bin->unsignedOperands ? arm64::LS : arm64::LE);
                 return ThavaType::BOOL;
             } else if (op == ">") {
                 enc.cmp_rr(arm64::X1, arm64::X0);
-                enc.cset(arm64::X0, arm64::GT);
+                enc.cset(arm64::X0, bin->unsignedOperands ? arm64::HI : arm64::GT);
                 return ThavaType::BOOL;
             } else if (op == ">=") {
                 enc.cmp_rr(arm64::X1, arm64::X0);
-                enc.cset(arm64::X0, arm64::GE);
+                enc.cset(arm64::X0, bin->unsignedOperands ? arm64::CS : arm64::GE);
                 return ThavaType::BOOL;
             } else if (op == "and") {
                 enc.cmp_ri(arm64::X1, 0);
@@ -1874,6 +1875,10 @@ public:
                 return type;
             }
             ThavaType dstT = c->targetType;
+            if (dstT == ThavaType::INT && srcT == ThavaType::INT) {
+                narrowIntX0(c->customTarget);
+                return dstT;
+            }
 
             if (dstT == ThavaType::INT && srcT == ThavaType::STRING) {
                 enc.bl(runtime.lblAtoi);
@@ -1901,7 +1906,7 @@ public:
                 return ThavaType::INT;
             }
             if (dstT == ThavaType::STRING && srcT != ThavaType::STRING) {
-                emitStringCast(srcT);
+                emitStringCast(srcT, c->expr->unsignedBits != 0);
                 return ThavaType::STRING;
             }
             // A cast to a collection type is only a type annotation (e.g. <lst>[...]);
@@ -3582,8 +3587,11 @@ public:
     // ==========================================
     // Print a literal piece of text (no newline)
     // ==========================================
-    void emitPrintValueRaw(ThavaType t) {
-        if (t == ThavaType::BOXED || t == ThavaType::MULTYPE) {
+    void emitPrintValueRaw(ThavaType t, bool unsignedValue = false) {
+        if (unsignedValue && t == ThavaType::INT) {
+            emitStringCast(t, true);
+            enc.bl(runtime.lblPrintStr);
+        } else if (t == ThavaType::BOXED || t == ThavaType::MULTYPE) {
             if (t == ThavaType::BOXED) emitBoxedString();
             else emitMultypeString();
             enc.bl(runtime.lblPrintStr);
@@ -4316,7 +4324,8 @@ public:
         if (auto cout = dynamic_cast<ConsOutNode*>(node)) {
             auto* ending = cout->getEnding();
             if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(cout->getExpr())) {
-                for (const auto& part : interpolation->parts) emitPrintValueRaw(compileExpression(part.get()));
+                for (const auto& part : interpolation->parts)
+                    emitPrintValueRaw(compileExpression(part.get()), part->unsignedBits != 0);
                 if (ending) {
                     compileExpression(ending, ThavaType::STRING);
                     enc.bl(runtime.lblPrintStr);
@@ -4325,7 +4334,10 @@ public:
             }
 
             ThavaType t = compileExpression(cout->getExpr());
-            if (ending && t == ThavaType::DICT) {
+            if (t == ThavaType::INT && cout->getExpr()->unsignedBits) {
+                emitStringCast(t, true);
+                enc.bl(ending ? runtime.lblPrintStr : runtime.lblPrintStrNL);
+            } else if (ending && t == ThavaType::DICT) {
                 emitPrintDict(false);
             } else if (ending && t != ThavaType::LIST && t != ThavaType::TUPLE) {
                 emitPrintValueRaw(t);
@@ -4730,21 +4742,13 @@ public:
                 enc.str_imm(arm64::X9, arm64::FP, off);
             } else if (p < 8) {
                 arm64::Reg pReg = static_cast<arm64::Reg>(p);
-                if (func->params[p].first == ThavaType::INT && pct != "int64") {
-                    uint32_t bits = (pct == "int16") ? 16 : 32;
-                    enc.lsl_ri(pReg, pReg, bits);
-                    enc.asr_ri(pReg, pReg, bits);
-                }
+                if (func->params[p].first == ThavaType::INT) narrowIntReg(pReg, pct);
                 if (func->params[p].first == ThavaType::FLOAT) roundFloat(pReg);
                 enc.str_imm(pReg, arm64::FP, off);
             } else {
                 // Extra parameters arrive on the caller's stack (AAPCS64).
                 enc.ldr_imm(arm64::X9, arm64::FP, (int32_t)(16 + 8 * (int)(p - 8)));
-                if (func->params[p].first == ThavaType::INT && pct != "int64") {
-                    uint32_t bits = (pct == "int16") ? 16 : 32;
-                    enc.lsl_ri(arm64::X9, arm64::X9, bits);
-                    enc.asr_ri(arm64::X9, arm64::X9, bits);
-                }
+                if (func->params[p].first == ThavaType::INT) narrowIntReg(arm64::X9, pct);
                 if (func->params[p].first == ThavaType::FLOAT) roundFloat(arm64::X9);
                 enc.str_imm(arm64::X9, arm64::FP, off);
             }

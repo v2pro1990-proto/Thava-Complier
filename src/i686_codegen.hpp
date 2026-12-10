@@ -102,6 +102,7 @@ class Codegen {
     size_t returnLabel = 0;
     size_t writeLabel = enc.label(), printStringLabel = enc.label(), printIntLabel = enc.label();
     size_t compareStringsLabel = enc.label(), divideLabel = enc.label(), errorLabel = enc.label();
+    size_t unsignedDivideLabel = enc.label();
     uint32_t stdoutSlot = 0, stdinSlot = 0;
     size_t readLineLabel = enc.label(), readByteLabel = enc.label();
     bool readUsed = false;
@@ -321,8 +322,14 @@ class Codegen {
             unsupported("This type conversion");
         if (expected == ThavaType::FLOAT) floatCast(2);
         if (expected == ThavaType::INT && width != "int64") {
-            if (width == "int16") enc.signExtendWord();
-            enc.signExtend();
+            const auto bits = unsignedWidth(width);
+            if (!bits) {
+                if (width == "int16") enc.signExtendWord();
+                enc.signExtend();
+            } else if (bits < 64) {
+                if (bits < 32) enc.alu(And, EAX, (uint32_t(1) << bits) - 1);
+                enc.alu(Xor, EDX, EDX);
+            }
         }
     }
 
@@ -388,7 +395,8 @@ class Codegen {
         return op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=";
     }
 
-    ThavaType emitBinary(const std::string& op, ThavaType left, ThavaType right) {
+    ThavaType emitBinary(const std::string& op, ThavaType left, ThavaType right,
+                         bool unsignedOperands = false) {
         if (left == ThavaType::UNKNOWN || right == ThavaType::UNKNOWN ||
             ((op == "==" || op == "!=") && collection(left) && collection(right)))
             return emitValueBinary(op, left, right);
@@ -463,7 +471,7 @@ class Codegen {
                 const auto low = enc.label(), no = enc.label();
                 enc.alu(Cmp, ESI, EDX);
                 enc.jump(Equal, low);
-                enc.jump(condition(op, false), yes);
+                enc.jump(condition(op, unsignedOperands), yes);
                 enc.jump(no);
                 enc.bind(low);
                 enc.alu(Cmp, ECX, EAX);
@@ -495,7 +503,7 @@ class Codegen {
             enc.unary(4, ECX); // MUL EDX:EAX = EAX * ECX
             enc.alu(Add, EDX, ESI);
         } else if (op == "/" || op == "//" || op == "%") {
-            enc.call(divideLabel);
+            enc.call(unsignedOperands ? unsignedDivideLabel : divideLabel);
             if (op == "%") {
                 enc.mov(EAX, EDI);
                 enc.mov(EDX, ECX);
@@ -517,8 +525,9 @@ class Codegen {
             enc.jump(Below, small);
             if (rightShift) {
                 enc.mov(EAX, EDX);
-                enc.shift(7, EDX, 31); // SAR
-                enc.shiftCL(7, EAX);
+                if (unsignedOperands) enc.alu(Xor, EDX, EDX);
+                else enc.shift(7, EDX, 31); // SAR
+                enc.shiftCL(unsignedOperands ? 5 : 7, EAX);
             } else {
                 enc.mov(EDX, EAX);
                 enc.alu(Xor, EAX, EAX);
@@ -527,7 +536,7 @@ class Codegen {
             enc.jump(done);
             enc.bind(small);
             enc.shiftPairCL(rightShift, rightShift ? EAX : EDX, rightShift ? EDX : EAX);
-            enc.shiftCL(rightShift ? 7 : 4, rightShift ? EDX : EAX);
+            enc.shiftCL(rightShift ? (unsignedOperands ? 5 : 7) : 4, rightShift ? EDX : EAX);
             enc.bind(done);
         } else {
             unsupported("Integer operator '" + op + "'");
@@ -648,7 +657,7 @@ class Codegen {
         return node->method == "startswith" || node->method == "endswith" ? ThavaType::BOOL : ThavaType::INT;
     }
 
-    void formatScalar(ThavaType type) {
+    void formatScalar(ThavaType type, bool unsignedValue = false) {
         if (type == ThavaType::STRING || type == ThavaType::DECIMAL) return;
         if (type == ThavaType::BOOL) {
             const auto isTrue = enc.label(), done = enc.label();
@@ -685,7 +694,8 @@ class Codegen {
         if (type != ThavaType::INT && !floating(type)) unsupported("Formatting this type");
         pushAllocationContext();
         saveValue();
-        callRuntime(floating(type) ? runtime::rt_format_float : runtime::rt_format_int, 16);
+        callRuntime(floating(type) ? runtime::rt_format_float :
+                    (unsignedValue ? runtime::rt_format_uint : runtime::rt_format_int), 16);
         enc.alu(Xor, EDX, EDX);
     }
 
@@ -1740,10 +1750,10 @@ class Codegen {
         if (auto binary = dynamic_cast<BinaryOpNode*>(node); binary && binary->decimalOp >= 0)
             return emitDecimalOperation(binary->decimalOp, binary->left.get(), binary->right.get());
         if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(node)) {
-            formatScalar(expression(interpolation->parts.front().get()));
+            formatScalar(expression(interpolation->parts.front().get()), interpolation->parts.front()->unsignedBits != 0);
             for (size_t i = 1; i < interpolation->parts.size(); ++i) {
                 saveValue();
-                formatScalar(expression(interpolation->parts[i].get()));
+                formatScalar(expression(interpolation->parts[i].get()), interpolation->parts[i]->unsignedBits != 0);
                 emitBinary("+", ThavaType::STRING, ThavaType::STRING);
             }
             return ThavaType::STRING;
@@ -1752,7 +1762,7 @@ class Codegen {
             const auto type = lit->getLitType();
             const auto value = lit->getVal();
             if (type == ThavaType::STRING) stringValue(value);
-            else if (type == ThavaType::INT) integer(std::stoll(value));
+            else if (type == ThavaType::INT) integer(lit->unsignedBits ? std::stoull(value) : uint64_t(std::stoll(value)));
             else if (type == ThavaType::BOOL) integer(value == "true");
             else if (type == ThavaType::NONE) integer(0);
             else if (floating(type)) {
@@ -1866,7 +1876,7 @@ class Codegen {
             }
             saveValue();
             const auto right = expression(op->right.get());
-            return emitBinary(op->op, left, right);
+            return emitBinary(op->op, left, right, op->unsignedOperands);
         }
         if (auto press = dynamic_cast<KeyPressNode*>(node)) return emitKeyPress(*press);
         if (auto input = dynamic_cast<InputNode*>(node)) {
@@ -1881,7 +1891,7 @@ class Codegen {
         }
         if (auto cast = dynamic_cast<CastNode*>(node)) {
             const auto type = expression(cast->expr.get());
-            if (cast->targetType == ThavaType::STRING) formatScalar(type);
+            if (cast->targetType == ThavaType::STRING) formatScalar(type, cast->expr->unsignedBits != 0);
             else if (type == ThavaType::STRING && (cast->targetType == ThavaType::INT || floating(cast->targetType))) {
                 parseScalar(cast->targetType);
                 if (cast->targetType == ThavaType::INT)
@@ -1964,10 +1974,10 @@ class Codegen {
         unsupported("This expression");
     }
 
-    void print(ThavaType type) {
-        if (type == ThavaType::INT) enc.call(printIntLabel);
+    void print(ThavaType type, bool unsignedValue = false) {
+        if (type == ThavaType::INT && !unsignedValue) enc.call(printIntLabel);
         else {
-            formatScalar(type);
+            formatScalar(type, unsignedValue);
             enc.call(printStringLabel);
         }
     }
@@ -1981,9 +1991,9 @@ class Codegen {
 
     void printLine(ASTNode* node, ASTNode* ending) {
         if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(node)) {
-            for (const auto& part : interpolation->parts) print(expression(part.get()));
+            for (const auto& part : interpolation->parts) print(expression(part.get()), part->unsignedBits != 0);
         } else {
-            print(expression(node));
+            print(expression(node), node->unsignedBits != 0);
         }
         if (ending) print(expression(ending));
         else printText("\n");
@@ -2879,10 +2889,10 @@ class Codegen {
         enc.ret();
     }
 
-    void emitDivision() {
-        // Signed division via unsigned restoring division. Inputs ESI:ECX and
+    void emitDivision(bool unsignedOperands) {
+        // Restoring division with optional sign handling. Inputs ESI:ECX and
         // EDX:EAX. Return quotient EDX:EAX and remainder ECX:EDI.
-        enc.bind(divideLabel);
+        enc.bind(unsignedOperands ? unsignedDivideLabel : divideLabel);
         const auto lhsReady = enc.label(), rhsReady = enc.label(), nonzero = enc.label();
         const auto step = enc.label(), subtract = enc.label(), advance = enc.label();
         const auto quotientReady = enc.label(), remainderReady = enc.label();
@@ -2895,14 +2905,16 @@ class Codegen {
         enc.mov(EDI, EAX);
         enc.mov(EAX, ECX);
         enc.mov(ECX, EDX);
-        enc.alu(Cmp, ESI, 0);
-        enc.jump(GreaterEqual, lhsReady);
-        negate(EAX, ESI);
-        enc.bind(lhsReady);
-        enc.alu(Cmp, ECX, 0);
-        enc.jump(GreaterEqual, rhsReady);
-        negate(EDI, ECX);
-        enc.bind(rhsReady);
+        if (!unsignedOperands) {
+            enc.alu(Cmp, ESI, 0);
+            enc.jump(GreaterEqual, lhsReady);
+            negate(EAX, ESI);
+            enc.bind(lhsReady);
+            enc.alu(Cmp, ECX, 0);
+            enc.jump(GreaterEqual, rhsReady);
+            negate(EDI, ECX);
+            enc.bind(rhsReady);
+        }
         enc.mov(EDX, EDI);
         enc.alu(Or, EDX, ECX);
         enc.jump(NotEqual, nonzero);
@@ -2930,16 +2942,18 @@ class Codegen {
         enc.mov(EDI, EBX);
         enc.mov(ECX, EDX);
         enc.mov(EDX, ESI);
-        enc.load(ESI, EBP, -8);
-        enc.alu(Cmp, ESI, 0);
-        enc.jump(GreaterEqual, remainderReady);
-        negate(EDI, ECX);
-        enc.bind(remainderReady);
-        enc.load(EBX, EBP, -12);
-        enc.alu(Xor, ESI, EBX);
-        enc.jump(NotSign, quotientReady);
-        negate(EAX, EDX);
-        enc.bind(quotientReady);
+        if (!unsignedOperands) {
+            enc.load(ESI, EBP, -8);
+            enc.alu(Cmp, ESI, 0);
+            enc.jump(GreaterEqual, remainderReady);
+            negate(EDI, ECX);
+            enc.bind(remainderReady);
+            enc.load(EBX, EBP, -12);
+            enc.alu(Xor, ESI, EBX);
+            enc.jump(NotSign, quotientReady);
+            negate(EAX, EDX);
+            enc.bind(quotientReady);
+        }
         enc.load(EBX, EBP, -4);
         enc.leave();
         enc.ret();
@@ -3655,7 +3669,8 @@ public:
             for (const auto& method : entry.second.methods) emitFunction(method.second);
         }
         emitOutput();
-        emitDivision();
+        emitDivision(false);
+        emitDivision(true);
         emitUnwind();
         emitInput();
         emitFileCallbacks();

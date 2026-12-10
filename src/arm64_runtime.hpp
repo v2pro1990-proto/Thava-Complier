@@ -85,6 +85,8 @@ public:
     size_t lblFileWrite = 0;
     size_t lblIntToBuf = 0;
     size_t lblIntToStr = 0;
+    size_t lblUIntToStr = 0;
+    size_t lblUIntToBuf = 0;
     size_t lblFileWriteInt = 0;
     size_t lblFileFmtDouble = 0;
     size_t lblFileWriteDouble = 0;
@@ -153,6 +155,8 @@ public:
         lblFileWrite    = enc.createLabel();
         lblIntToBuf     = enc.createLabel();
         lblIntToStr     = enc.createLabel();
+        lblUIntToStr    = enc.createLabel();
+        lblUIntToBuf    = enc.createLabel();
         lblFileWriteInt = enc.createLabel();
         lblFileFmtDouble= enc.createLabel();
         lblFileWriteDouble = enc.createLabel();
@@ -254,7 +258,8 @@ public:
         emitFileClose();
         emitFileWrite();
         emitIntToBuf();
-        emitIntToStr();
+        emitIntToStr(false);
+        emitIntToStr(true);
         emitFileWriteInt();
         emitFileFmtDouble();
         emitFileWriteDouble();
@@ -1849,8 +1854,8 @@ private:
     // int_to_buf(buf X0, val X1) -> X0 = end pointer
     // ==========================================
     // int_to_str(X0 = value) -> X0 = heap string
-    void emitIntToStr() {
-        enc.bindLabel(lblIntToStr);
+    void emitIntToStr(bool unsignedValue) {
+        enc.bindLabel(unsignedValue ? lblUIntToStr : lblIntToStr);
         enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -32);
         enc.mov_rr(arm64::FP, arm64::SP);
         enc.str_imm(arm64::X0, arm64::FP, 16);
@@ -1858,14 +1863,20 @@ private:
         enc.bl(lblMalloc);
         enc.str_imm(arm64::X0, arm64::FP, 24); // keep the buffer start
         enc.ldr_imm(arm64::X1, arm64::FP, 16);
-        enc.bl(lblIntToBuf); // returns one past the last digit
+        enc.bl(unsignedValue ? lblUIntToBuf : lblIntToBuf);
         enc.ldr_imm(arm64::X0, arm64::FP, 24);
         enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 32);
         enc.ret();
     }
 
     void emitIntToBuf() {
+        const auto setup = enc.createLabel();
+        enc.bindLabel(lblUIntToBuf);
+        enc.movz(arm64::X8, 1, 0);
+        enc.b(setup);
         enc.bindLabel(lblIntToBuf);
+        enc.movz(arm64::X8, 0, 0);
+        enc.bindLabel(setup);
         // 80-byte scratch; the top (SP+64) stays below the caller's SP so the
         // caller's saved FP/LR (stored at [callerSP]) is never touched.
         enc.sub_rri(arm64::SP, arm64::SP, 80);
@@ -1878,6 +1889,7 @@ private:
         size_t copyLoop = enc.createLabel();
         size_t finLbl = enc.createLabel();
 
+        enc.cbnz(arm64::X8, posLbl);
         enc.cmp_ri(arm64::X2, 0);
         enc.b_cond(arm64::GE, posLbl);
         enc.movz(arm64::X10, 1, 0);

@@ -38,13 +38,15 @@ public:
     // Check if an AST expression is pure (free of side effects)
     bool isPure(const ASTNode* node) {
         if (!node) return true;
+        if (node->unsignedBits) return false;
         if (dynamic_cast<const LiteralNode*>(node)) return true;
         if (auto var = dynamic_cast<const VarNode*>(node))
             return var->narrowedType == ThavaType::UNKNOWN;
         if (auto u = dynamic_cast<const UnaryMinusNode*>(node)) return !u->decimalArithmetic && isPure(u->expr.get());
         if (auto u = dynamic_cast<const UnaryNotNode*>(node)) return isPure(u->expr.get());
         if (auto u = dynamic_cast<const UnaryBNotNode*>(node)) return isPure(u->expr.get());
-        if (auto b = dynamic_cast<const BinaryOpNode*>(node)) return b->decimalOp < 0 && isPure(b->left.get()) && isPure(b->right.get());
+        if (auto b = dynamic_cast<const BinaryOpNode*>(node))
+            return b->decimalOp < 0 && !b->unsignedOperands && isPure(b->left.get()) && isPure(b->right.get());
         if (auto c = dynamic_cast<const CastNode*>(node)) return isPure(c->expr.get());
         if (auto cond = dynamic_cast<const ConditionalExprNode*>(node)) {
             return isPure(cond->condition.get()) && isPure(cond->trueExpr.get()) && isPure(cond->falseExpr.get());
@@ -122,6 +124,9 @@ public:
     // Expression Constant Folder
     ASTPtr foldExpr(ASTPtr expr) {
         if (!expr) return nullptr;
+        if (expr->unsignedBits) return expr;
+        if (auto* binary = dynamic_cast<BinaryOpNode*>(expr.get()); binary && binary->unsignedOperands) return expr;
+        if (auto* cast = dynamic_cast<CastNode*>(expr.get()); cast && cast->expr->unsignedBits) return expr;
         const auto span = expr->span;
         return located(span, foldExprImpl(std::move(expr)));
     }
@@ -432,6 +437,9 @@ public:
     // Replace only complete scalar expressions. This avoids changing the type
     // or evaluation of an operand inside a call, cast, or mixed expression.
     std::unique_ptr<LiteralNode> evaluateLocalScalar(const ASTNode* expr, const LocalConstants& constants) {
+        if (!expr || expr->unsignedBits) return nullptr;
+        if (const auto* binary = dynamic_cast<const BinaryOpNode*>(expr); binary && binary->unsignedOperands)
+            return nullptr;
         if (const auto* literal = dynamic_cast<const LiteralNode*>(expr)) {
             if (isLocalScalar(literal)) return std::make_unique<LiteralNode>(*literal);
             return nullptr;
@@ -633,7 +641,7 @@ public:
         // Step 1: Detect leaf inlinable functions (explicit inline functions or -O3)
         for (const auto& stmt : ast) {
             if (auto func = dynamic_cast<FunctionDeclNode*>(stmt.get())) {
-                if (g_unionReturns.count(func->name)) continue;
+                if (g_unionReturns.count(func->name) || unsignedWidth(func->customReturnType)) continue;
                 if (func->isInline || optLevel >= 3) {
                     if (func->body.size() == 1) {
                         if (auto ret = dynamic_cast<ReturnNode*>(func->body[0].get())) {

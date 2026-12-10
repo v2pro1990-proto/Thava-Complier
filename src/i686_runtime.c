@@ -224,12 +224,19 @@ static u32 digit(u64 *value) {
     return rem;
 }
 
-char *rt_format_int(i64 value, Allocate allocate, u32 image) {
+static char *format_integer(u64 number, int negative, Allocate allocate, u32 image) {
     char buffer[24], *end = buffer + sizeof(buffer), *cursor = end;
-    u64 number = value < 0 ? 0 - (u64)value : (u64)value;
     do { *--cursor = '0' + digit(&number); } while (number);
-    if (value < 0) *--cursor = '-';
+    if (negative) *--cursor = '-';
     return slice(cursor, end - cursor, allocate, image);
+}
+
+char *rt_format_int(i64 value, Allocate allocate, u32 image) {
+    return format_integer(value < 0 ? 0 - (u64)value : (u64)value, value < 0, allocate, image);
+}
+
+char *rt_format_uint(u64 value, Allocate allocate, u32 image) {
+    return format_integer(value, 0, allocate, image);
 }
 
 char *rt_format_float(u64 bits, Allocate allocate, u32 image) {
