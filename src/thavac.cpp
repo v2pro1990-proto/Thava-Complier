@@ -9383,11 +9383,8 @@ inline std::string _thava_read_console_line() {
               << "    return value;\n"
               << "}\n\n"
               << "inline std::string _thava_index(const std::string& s, long long idx) {\n"
-              << "    long long n = (long long)s.size();\n"
-              << "    if (n == 0) return \"\";\n"
-              << "    long long i = idx;\n"
-              << "    if (i < 0) i += n;\n"
-              << "    return _thava_str_getsubstring(s, i + 1, i + 1);\n"
+              << "    if (idx < 0 || static_cast<unsigned long long>(idx) >= s.size()) return \"\";\n"
+              << "    return _thava_str_getsubstring(s, idx + 1, idx + 1);\n"
               << "}\n\n"
               // Compare ThavaValue values (used for removeval by value and 'in' / '==' operators)
               << "inline bool _thava_value_equals(const ThavaValue& a, const ThavaValue& b) {\n"

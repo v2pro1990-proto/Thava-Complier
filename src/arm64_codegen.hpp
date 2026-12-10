@@ -1874,6 +1874,11 @@ public:
             }
             ThavaType dstT = c->targetType;
 
+            if (dstT == ThavaType::INT && srcT == ThavaType::STRING) {
+                enc.bl(runtime.lblAtoi);
+                narrowIntX0(c->customTarget);
+                return ThavaType::INT;
+            }
             if ((dstT == ThavaType::DOUBLE || dstT == ThavaType::FLOAT) &&
                 srcT != ThavaType::DOUBLE && srcT != ThavaType::FLOAT) {
                 // int/ptr -> double (doubles are stored as raw 64-bit patterns in X0)
@@ -2031,7 +2036,7 @@ public:
                 enc.mov_rr(arm64::X2, arm64::X1);         // b = index + 1
                 enc.ldr_imm(arm64::X0, arm64::SP, 0);     // s
                 enc.add_rri(arm64::SP, arm64::SP, 16);
-                enc.movz(arm64::X3, 0, 0);
+                enc.movz(arm64::X3, 1, 0);
                 enc.bl(runtime.lblSubstrRange);
                 return ThavaType::STRING;
             }

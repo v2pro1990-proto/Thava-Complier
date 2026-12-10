@@ -484,10 +484,15 @@ public:
         enc.bindLabel(loopSkipWhite);
         enc.movzx_rm8(x86::RDX, x86::RCX, 0);
         enc.cmp_ri32(x86::RDX, ' ');
-        enc.je(checkSign);
-        enc.cmp_ri32(x86::RDX, '\t');
-        enc.je(checkSign);
-        enc.jmp(checkSign);
+        size_t skipWhite = enc.createLabel();
+        enc.je(skipWhite);
+        enc.cmp_ri32(x86::RDX, 9);
+        enc.jl(checkSign);
+        enc.cmp_ri32(x86::RDX, 13);
+        enc.jg(checkSign);
+        enc.bindLabel(skipWhite);
+        enc.inc_r(x86::RCX);
+        enc.jmp(loopSkipWhite);
 
         enc.bindLabel(checkSign);
         enc.cmp_ri32(x86::RDX, '-');

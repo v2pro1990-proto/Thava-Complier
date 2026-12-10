@@ -1043,6 +1043,7 @@ The three string case methods and `key.input.upper` / `key.input.lower` use Unic
 * `s.split(<str> delimiter) -> <lst>`: Splits string into a list of substrings.
 * `s.startswith(<str> prefix) -> <bl>`: Returns `true` if string starts with `prefix`.
 * `s.endswith(<str> suffix) -> <bl>`: Returns `true` if string ends with `suffix`.
+* `s[index] -> <str>` returns one Unicode code point at a zero-based index. Negative or out-of-range indexes return `""`.
 * `s.getsubstring(<int> start, <int> end) -> <str>` takes a one-based, inclusive range of Unicode code points on all backends. Bounds are clipped to the string, and an empty or reversed range returns `""`. A combining mark or a code point within a joined emoji counts as a separate position. `s.len()` returns the byte count.
 
 ### List Operations (`<lst>`)

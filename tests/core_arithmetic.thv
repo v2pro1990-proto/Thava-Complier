@@ -22,3 +22,17 @@ try { values[0] /= zero } except Exception { cons.out("caught index /=") }
 try { values[0] %= zero } except Exception { cons.out("caught index %=") }
 values[0] %= denominator
 cons.out("@{number} @{values[0]}")
+
+<str> func char_at(<str> text, <int64> index) {
+    return text[index]
+}
+<int64> func parse_integer(<str> text) {
+    return <int64>(text)
+}
+<str> sample = "Aệ🙂"
+<str> ascii = "ABC"
+<str> negative = " \t-12345"
+<str> positive = "\r\n+678"
+<str> invalid = "  no number"
+cons.out("[@{char_at(sample, 1)}][@{char_at(sample, 2)}][@{char_at(sample, 3)}][@{char_at(ascii, -1)}]")
+cons.out("@{parse_integer(negative)} @{parse_integer(positive)} @{parse_integer(invalid)}")

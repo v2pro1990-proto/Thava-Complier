@@ -1288,7 +1288,11 @@ private:
         size_t loopLbl = enc.createLabel();
         size_t doneLbl = enc.createLabel();
         size_t retLbl = enc.createLabel();
-        size_t plusLbl = enc.createLabel();
+        size_t checkWhite = enc.createLabel();
+        size_t skipWhite = enc.createLabel();
+        size_t checkSign = enc.createLabel();
+        size_t checkPlus = enc.createLabel();
+        size_t skipSign = enc.createLabel();
 
         enc.cbnz(arm64::X0, okLbl);
         enc.movz(arm64::X0, 0, 0);
@@ -1298,13 +1302,30 @@ private:
         enc.movz(arm64::X1, 0, 0);   // i
         enc.movz(arm64::X2, 0, 0);   // acc
         enc.movz(arm64::X5, 1, 0);   // sign
-        enc.ldrb_imm(arm64::X3, arm64::X0, 0);
-        enc.cmp_ri(arm64::X3, '-');
-        enc.b_cond(arm64::NE, plusLbl);
-        enc.movn(arm64::X5, 0, 0);
-        enc.movz(arm64::X1, 1, 0);
 
-        enc.bindLabel(plusLbl);
+        enc.bindLabel(checkWhite);
+        enc.add_rrr(arm64::X6, arm64::X0, arm64::X1);
+        enc.ldrb_imm(arm64::X3, arm64::X6, 0);
+        enc.cmp_ri(arm64::X3, ' ');
+        enc.b_cond(arm64::EQ, skipWhite);
+        enc.cmp_ri(arm64::X3, 9);
+        enc.b_cond(arm64::LT, checkSign);
+        enc.cmp_ri(arm64::X3, 13);
+        enc.b_cond(arm64::GT, checkSign);
+        enc.bindLabel(skipWhite);
+        enc.add_rri(arm64::X1, arm64::X1, 1);
+        enc.b(checkWhite);
+
+        enc.bindLabel(checkSign);
+        enc.cmp_ri(arm64::X3, '-');
+        enc.b_cond(arm64::NE, checkPlus);
+        enc.movn(arm64::X5, 0, 0);
+        enc.b(skipSign);
+        enc.bindLabel(checkPlus);
+        enc.cmp_ri(arm64::X3, '+');
+        enc.b_cond(arm64::NE, loopLbl);
+        enc.bindLabel(skipSign);
+        enc.add_rri(arm64::X1, arm64::X1, 1);
         enc.bindLabel(loopLbl);
         enc.add_rrr(arm64::X6, arm64::X0, arm64::X1);
         enc.ldrb_imm(arm64::X7, arm64::X6, 0);

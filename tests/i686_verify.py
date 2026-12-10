@@ -173,6 +173,7 @@ with tempfile.TemporaryDirectory() as tmp:
             ("core_arithmetic.thv", [
                 "-2 -2 -1", "-2 -7 -7", "ệệ🙂🙂🙂", "ệệ", "caught /", "caught //", "caught %",
                 "caught /=", "caught %=", "caught index /=", "caught index %=", "19 1",
+                "[ệ][🙂][][]", "-12345 678 0",
             ], None),
             ("multype_dynamic.thv", [
                 "1", "1", "xin chào", "2.5", "true", "9007199254740993.123456789012345679",

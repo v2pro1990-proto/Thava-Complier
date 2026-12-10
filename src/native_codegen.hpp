@@ -4837,8 +4837,9 @@ public:
                 enc.mov_rr(x86::RDX, x86::RAX);
                 enc.mov_rr(x86::R8, x86::RAX);  // 1-based end
                 enc.mov_rm_rbp(x86::RCX, baseSlot);
-                enc.xor_r32(x86::R9, x86::R9);
+                enc.mov_ri64(x86::R9, 1);
                 enc.call_label(lblStrSubstring);
+                currentFrameOffset = baseSlot + 8;
                 return ThavaType::STRING;
             }
 
