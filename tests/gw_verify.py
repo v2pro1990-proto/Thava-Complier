@@ -76,7 +76,7 @@ unicode_output = (
 expected["unicode_case"] = "\n".join(unicode_output)
 expected["core_arithmetic"] = (
     "-2 -2 -1\n-2 -7 -7\nệệ🙂🙂🙂\nệệ\ncaught /\ncaught //\ncaught %\n"
-    "caught /=\ncaught %=\ncaught index /=\ncaught index %=\n19 1\n[ệ][🙂][][]\n-12345 678 0"
+    "caught /=\ncaught %=\ncaught index /=\ncaught index %=\n19 1\n[ệ][🙂][][]\n-12345 678 0\n42"
 )
 unicode_input = "HÔM NAY TRỜI ĐẸP QUÁ\nhôm nay trời đẹp quá\n"
 

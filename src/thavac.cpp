@@ -1471,6 +1471,7 @@ class VarDeclNode;
 struct Environment {
     std::unordered_map<std::string, ThavaType> variables;
     std::unordered_map<std::string, const VarDeclNode*> constants;
+    std::unordered_map<std::string, const VarDeclNode*> checkedDeclarations;
     std::string functionName;
     std::unordered_set<std::string> writableGlobals;
     // Names declared at the top level of the program (true globals).
@@ -7136,14 +7137,17 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
     }
     if (auto varDecl = dynamic_cast<VarDeclNode*>(node)) {
         // Top-level variables were pre-registered as globals, so their own
-        // declaration is not a duplicate. The type checker may visit a const
-        // declaration again while inferring collection types across calls.
+        // declaration is not a duplicate. Collection inference can also revisit
+        // declarations in top-level blocks that share this environment.
+        const auto previous = env->checkedDeclarations.find(varDecl->varName);
         const auto previousConst = env->constants.find(varDecl->varName);
-        const bool sameConst = previousConst != env->constants.end() && previousConst->second == varDecl;
+        const bool sameDeclaration =
+            (previous != env->checkedDeclarations.end() && previous->second == varDecl) ||
+            (previousConst != env->constants.end() && previousConst->second == varDecl);
         const bool registeredMutableGlobal = env.get() == g_programEnv.get() &&
             env->globals.count(varDecl->varName) && !varDecl->isConst && previousConst == env->constants.end();
         if ((canWriteGlobal(env, varDecl->varName) || env->variables.count(varDecl->varName)) &&
-            !sameConst && !registeredMutableGlobal) {
+            !sameDeclaration && !registeredMutableGlobal) {
             std::cerr << "[Static Type Error]: Variable '" << varDecl->varName 
                       << "' has already been declared in the same scope!\n";
             exit(1);
@@ -7173,6 +7177,7 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         }
         env->define(varDecl->varName, varDecl->varType, varDecl->customTypeName,
                     varDecl->isConst ? varDecl : nullptr);
+        env->checkedDeclarations[varDecl->varName] = varDecl;
         if (!varDecl->unionTypes.empty()) env->unions[varDecl->varName] = varDecl->unionTypes;
         if ((varDecl->varType == ThavaType::LIST || varDecl->varType == ThavaType::TUPLE) &&
             varDecl->initExpr && env->getListElem(varDecl->varName) == ThavaType::UNKNOWN) {

@@ -36,3 +36,11 @@ cons.out("@{number} @{values[0]}")
 <str> invalid = "  no number"
 cons.out("[@{char_at(sample, 1)}][@{char_at(sample, 2)}][@{char_at(sample, 3)}][@{char_at(ascii, -1)}]")
 cons.out("@{parse_integer(negative)} @{parse_integer(positive)} @{parse_integer(invalid)}")
+
+<int> func first_number(<lst> items) {
+    return items[0]
+}
+file.open("inference-scope.txt", "w") as inference_file {
+    <lst> local_values = [42]
+    cons.out(first_number(local_values))
+}
