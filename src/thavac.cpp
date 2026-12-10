@@ -3789,7 +3789,7 @@ static void coerceDecimal(ASTPtr& expr, const std::shared_ptr<Environment>& env,
     exit(1);
 }
 
-// AST node for built-in random functions (rand, randint, randres)
+// AST node for built-in random functions.
 class RandCallNode : public ASTNode {
 public:
     std::string funcName;
@@ -3809,6 +3809,9 @@ public:
                 std::cerr << "Error: rand() accepts 0 or 2 arguments!\n";
                 exit(1);
             }
+        } else if (funcName == "randsecint") {
+            if (args.empty()) return "(_thava_rand_secure(INT64_MIN, INT64_MAX))";
+            return "(_thava_rand_secure(" + args[0]->generateCode() + ", " + args[1]->generateCode() + "))";
         } else if (funcName == "randint") {
             if (args.empty()) {
                 return "(_thava_rand_int(0, 10))";
@@ -3831,7 +3834,16 @@ public:
         }
     }
 
-    ThavaType getType(std::shared_ptr<Environment>) override {
+    ThavaType getType(std::shared_ptr<Environment> env) override {
+        if (funcName == "randsecint") {
+            if (!args.empty() && args.size() != 2)
+                diag::fail("randsecint() accepts zero or two arguments.", span);
+            for (const auto& arg : args) {
+                if (arg->getType(env) != ThavaType::INT)
+                    diag::fail("randsecint() bounds must be integers.", arg->span);
+            }
+            return ThavaType::INT;
+        }
         if (funcName == "rand") return ThavaType::DOUBLE;
         if (funcName == "randint") return ThavaType::INT;
         return ThavaType::UNKNOWN; 
@@ -4393,6 +4405,12 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                       const std::string& currentBaseClassName = "", bool allowUnion = false) {
     if (!expr) return;
     diag::Scope location(expr->span);
+    if (auto* random = dynamic_cast<RandCallNode*>(expr); random && random->funcName == "randsecint") {
+        random->getType(env);
+        for (const auto& arg : random->args)
+            checkExpr(arg.get(), env, currentClassName, currentBaseClassName);
+        return;
+    }
     if (!g_cMetadataFiles.empty()) {
         if (auto* constructor = dynamic_cast<StructInstantiateNode*>(expr)) {
             const auto layout = g_cRecordLayouts.find(constructor->structName);
@@ -5112,7 +5130,8 @@ class Parser {
                 else if (name == "to_double") targetType = ThavaType::DOUBLE;
                 return std::make_unique<CastNode>(targetType, std::move(arg));
             }
-            if (name == "rand" || name == "randint" || name == "randres") {
+            if (name == "rand" || name == "randint" || name == "randres" || name == "randsecint") {
+                const auto randomSpan = peek().span;
                 advance(); // Skip function name
                 if (match(TokenType::LPAREN)) {
                     std::vector<ASTPtr> args;
@@ -5134,7 +5153,8 @@ class Parser {
                         std::cerr << "Parser Error: Missing closing ')' in function call " << name << "!\n";
                         exit(1);
                     }
-                    return std::make_unique<RandCallNode>(name, std::move(args), std::move(weightExpr));
+                    return located(randomSpan, std::make_unique<RandCallNode>(name, std::move(args),
+                                                                             std::move(weightExpr)));
                 }
                 // If no '(', backtrack as standard variable
                 current--; 
@@ -9178,6 +9198,30 @@ static int _thava_zenity_messagebox(int icon, const std::string& title, const st
               << "    if (min > max) std::swap(min, max);\n"
               << "    std::uniform_int_distribution<long long> dist(min, max);\n"
               << "    return dist(_thava_get_rng());\n"
+              << "}\n\n"
+              << "inline long long _thava_rand_secure(long long min, long long max) {\n"
+              << "    if (min > max) std::swap(min, max);\n"
+              << "    const uint64_t width = uint64_t(max) - uint64_t(min) + 1;\n"
+              << "    const uint64_t threshold = width ? (uint64_t(0) - width) % width : 0;\n"
+              << "    uint64_t sample;\n"
+              << "#ifdef _WIN32\n"
+              << "    using Entropy = LONG (WINAPI*)(void*, unsigned char*, ULONG, ULONG);\n"
+              << "    static const Entropy entropy = []() -> Entropy {\n"
+              << "        const HMODULE module = LoadLibraryExW(L\"bcrypt.dll\", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);\n"
+              << "        return module ? reinterpret_cast<Entropy>(GetProcAddress(module, \"BCryptGenRandom\")) : nullptr;\n"
+              << "    }();\n"
+              << "    do {\n"
+              << "        if (!entropy || entropy(nullptr, reinterpret_cast<unsigned char*>(&sample), sizeof(sample), 2) != 0)\n"
+              << "            throw ThavaException(\"RuntimeError\", \"randsecint(): system randomness unavailable\");\n"
+              << "    } while (sample < threshold);\n"
+              << "#else\n"
+              << "    std::ifstream entropy(\"/dev/urandom\", std::ios::binary);\n"
+              << "    do {\n"
+              << "        if (!entropy.read(reinterpret_cast<char*>(&sample), sizeof(sample)))\n"
+              << "            throw ThavaException(\"RuntimeError\", \"randsecint(): system randomness unavailable\");\n"
+              << "    } while (sample < threshold);\n"
+              << "#endif\n"
+              << "    return static_cast<int64_t>(width ? uint64_t(min) + sample % width : sample);\n"
               << "}\n\n"
               << "inline ThavaValue _thava_rand_choice(const std::vector<ThavaValue>& vec) {\n"
               << "    if (vec.empty()) return ThavaValue();\n"

@@ -417,6 +417,7 @@ public:
     std::optional<uint32_t> randomState;
     size_t randomIntEntry = 0;
     size_t randomRealEntry = 0;
+    size_t randomSecureEntry = 0;
 
     std::optional<size_t> linuxMessageBoxEntry;
     std::optional<size_t> keyPressEntry;
@@ -2486,10 +2487,12 @@ public:
             }
             using namespace arm64;
             const bool real = rc->funcName == "rand";
+            const bool secure = rc->funcName == "randsecint";
             if (!randomState) {
                 randomState = emitter.addDataSlot(16);
                 randomIntEntry = enc.createLabel();
                 randomRealEntry = enc.createLabel();
+                randomSecureEntry = enc.createLabel();
             }
 
             if (rc->args.size() == 2) {
@@ -2505,14 +2508,33 @@ public:
                 enc.ldr_imm(X3, SP, 8);
                 enc.add_rri(SP, SP, 16);
             } else {
-                enc.movz(X2, 0, 0);
-                enc.mov_ri64(X3, real ? 0x3ff0000000000000ULL : 10);
+                if (secure) {
+                    enc.mov_ri64(X2, INT64_MIN);
+                    enc.mov_ri64(X3, INT64_MAX);
+                } else {
+                    enc.movz(X2, 0, 0);
+                    enc.mov_ri64(X3, real ? 0x3ff0000000000000ULL : 10);
+                }
             }
-            enc.adr_data(X0, *randomState);
+            if (secure) {
+                enc.sub_rri(SP, SP, 16);
+                enc.add_rri(X0, SP, 0);
+            } else {
+                enc.adr_data(X0, *randomState);
+            }
             if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>)
                 enc.adr(X1, runtime.importFunction("bcrypt.dll", "BCryptGenRandom"));
             else enc.movz(X1, 0, 0);
-            enc.bl(real ? randomRealEntry : randomIntEntry);
+            enc.bl(secure ? randomSecureEntry : (real ? randomRealEntry : randomIntEntry));
+            if (secure) {
+                const auto success = enc.createLabel();
+                enc.cbnz(X0, success);
+                enc.add_rri(SP, SP, 16);
+                emitThrowCall(nullptr, nullptr, "randsecint(): system randomness unavailable");
+                enc.bindLabel(success);
+                enc.ldr_imm(X0, SP, 0);
+                enc.add_rri(SP, SP, 16);
+            }
             return real ? ThavaType::DOUBLE : ThavaType::INT;
         }
 
@@ -5203,7 +5225,7 @@ public:
         }
         if (randomState) {
             using namespace random_runtime;
-            static_assert(arm64_int < arm64_real);
+            static_assert(arm64_int < arm64_real && arm64_real < arm64_secure);
             constexpr size_t alignment = 4096;
             enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
             const auto first = std::begin(random_runtime::arm64);
@@ -5211,7 +5233,9 @@ public:
             enc.bindLabel(randomIntEntry);
             enc.code.insert(enc.code.end(), first + arm64_int, first + arm64_real);
             enc.bindLabel(randomRealEntry);
-            enc.code.insert(enc.code.end(), first + arm64_real, std::end(random_runtime::arm64));
+            enc.code.insert(enc.code.end(), first + arm64_real, first + arm64_secure);
+            enc.bindLabel(randomSecureEntry);
+            enc.code.insert(enc.code.end(), first + arm64_secure, std::end(random_runtime::arm64));
             enc.code.resize((enc.code.size() + 3) & ~size_t{3});
         }
         if (linuxMessageBoxEntry) {

@@ -34,31 +34,33 @@ static long rng_syscall(long number, long a, long b, long c) {
     return result;
 }
 
+static int rng_entropy(U64 *value, Entropy entropy) {
+    if (entropy) return entropy(0, value, sizeof(*value), 2) == 0;
+
+    long fd;
+    do {
+#if defined(__i386__)
+        fd = rng_syscall(rng_open, (long)"/dev/urandom", 0, 0);
+#else
+        fd = rng_syscall(rng_open, -100, (long)"/dev/urandom", 0);
+#endif
+    } while (fd == -4);
+    if (fd < 0) return 0;
+
+    unsigned count = 0;
+    while (count < sizeof(*value)) {
+        const long n = rng_syscall(rng_read, fd, (long)((char *)value + count), sizeof(*value) - count);
+        if (n == -4) continue;
+        if (n <= 0) break;
+        count += (unsigned)n;
+    }
+    rng_syscall(rng_close, fd, 0, 0);
+    return count == sizeof(*value);
+}
+
 static U64 rng_seed(const void *state, Entropy entropy) {
     U64 seed = 0;
-    if (entropy) {
-        if (entropy(0, &seed, sizeof(seed), 2) == 0) return seed;
-    } else {
-        long fd;
-        do {
-#if defined(__i386__)
-            fd = rng_syscall(rng_open, (long)"/dev/urandom", 0, 0);
-#else
-            fd = rng_syscall(rng_open, -100, (long)"/dev/urandom", 0);
-#endif
-        } while (fd == -4);
-        if (fd >= 0) {
-            unsigned count = 0;
-            while (count < sizeof(seed)) {
-                const long n = rng_syscall(rng_read, fd, (long)((char *)&seed + count), sizeof(seed) - count);
-                if (n == -4) continue;
-                if (n <= 0) break;
-                count += (unsigned)n;
-            }
-            rng_syscall(rng_close, fd, 0, 0);
-            if (count == sizeof(seed)) return seed;
-        }
-    }
+    if (rng_entropy(&seed, entropy)) return seed;
 
     // Retain a usable PRNG if the platform entropy source is unavailable.
 #if defined(__x86_64__) || defined(__i386__)
@@ -123,4 +125,22 @@ U64 RNG_CALL thava_rng_real(U64 *state, Entropy entropy, U64 first, U64 last) {
     const double unit = (I64)(rng_next(state, entropy) >> 11) * 0x1p-53;
     const RngFloat result = {.real = a.real * (1.0 - unit) + b.real * unit};
     return result.bits;
+}
+
+
+// Write the result only after a complete, accepted sample from the OS.
+int RNG_CALL thava_rng_secure(U64 *result, Entropy entropy, I64 first, I64 last) {
+    if (first > last) {
+        const I64 swap = first;
+        first = last;
+        last = swap;
+    }
+    const U64 width = (U64)last - (U64)first + 1;
+    const U64 threshold = width ? rng_mod(0 - width, width) : 0;
+    U64 sample;
+    do {
+        if (!rng_entropy(&sample, entropy)) return 0;
+    } while (sample < threshold);
+    *result = width ? (U64)first + rng_mod(sample, width) : sample;
+    return 1;
 }

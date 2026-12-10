@@ -169,6 +169,7 @@ public:
     std::optional<uint32_t> randomState;
     size_t randomIntEntry = 0;
     size_t randomRealEntry = 0;
+    size_t randomSecureEntry = 0;
 
     std::optional<size_t> linuxMessageBoxEntry;
     std::optional<size_t> messageBoxEntry;
@@ -4386,12 +4387,15 @@ public:
 
             using namespace x86;
             const bool real = randCall->funcName == "rand";
+            const bool secure = randCall->funcName == "randsecint";
             if (!randomState) {
                 randomState = pe.addDataSlot(16);
                 randomIntEntry = enc.createLabel();
                 randomRealEntry = enc.createLabel();
+                randomSecureEntry = enc.createLabel();
             }
-
+            const auto entry = secure ? randomSecureEntry : (real ? randomRealEntry : randomIntEntry);
+            const auto savedFrame = currentFrameOffset;
             currentFrameOffset -= 16;
             maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
             const int32_t first = currentFrameOffset;
@@ -4413,14 +4417,20 @@ public:
                 enc.mov_rm_rbp(R8, first);
                 enc.mov_rm_rbp(R9, last);
             } else {
-                enc.xor_r32(R8, R8);
-                enc.mov_ri64(R9, real ? 0x3ff0000000000000ULL : 10);
+                if (secure) {
+                    enc.mov_ri64(R8, INT64_MIN);
+                    enc.mov_ri64(R9, INT64_MAX);
+                } else {
+                    enc.xor_r32(R8, R8);
+                    enc.mov_ri64(R9, real ? 0x3ff0000000000000ULL : 10);
+                }
             }
-            enc.lea_rip_rdata(RCX, *randomState);
+            if (secure) enc.lea_rm_rbp(RCX, first);
+            else enc.lea_rip_rdata(RCX, *randomState);
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
                 pe.addImport("bcrypt.dll", "BCryptGenRandom");
                 enc.load_iat_func(RDX, "BCryptGenRandom");
-                enc.call_label(real ? randomRealEntry : randomIntEntry);
+                enc.call_label(entry);
             } else {
                 // The ELF entry stack may differ from Win64's call alignment.
                 enc.xor_r32(RDX, RDX);
@@ -4430,13 +4440,21 @@ public:
                 enc.mov_ri64(R11, -16);
                 enc.and_rr(RSP, R11);
                 enc.sub_rsp(32); // Win64 shadow space for the embedded helper.
-                enc.call_label(real ? randomRealEntry : randomIntEntry);
+                enc.call_label(entry);
                 enc.mov_rm_rbp(RSP, currentFrameOffset);
             }
-            if (real) {
+            if (secure) {
+                const auto success = enc.createLabel();
+                enc.test_rr(RAX, RAX);
+                enc.jne(success);
+                emitThrowCall(nullptr, nullptr, "randsecint(): system randomness unavailable");
+                enc.bindLabel(success);
+                enc.mov_rm_rbp(RAX, first);
+            } else if (real) {
                 enc.mov_mr_rbp(first, RAX);
                 enc.movsd_rm_rbp(XMM0, first);
             }
+            currentFrameOffset = savedFrame;
             return real ? ThavaType::DOUBLE : ThavaType::INT;
         }
 
@@ -8892,13 +8910,15 @@ public:
 
         if (randomState) {
             using namespace random_runtime;
-            static_assert(x64_int < x64_real);
+            static_assert(x64_int < x64_real && x64_real < x64_secure);
             const auto first = std::begin(x64);
             enc.code.insert(enc.code.end(), first, first + x64_int);
             enc.bindLabel(randomIntEntry);
             enc.code.insert(enc.code.end(), first + x64_int, first + x64_real);
             enc.bindLabel(randomRealEntry);
-            enc.code.insert(enc.code.end(), first + x64_real, std::end(x64));
+            enc.code.insert(enc.code.end(), first + x64_real, first + x64_secure);
+            enc.bindLabel(randomSecureEntry);
+            enc.code.insert(enc.code.end(), first + x64_secure, std::end(x64));
         }
         if (linuxMessageBoxEntry) {
             using namespace linux_message_box;

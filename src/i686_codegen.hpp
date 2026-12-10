@@ -111,6 +111,7 @@ class Codegen {
     std::optional<uint32_t> scalarRandomState;
     size_t randomIntEntry = 0;
     size_t randomRealEntry = 0;
+    size_t randomSecureEntry = 0;
     uint32_t randomState = UINT32_MAX;
     size_t allocateLabel = enc.label();
     bool allocatorUsed = false;
@@ -1013,8 +1014,9 @@ class Codegen {
     }
 
     ThavaType randomCall(RandCallNode* node) {
-        if (node->funcName == "rand" || node->funcName == "randint") {
+        if (node->funcName == "rand" || node->funcName == "randint" || node->funcName == "randsecint") {
             const bool real = node->funcName == "rand";
+            const bool secure = node->funcName == "randsecint";
             const auto type = real ? ThavaType::DOUBLE : ThavaType::INT;
             if (!node->args.empty() && node->args.size() != 2)
                 unsupported("Random bounds other than a pair");
@@ -1022,12 +1024,13 @@ class Codegen {
                 scalarRandomState = reserveData(16);
                 randomIntEntry = enc.label();
                 randomRealEntry = enc.label();
+                randomSecureEntry = enc.label();
             }
             enc.alu(Sub, ESP, 24);
             if (node->args.empty()) {
-                integer(0);
+                integer(secure ? uint64_t(INT64_MIN) : 0);
                 storeArgument(8);
-                integer(real ? 0x3ff0000000000000ULL : 10ULL);
+                integer(secure ? uint64_t(INT64_MAX) : (real ? 0x3ff0000000000000ULL : 10ULL));
                 storeArgument(16);
             } else {
                 for (size_t i = 0; i < 2; ++i) {
@@ -1035,14 +1038,26 @@ class Codegen {
                     storeArgument(int32_t(8 + 8 * i));
                 }
             }
-            dataAddress(EAX, *scalarRandomState);
+            if (secure) enc.lea(EAX, ESP, 8);
+            else dataAddress(EAX, *scalarRandomState);
             enc.store(ESP, 0, EAX);
             if (windows) loadOsImport("bcrypt.dll", "BCryptGenRandom", 4);
             else {
                 enc.imm(EAX, 0);
                 enc.store(ESP, 4, EAX);
             }
-            enc.call(real ? randomRealEntry : randomIntEntry);
+            enc.call(secure ? randomSecureEntry : (real ? randomRealEntry : randomIntEntry));
+            if (secure) {
+                const auto success = enc.label();
+                enc.alu(Cmp, EAX, 0);
+                enc.jump(NotEqual, success);
+                enc.alu(Add, ESP, 24);
+                LiteralNode error("randsecint(): system randomness unavailable", ThavaType::STRING);
+                raiseException(&error);
+                enc.bind(success);
+                enc.load(EAX, ESP, 8);
+                enc.load(EDX, ESP, 12);
+            }
             enc.alu(Add, ESP, 24);
             return type;
         }
@@ -3707,6 +3722,7 @@ public:
             const auto base = enc.code.size();
             enc.bindAt(randomIntEntry, base + i686_int);
             enc.bindAt(randomRealEntry, base + i686_real);
+            enc.bindAt(randomSecureEntry, base + i686_secure);
             enc.code.insert(enc.code.end(), std::begin(random_runtime::i686), std::end(random_runtime::i686));
         }
         emitMessageBoxHook();

@@ -1024,6 +1024,17 @@ Where supported, `clib` loads shared libraries (`.dll` on Windows, `.so` on Linu
 
 ---
 
+### Secure random integers
+
+`randsecint(min, max)` draws an integer uniformly from the inclusive range. Both bounds must be integers. Reversed bounds are exchanged. With no arguments, `randsecint()` draws from the full signed 64-bit range.
+
+```thava
+<int64> value = randsecint()
+<int> index = randsecint(0, alphabet.len() - 1)
+```
+
+Thava reads directly from the operating system, using `BCryptGenRandom` on Windows and `/dev/urandom` on Linux and iSH. If the source is unavailable, the call raises `RuntimeError`. Use this function to choose characters for passwords or generate random authentication codes. `rand()` and `randint()` remain available for ordinary random sampling.
+
 ## 10. Built-in Collection & String API
 
 Thava variables of string and collection types feature built-in methods with seamless dot-notation syntax:

@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as temporary:
         data = Path(blob).read_bytes()
         symbols = dict((line.split()[-1], int(line.split()[0], 16))
                        for line in run(prefix + "nm", elf).splitlines() if " T thava_rng_" in line)
-        for kind in ("int", "real"):
+        for kind in ("int", "real", "secure"):
             offset = symbols["thava_rng_" + kind]
             if not 0 <= offset < len(data):
                 raise RuntimeError(f"Invalid {kind} entry address for {name}")
