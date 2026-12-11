@@ -1,9 +1,10 @@
 # Thava Programming Language
 
-[![CI Build & Release](https://github.com/v2pro1990-proto/Thava-Complier/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/v2pro1990-proto/Thava-Complier/actions/workflows/ci.yml?query=branch%3Amain)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20ARM64-blue.svg)]()
-[![Standard](https://img.shields.io/badge/C%2B%2B-17-orange.svg)]()
-[![License](https://img.shields.io/badge/license-MIT-green.svg)]()
+[![CI status for main](https://github.com/v2pro1990-proto/Thava-Complier/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/v2pro1990-proto/Thava-Complier/actions/workflows/ci.yml?query=branch%3Amain%20event%3Apush)
+[![Operating systems: Windows and Linux](https://img.shields.io/badge/OS-Windows%20%7C%20Linux-2563eb)](#quick-start)
+[![Targets: x86-64, ARM64, and i686](https://img.shields.io/badge/Targets-x86--64%20%7C%20ARM64%20%7C%20i686-2563eb)](#cli-reference)
+[![Compiler requires C++17](https://img.shields.io/badge/Compiler-C%2B%2B17-64748b)](#building-the-compiler)
+[![MIT License](https://img.shields.io/badge/License-MIT-15803d)](LICENSE)
 
 A systems programming language with direct PE and ELF machine code generation for x86-64, ARM64, and i686, a C++17 transpiler, and embedded-metadata dynamic libraries (`.thdl`). Native builds require no external assembler or linker.
 
