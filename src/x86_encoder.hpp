@@ -204,8 +204,12 @@ public:
             xor_r32(dst, dst);
             return;
         }
-        // If fits in 32-bit signed: mov r/m64, imm32 (sign extended) -> 7 bytes
-        if (imm >= -2147483648LL && imm <= 2147483647LL) {
+        // A 32-bit register write zero-extends into its 64-bit register.
+        if (imm > 0 && imm <= 0xFFFFFFFFLL) {
+            if (dst >= 8) emit8(0x41);
+            emit8(0xB8 + (dst & 7));
+            emit32(static_cast<uint32_t>(imm));
+        } else if (imm >= -2147483648LL && imm < 0) {
             emit8(makeRex(true, false, false, dst >= 8));
             emit8(0xC7);
             emit8(makeModRm(3, 0, dst & 7));

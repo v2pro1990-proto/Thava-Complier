@@ -21,9 +21,13 @@ class Encoder {
         bytes({uint8_t((mode << 6) | (field << 3) | operand)});
     }
     void address(uint8_t field, Reg base, int32_t displacement) {
-        modrm(2, field, base);
+        const bool noDisplacement = displacement == 0 && base != EBP;
+        const bool smallDisplacement = displacement >= -128 && displacement <= 127;
+        modrm(noDisplacement ? 0 : smallDisplacement ? 1 : 2, field, base);
         if (base == ESP) bytes({0x24});
-        word(displacement);
+        if (noDisplacement) return;
+        if (smallDisplacement) bytes({static_cast<uint8_t>(displacement)});
+        else word(displacement);
     }
     void branchTo(size_t label) {
         branches.push_back({code.size(), label});
@@ -74,7 +78,14 @@ public:
     void storeByte(Reg base, Reg src) { bytes({0x88}); address(src, base, 0); }
     void lea(Reg dest, Reg base, int32_t off) { bytes({0x8d}); address(dest, base, off); }
     void push(Reg value) { bytes({uint8_t(0x50 + value)}); }
-    void pushImm(uint32_t value) { bytes({0x68}); word(value); }
+    void pushImm(uint32_t value) {
+        if (value <= 127 || value >= 0xFFFFFF80u) {
+            bytes({0x6a, static_cast<uint8_t>(value)});
+        } else {
+            bytes({0x68});
+            word(value);
+        }
+    }
     void pop(Reg value) { bytes({uint8_t(0x58 + value)}); }
     void decrement(Reg base, int32_t off) { bytes({0xff}); address(1, base, off); }
 

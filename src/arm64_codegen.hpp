@@ -421,6 +421,7 @@ public:
     size_t randomIntEntry = 0;
     size_t randomRealEntry = 0;
     size_t randomSecureEntry = 0;
+    std::optional<size_t> bytesEntry;
 
     std::optional<size_t> linuxMessageBoxEntry;
     std::optional<size_t> keyPressEntry;
@@ -1257,7 +1258,75 @@ public:
         return ThavaType::BOOL;
     }
 
+    void emitBytes(BytesOperation op, std::initializer_list<ASTNode*> args) {
+        using namespace arm64;
+        if (!bytesEntry) bytesEntry = enc.createLabel();
+        enc.sub_rri(SP, SP, bytesRequestSize);
+        int slot = 8;
+        for (auto* arg : args) {
+            compileExpression(arg);
+            enc.str_imm(X0, SP, slot);
+            slot += 8;
+        }
+        for (; slot <= 24; slot += 8) enc.str_imm(XZR, SP, slot);
+        enc.str_imm(XZR, SP, 40);
+        enc.str_imm(XZR, SP, 56);
+        enc.movz(X0, static_cast<unsigned>(op), 0);
+        enc.str_imm(X0, SP, 0);
+        enc.adr(X0, runtime.lblMalloc);
+        enc.str_imm(X0, SP, 32);
+        if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) {
+            if (bytesFileOperation(op)) {
+                const char* names[] = {"fopen", "fread", "fwrite", "ferror", "fclose"};
+                for (int i = 0; i < 5; ++i) {
+                    enc.adr(X0, runtime.importFunction("msvcrt.dll", names[i]));
+                    enc.str_imm(X0, SP, 56 + 8 * i);
+                }
+            }
+        }
+        enc.add_rri(X0, SP, 0);
+        enc.bl(*bytesEntry);
+        const auto success = enc.createLabel();
+        enc.cbz(X0, success);
+        enc.add_rri(SP, SP, bytesRequestSize);
+        for (int i = 1; i < 4; ++i) {
+            const auto next = enc.createLabel();
+            enc.cmp_ri(X0, i);
+            enc.b_cond(NE, next);
+            emitThrowCall(nullptr, nullptr, bytesErrors[i]);
+            enc.bindLabel(next);
+        }
+        emitThrowCall(nullptr, nullptr, bytesErrors[4]);
+        enc.bindLabel(success);
+        enc.ldr_imm(X0, SP, 48);
+        enc.add_rri(SP, SP, bytesRequestSize);
+    }
+
     ThavaType compileExpression(ASTNode* node, ThavaType expected = ThavaType::UNKNOWN) {
+        if (auto* value = dynamic_cast<BytesLiteralNode*>(node)) {
+            enc.adr_data(arm64::X0, emitter.addStringLiteralOffset(value->nativeData()));
+            return ThavaType::BYTES;
+        }
+        if (auto* bytes = dynamic_cast<BytesCallNode*>(node)) {
+            const auto& args = bytes->args;
+            if (args.size() == 1) emitBytes(bytes->operation, {args[0].get()});
+            else if (args.size() == 2) emitBytes(bytes->operation, {args[0].get(), args[1].get()});
+            else emitBytes(bytes->operation, {args[0].get(), args[1].get(), args[2].get()});
+            return bytes->resultType();
+        }
+        if (auto* join = dynamic_cast<BinaryOpNode*>(node); join && join->bytesJoin) {
+            emitBytes(BytesOperation::Join, {join->left.get(), join->right.get()});
+            return ThavaType::BYTES;
+        }
+        if (auto* index = dynamic_cast<IndexNode*>(node); index && index->bytesIndex) {
+            emitBytes(BytesOperation::Index, {index->base.get(), index->indexExpr.get()});
+            return ThavaType::INT;
+        }
+        if (auto* len = dynamic_cast<LenNode*>(node); len && len->bytesSize) {
+            emitBytes(BytesOperation::Size, {len->arg.get()});
+            return ThavaType::INT;
+        }
+
         if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
             const bool names = test->tested == ThavaType::UNKNOWN;
             if (!test->members.empty())
@@ -5226,6 +5295,15 @@ public:
             enc.code.insert(enc.code.end(), first, entry);
             enc.bindLabel(*decimalEntry);
             enc.code.insert(enc.code.end(), entry, last);
+        }
+        if (bytesEntry) {
+            constexpr size_t alignment = 4096;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(bytes_runtime::arm64);
+            enc.code.insert(enc.code.end(), first, first + bytes_runtime::arm64Entry);
+            enc.bindLabel(*bytesEntry);
+            enc.code.insert(enc.code.end(), first + bytes_runtime::arm64Entry, std::end(bytes_runtime::arm64));
+            enc.code.resize((enc.code.size() + 3) & ~size_t{3});
         }
         if (randomState) {
             using namespace random_runtime;

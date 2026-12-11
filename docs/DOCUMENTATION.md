@@ -120,6 +120,28 @@ Thava uses angle brackets for type annotations. Write `<type> name = value` for 
 | Decimal | `<flr>` | | Base-10 decimal with up to 128 digits. |
 | Boolean | `<bl>` | `<bool>` | `true` or `false`. |
 | String | `<str>` | `<string>` | UTF-8 text. See [String Manipulation](#string-manipulation-str) for indexing and lengths. |
+| Byte buffer | `<bytes>` | | Raw binary data. See [Byte buffers](#byte-buffers-bytes). |
+
+### Byte buffers (`<bytes>`)
+
+`<bytes>` stores raw byte values from 0 through 255. Use `b"..."` for literals. Supported escapes are `\xNN`, `\0`, `\n`, `\r`, `\t`, `\"`, and `\\`. Unescaped UTF-8 source characters contribute their UTF-8 bytes. Byte literals do not interpolate values.
+
+```thava
+<bytes> packet = b"A\x00\xFF"
+<uint8> first = packet[0]
+<bytes> payload = packet.slice(1, 3) + b"\n"
+cons.out(payload.len())
+bytes.write("payload.bin", payload)
+<bytes> copy = bytes.read("payload.bin")
+cons.out(bytes.from_utf8("Chào").to_utf8())
+```
+
+Indexing starts at zero. `slice(first, last)` includes `first` and excludes `last`. Invalid indices and ranges raise `RuntimeError`. Concatenation uses `+` or `+=`.
+
+`bytes.read(path)` reads the entire file as bytes. `bytes.write(path, value)` replaces the file and returns the number of bytes written. I/O failures raise `RuntimeError`.
+
+`bytes.from_utf8(text)` encodes a `<str>`. `.to_utf8()` decodes a buffer and raises `RuntimeError` for malformed UTF-8 or a NUL byte, because `<str>` cannot represent embedded NUL.
+
 
 Integer widths apply to declared values. Use `<int64>` to keep a value such as `5000000000` or a 64-bit native handle.
 
@@ -1158,7 +1180,7 @@ file.open("output.txt", "r") as f {
 
 ### Compiler Invocation & Flags
 ```text
-Usage: thavac <source.thv> [--target <target>] [--native|--cpp] [-o <output>] [--lib] [-O0|-O1|-O2|-O3]
+Usage: thavac <source.thv> [--target <target>] [--native|--cpp] [-o <output>] [--lib] [-O0|-O1|-O2|-O3|-Os]
        thavac --info <file.thdl|.so>
 ```
 
@@ -1180,6 +1202,7 @@ Usage: thavac <source.thv> [--target <target>] [--native|--cpp] [-o <output>] [-
 | `--lib` | Build as a Dynamic Library (`.thdl` on Windows, `.so` on Linux). |
 | `--secure` | Write library metadata to a separate `.thdmeta` file. |
 | `-O0` to `-O3` | AST Optimization levels (Dead Code Elimination, Inlining, Constant Folding). |
+| `-Os` | Optimize for smaller machine code. |
 | `--info <file>` | Inspect Thava metadata of a Thava Dynamic Library (`.thdl` / `.so`). |
 
 ### Optimization Levels (`-O0` to `-O3`)
@@ -1187,6 +1210,7 @@ Usage: thavac <source.thv> [--target <target>] [--native|--cpp] [-o <output>] [-
 * **`-O1`** folds literal expressions, eliminates branches with constant conditions, and expands eligible `inline func` declarations. Native backends can also apply instruction-level optimizations.
 * **`-O2`** adds constant propagation for ordinary `<int>` and `<bl>` locals in straight-line function code. For example, after `<int> base = 40`, it folds `return base + 2` into `return 42`. A call or control-flow boundary ends the region where those values are tracked.
 * **`-O3`** also tries to inline eligible leaf functions automatically.
+* **`-Os`** uses the `-O2` AST passes without `-O3` leaf inlining. The native emitters use compact instruction encodings where they preserve the same result. When using the C++ backend, Thava requests `-Os` from GCC or Clang and `/O1` from MSVC.
 
 ### Embedded Binary Metadata Format
 When generating dynamic libraries (`--lib`), `thavac` embeds an internal metadata section bounded by `__THAVA_METADATA_START__` and `__THAVA_METADATA_END__`. `@dlattach` reads export signatures from this section. Native i686 code that shares typed class or struct values also includes their declarations with `@attach`.

@@ -242,47 +242,28 @@ public:
 
     // Smart 64-bit immediate loader
     void mov_ri64(Reg rd, int64_t imm) {
-        if (imm == 0) {
-            movz(rd, 0, 0);
-            return;
+        const auto value = static_cast<uint64_t>(imm);
+        unsigned zeroChunks = 0, oneChunks = 0;
+        for (uint8_t shift = 0; shift < 64; shift += 16) {
+            const auto chunk = static_cast<uint16_t>(value >> shift);
+            zeroChunks += chunk == 0;
+            oneChunks += chunk == 0xFFFF;
         }
 
-        uint64_t u = static_cast<uint64_t>(imm);
-
-        // Fits in 16-bit unsigned
-        if ((u & ~0xFFFFULL) == 0) {
-            movz(rd, static_cast<uint16_t>(u), 0);
-            return;
+        const bool inverted = oneChunks > zeroChunks;
+        const uint16_t fill = inverted ? 0xFFFF : 0;
+        bool initialized = false;
+        for (uint8_t shift = 0; shift < 64; shift += 16) {
+            const auto chunk = static_cast<uint16_t>(value >> shift);
+            if (chunk == fill) continue;
+            if (initialized) movk(rd, chunk, shift);
+            else if (inverted) movn(rd, static_cast<uint16_t>(~chunk), shift);
+            else movz(rd, chunk, shift);
+            initialized = true;
         }
-
-        // Small negative number that fits in MOVN
-        if ((~u & ~0xFFFFULL) == 0) {
-            movn(rd, static_cast<uint16_t>(~u), 0);
-            return;
-        }
-
-        // Decompose into 16-bit chunks
-        uint16_t c0 = static_cast<uint16_t>(u & 0xFFFF);
-        uint16_t c1 = static_cast<uint16_t>((u >> 16) & 0xFFFF);
-        uint16_t c2 = static_cast<uint16_t>((u >> 32) & 0xFFFF);
-        uint16_t c3 = static_cast<uint16_t>((u >> 48) & 0xFFFF);
-
-        bool first = true;
-        if (c0 != 0 || (c1 == 0 && c2 == 0 && c3 == 0)) {
-            movz(rd, c0, 0);
-            first = false;
-        }
-        if (c1 != 0) {
-            if (first) { movz(rd, c1, 16); first = false; }
-            else       { movk(rd, c1, 16); }
-        }
-        if (c2 != 0) {
-            if (first) { movz(rd, c2, 32); first = false; }
-            else       { movk(rd, c2, 32); }
-        }
-        if (c3 != 0) {
-            if (first) { movz(rd, c3, 48); first = false; }
-            else       { movk(rd, c3, 48); }
+        if (!initialized) {
+            if (inverted) movn(rd, 0);
+            else movz(rd, 0);
         }
     }
 

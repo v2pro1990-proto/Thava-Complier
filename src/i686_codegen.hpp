@@ -113,6 +113,7 @@ class Codegen {
     size_t randomIntEntry = 0;
     size_t randomRealEntry = 0;
     size_t randomSecureEntry = 0;
+    std::optional<size_t> bytesEntry;
     uint32_t randomState = UINT32_MAX;
     size_t allocateLabel = enc.label();
     bool allocatorUsed = false;
@@ -141,7 +142,8 @@ class Codegen {
     }
 
     static bool slotType(ThavaType type) {
-        return scalar(type) || collection(type) || type == ThavaType::CUSTOM || type == ThavaType::FUNC;
+        return scalar(type) || collection(type) || type == ThavaType::BYTES ||
+               type == ThavaType::CUSTOM || type == ThavaType::FUNC;
     }
 
     static uint32_t valueKind(ThavaType type) {
@@ -1727,7 +1729,78 @@ class Codegen {
         return ThavaType::BOOL;
     }
 
+    void emitBytes(BytesOperation op, std::initializer_list<ASTNode*> args) {
+        if (!bytesEntry) bytesEntry = enc.label();
+        allocatorUsed = true;
+        enc.alu(Sub, ESP, bytesRequestSize);
+        int32_t slot = 8;
+        for (auto* arg : args) {
+            expression(arg);
+            storeArgument(slot);
+            slot += 8;
+        }
+        integer(0);
+        for (; slot <= 24; slot += 8) storeArgument(slot);
+        storeArgument(32);
+        storeArgument(40);
+        for (int i = 0; i < 5; ++i) storeArgument(56 + 8 * i);
+        integer(static_cast<unsigned>(op));
+        storeArgument(0);
+        codeAddress(EAX, allocateLabel);
+        enc.store(ESP, 32, EAX);
+        enc.store(ESP, 40, EBX);
+        if (windows && bytesFileOperation(op)) {
+            const char* names[] = {"fopen", "fread", "fwrite", "ferror", "fclose"};
+            for (int i = 0; i < 5; ++i) loadOsImport("msvcrt.dll", names[i], 56 + 8 * i);
+        }
+        enc.push(ESP);
+        enc.call(*bytesEntry);
+        enc.alu(Add, ESP, 4);
+        const auto success = enc.label();
+        enc.alu(Cmp, EAX, 0);
+        enc.jump(Equal, success);
+        enc.alu(Add, ESP, bytesRequestSize);
+        for (int i = 1; i < 4; ++i) {
+            const auto next = enc.label();
+            enc.alu(Cmp, EAX, i);
+            enc.jump(NotEqual, next);
+            LiteralNode message(bytesErrors[i], ThavaType::STRING);
+            raiseException(&message);
+            enc.bind(next);
+        }
+        LiteralNode message(bytesErrors[4], ThavaType::STRING);
+        raiseException(&message);
+        enc.bind(success);
+        enc.load(EAX, ESP, 48);
+        enc.load(EDX, ESP, 52);
+        enc.alu(Add, ESP, bytesRequestSize);
+    }
+
     ThavaType expression(ASTNode* node) {
+        if (auto* value = dynamic_cast<BytesLiteralNode*>(node)) {
+            stringValue(value->nativeData());
+            return ThavaType::BYTES;
+        }
+        if (auto* bytes = dynamic_cast<BytesCallNode*>(node)) {
+            const auto& args = bytes->args;
+            if (args.size() == 1) emitBytes(bytes->operation, {args[0].get()});
+            else if (args.size() == 2) emitBytes(bytes->operation, {args[0].get(), args[1].get()});
+            else emitBytes(bytes->operation, {args[0].get(), args[1].get(), args[2].get()});
+            return bytes->resultType();
+        }
+        if (auto* join = dynamic_cast<BinaryOpNode*>(node); join && join->bytesJoin) {
+            emitBytes(BytesOperation::Join, {join->left.get(), join->right.get()});
+            return ThavaType::BYTES;
+        }
+        if (auto* index = dynamic_cast<IndexNode*>(node); index && index->bytesIndex) {
+            emitBytes(BytesOperation::Index, {index->base.get(), index->indexExpr.get()});
+            return ThavaType::INT;
+        }
+        if (auto* len = dynamic_cast<LenNode*>(node); len && len->bytesSize) {
+            emitBytes(BytesOperation::Size, {len->arg.get()});
+            return ThavaType::INT;
+        }
+
         if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
             const bool names = test->tested == ThavaType::UNKNOWN;
             if (!test->members.empty())
@@ -3731,6 +3804,11 @@ public:
             enc.code.resize((enc.code.size() + 15) & ~size_t{15});
             enc.bindAt(*linuxMessageBoxEntry, enc.code.size() + i686Entry);
             enc.code.insert(enc.code.end(), std::begin(linux_message_box::i686), std::end(linux_message_box::i686));
+        }
+        if (bytesEntry) {
+            const auto base = enc.code.size();
+            enc.bindAt(*bytesEntry, base + bytes_runtime::i686Entry);
+            enc.code.insert(enc.code.end(), std::begin(bytes_runtime::i686), std::end(bytes_runtime::i686));
         }
         if (scalarRandomState) {
             using namespace random_runtime;

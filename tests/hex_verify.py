@@ -1,4 +1,4 @@
-"""Check hexadecimal integer literals and their diagnostics."""
+"""Check integer literals, unsigned types and byte buffers."""
 from pathlib import Path
 import subprocess
 
@@ -80,3 +80,47 @@ try { cons.out(floor / z) } except RuntimeError { cons.out("caught") }
             "1 1 1 1",
             "caught",
         ], (backend, level, result.stdout)
+
+    verify_bytes(compiler, tmp, backend, runner)
+
+
+def verify_bytes(compiler, tmp, backend, runner):
+    source = Path(tmp, "bytes_case.thv")
+    output = Path(tmp, "bytes_case.exe" if compiler.suffix == ".exe" else "bytes_case")
+    source.write_text(r'''<bytes> func identity(<bytes> value) {
+    return value
+}
+<bytes> data = identity(b"A\x00\xFF")
+cons.out("@{data.len()} @{data[0]} @{data[1]} @{data[2]} @{type(data[2]) is <uint8>}")
+<bytes> joined = data.slice(1, 3) + b"\n"
+joined += b"B"
+cons.out(bytes.write("payload.bin", joined))
+<bytes> copy = bytes.read("input.bin")
+cons.out("@{copy.len()} @{copy[0]} @{copy[2048]}")
+<bytes> text = bytes.from_utf8("Chào 🙂")
+cons.out(text.to_utf8())
+<bytes> empty = b""
+cons.out(empty.len())
+try { cons.out(data[3]) } except RuntimeError { cons.out("bounds") }
+try { cons.out(data.to_utf8()) } except RuntimeError { cons.out("cannot decode") }
+''', encoding="utf-8")
+    Path(tmp, "input.bin").write_bytes(bytes(range(256)) * 8 + b"\xff")
+    for level in ("-O0", "-O3", "-Os"):
+        subprocess.run([str(compiler), str(source), "--backend", backend,
+                        "-o", str(output), level], cwd=tmp, check=True)
+        result = subprocess.run([*runner, str(output)], cwd=tmp, check=True,
+                                capture_output=True, encoding="utf-8", timeout=10)
+        assert result.stdout.splitlines()[:7] == [
+            "3 65 0 255 true", "4", "2049 0 255", "Chào 🙂", "0", "bounds", "cannot decode",
+        ], (backend, level, result.stdout)
+        assert Path(tmp, "payload.bin").read_bytes() == b"\x00\xff\nB", (backend, level)
+
+    for invalid, diagnostic in (
+        (r'<bytes> data = b"\xZ0"', b"hexadecimal"),
+        ('<bytes> data = "text"', b"<bytes>"),
+        ('<bytes> data = b"a"\ncons.out(data)', b".to_utf8()"),
+    ):
+        source.write_text(invalid + "\n", encoding="utf-8")
+        result = subprocess.run([str(compiler), str(source), "--backend", backend,
+                                 "-o", str(output)], cwd=tmp, capture_output=True)
+        assert result.returncode and diagnostic in result.stderr, (backend, invalid, result.stderr)

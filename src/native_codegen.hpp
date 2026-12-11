@@ -173,6 +173,7 @@ public:
     size_t randomIntEntry = 0;
     size_t randomRealEntry = 0;
     size_t randomSecureEntry = 0;
+    std::optional<size_t> bytesEntry;
 
     std::optional<size_t> linuxMessageBoxEntry;
     std::optional<size_t> messageBoxEntry;
@@ -2916,7 +2917,87 @@ public:
         return ThavaType::BOOL;
     }
 
+    void emitBytes(BytesOperation op, std::initializer_list<ASTNode*> args) {
+        using namespace x86;
+        if (!bytesEntry) bytesEntry = enc.createLabel();
+        const auto saved = currentFrameOffset;
+        currentFrameOffset -= bytesRequestSize + 8;
+        maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+        const int32_t frame = currentFrameOffset;
+        int32_t slot = 8;
+        for (auto* arg : args) {
+            emitExpr(arg);
+            enc.mov_mr_rbp(frame + slot, RAX);
+            slot += 8;
+        }
+        enc.xor_r32(RAX, RAX);
+        for (; slot <= 24; slot += 8) enc.mov_mr_rbp(frame + slot, RAX);
+        enc.mov_mr_rbp(frame + 40, RAX);
+        enc.mov_mr_rbp(frame + 56, RAX);
+        enc.mov_ri64(RAX, static_cast<unsigned>(op));
+        enc.mov_mr_rbp(frame, RAX);
+        enc.load_iat_func(RAX, "malloc");
+        enc.mov_mr_rbp(frame + 32, RAX);
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            if (bytesFileOperation(op)) {
+                const char* names[] = {"fopen", "fread", "fwrite", "ferror", "fclose"};
+                for (int i = 0; i < 5; ++i) {
+                    pe.addImport("msvcrt.dll", names[i]);
+                    enc.load_iat_func(RAX, names[i]);
+                    enc.mov_mr_rbp(frame + 56 + 8 * i, RAX);
+                }
+            }
+        }
+        enc.lea_rm_rbp(RCX, frame);
+        if constexpr (std::is_same_v<TEmitter, ElfEmitter>) {
+            enc.mov_mr_rbp(frame + bytesRequestSize, RSP);
+            enc.mov_ri64(R11, -16);
+            enc.and_rr(RSP, R11);
+            enc.sub_rsp(32);
+        }
+        enc.call_label(*bytesEntry);
+        if constexpr (std::is_same_v<TEmitter, ElfEmitter>) enc.mov_rm_rbp(RSP, frame + bytesRequestSize);
+        const auto success = enc.createLabel();
+        enc.test_rr(RAX, RAX);
+        enc.je(success);
+        for (int i = 1; i < 4; ++i) {
+            const auto next = enc.createLabel();
+            enc.cmp_ri32(RAX, i);
+            enc.jne(next);
+            emitThrowCall(nullptr, nullptr, bytesErrors[i]);
+            enc.bindLabel(next);
+        }
+        emitThrowCall(nullptr, nullptr, bytesErrors[4]);
+        enc.bindLabel(success);
+        enc.mov_rm_rbp(RAX, frame + 48);
+        currentFrameOffset = saved;
+    }
+
     ThavaType emitExpr(ASTNode* node, ThavaType expected = ThavaType::UNKNOWN) {
+        if (auto* value = dynamic_cast<BytesLiteralNode*>(node)) {
+            enc.lea_rip_rdata(x86::RAX, pe.addStringLiteralOffset(value->nativeData()));
+            return ThavaType::BYTES;
+        }
+        if (auto* bytes = dynamic_cast<BytesCallNode*>(node)) {
+            const auto& args = bytes->args;
+            if (args.size() == 1) emitBytes(bytes->operation, {args[0].get()});
+            else if (args.size() == 2) emitBytes(bytes->operation, {args[0].get(), args[1].get()});
+            else emitBytes(bytes->operation, {args[0].get(), args[1].get(), args[2].get()});
+            return bytes->resultType();
+        }
+        if (auto* join = dynamic_cast<BinaryOpNode*>(node); join && join->bytesJoin) {
+            emitBytes(BytesOperation::Join, {join->left.get(), join->right.get()});
+            return ThavaType::BYTES;
+        }
+        if (auto* index = dynamic_cast<IndexNode*>(node); index && index->bytesIndex) {
+            emitBytes(BytesOperation::Index, {index->base.get(), index->indexExpr.get()});
+            return ThavaType::INT;
+        }
+        if (auto* len = dynamic_cast<LenNode*>(node); len && len->bytesSize) {
+            emitBytes(BytesOperation::Size, {len->arg.get()});
+            return ThavaType::INT;
+        }
+
         if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
             const bool names = test->tested == ThavaType::UNKNOWN;
             if (!test->members.empty())
@@ -8926,6 +9007,12 @@ public:
             enc.code.insert(enc.code.end(), entry, last);
         }
 
+        if (bytesEntry) {
+            const auto first = std::begin(bytes_runtime::x64);
+            enc.code.insert(enc.code.end(), first, first + bytes_runtime::x64Entry);
+            enc.bindLabel(*bytesEntry);
+            enc.code.insert(enc.code.end(), first + bytes_runtime::x64Entry, std::end(bytes_runtime::x64));
+        }
         if (randomState) {
             using namespace random_runtime;
             static_assert(x64_int < x64_real && x64_real < x64_secure);
