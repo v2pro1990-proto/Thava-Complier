@@ -19,3 +19,24 @@ Flags check_flags(Flags flags) {
     flags.count += 1;
     return flags;
 }
+
+Batch read_batch(void) {
+    Batch batch = {0};
+    batch.positions[1] = (Coordinates){2.25f, -7.5f};
+    batch.positions[11] = (Coordinates){11.5f, 25.75f};
+    batch.marker = 731;
+    return batch;
+}
+
+int check_batch(float scale, Batch batch, int marker) {
+    if (scale != 0.5f || batch.marker != marker ||
+        batch.positions[1].x != 2.25f || batch.positions[11].y != 25.75f)
+        return 0;
+    volatile float *element = &batch.positions[1].x;
+    *element = -100.0f;
+    return 1;
+}
+
+int check_array_parameter(const char text[4]) {
+    return text[0] == 'T' && text[1] == 'H' && text[2] == 'V' && text[3] == '\0';
+}

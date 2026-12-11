@@ -4506,6 +4506,8 @@ public:
     ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::CUSTOM; }
 };
 
+inline const StructFieldInfo* cRecordField(const std::string& type, const std::string& field);
+
 inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environment> env,
                                       const std::string& currentClassName,
                                       const std::string& currentBaseClassName) {
@@ -4532,6 +4534,13 @@ inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environme
     if (auto call = dynamic_cast<CallNode*>(target); call && call->returnType == ThavaType::CUSTOM) {
         const auto imported = g_dlFunctions.find(call->name);
         if (imported != g_dlFunctions.end()) return imported->second.returnWidth;
+    }
+    if (auto* index = dynamic_cast<IndexNode*>(target)) {
+        if (const auto* member = dynamic_cast<MemberAccessNode*>(index->base.get())) {
+            const auto owner = resolveTargetClass(member->target.get(), env, currentClassName, currentBaseClassName);
+            if (const auto* field = cRecordField(owner, member->memberName); field && field->arrayCount)
+                return field->customType;
+        }
     }
     if (auto mem = dynamic_cast<MemberAccessNode*>(target)) {
         std::string subTargetClass = resolveTargetClass(mem->target.get(), env, currentClassName, currentBaseClassName);

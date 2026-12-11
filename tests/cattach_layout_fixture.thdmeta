@@ -2,10 +2,14 @@ thava-c-abi 5
 target win-x64
 library layout_fixture.dll
 record Coordinates 8 4 x f32 0 y f32 4
+record Batch 100 4 positions array:record:Coordinates:12 0 marker i32 96
 record Flags 4 4 on bits:u32:1 0 mood bits:i32:5 1 count bits:u32:12 6
 union Reading 4 4 integer i32 0 real f32 0
 record Sample 28 4 point record:Coordinates 0 reading record:Reading 8 flags record:Flags 12 values array:f32:3 16
 fn check_flags check_flags record:Flags record:Flags
+fn check_batch check_batch i32 f32 record:Batch i32
+fn check_array_parameter check_array_parameter i32 str
 fn check_sample check_sample i32 record:Sample
 fn flip_reading flip_reading record:Reading record:Reading
 fn read_sample read_sample record:Sample
+fn read_batch read_batch record:Batch

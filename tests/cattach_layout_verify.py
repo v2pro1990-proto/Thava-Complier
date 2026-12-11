@@ -37,9 +37,17 @@ cons.out(abi.flip_reading(value).integer)
 <Flags> flags = Flags(1, -9, 300)
 cons.out(abi.check_flags(flags).count)
 cons.out(flags.mood)
+<Batch> batch = abi.read_batch()
+cons.out(batch.positions[1].y)
+cons.out(abi.read_batch().positions[11].x)
+cons.out(batch.marker)
+cons.out(abi.check_batch(0.5, batch, 731))
+cons.out(abi.check_batch(0.5, abi.read_batch(), 731))
+cons.out(batch.positions[1].x)
+cons.out(abi.check_array_parameter("THV"))
 """, encoding="utf-8")
         expected = ["1.5", "-2.75", "42", "1", "-7", "2049", "-4.5", "6", "1",
-                    "-27", "301", "-9"]
+                    "-27", "301", "-9", "-7.5", "11.5", "731", "1", "1", "2.25", "1"]
         for level in ("-O0", "-O3"):
             program = work / f"layout{level}.exe"
             run([*build, level, "-o", program], work)
@@ -51,6 +59,11 @@ cons.out(flags.mood)
             run([*build, "-o", program], work)
             result = run([program], work, check=False)
             assert result.returncode != 0 and "C array index out of bounds" in result.stdout + result.stderr, result
+        source.write_text(attach + "cons.out(abi.read_batch().positions[12].x)\n", encoding="utf-8")
+        program = work / "record_bounds.exe"
+        run([*build, "-o", program], work)
+        result = run([program], work, check=False)
+        assert result.returncode != 0 and "C array index out of bounds" in result.stdout + result.stderr, result
         source.write_text(attach + "cons.out(abi.read_sample().values)\n", encoding="utf-8")
         result = run([*build, "-o", work / "bad.exe"], work, check=False)
         assert result.returncode != 0 and "Use an index to read a C array field" in result.stderr, result

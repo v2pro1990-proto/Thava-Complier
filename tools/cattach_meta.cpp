@@ -1,5 +1,6 @@
 #include <clang-c/Index.h>
 #include "cattach_pe.hpp"
+#include "../src/cattach_abi_limits.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -9,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,6 +30,15 @@ bool identifier(const std::string& value) {
         (value[0] < '0' || value[0] > '9');
 }
 
+std::string declarationLocation(CXCursor cursor) {
+    CXFile file = nullptr;
+    unsigned line = 0, column = 0;
+    clang_getSpellingLocation(clang_getCursorLocation(cursor), &file, &line, &column, nullptr);
+    if (!file || !line) return "";
+    return " [" + text(clang_getFileName(file)) + ":" + std::to_string(line) +
+           ":" + std::to_string(column) + "]";
+}
+
 std::string abiType(CXType type, bool result) {
     type = clang_getCanonicalType(type);
     switch (type.kind) {
@@ -43,6 +54,15 @@ std::string abiType(CXType type, bool result) {
             return "";
         if (!result && (pointee.kind == CXType_Char_S || pointee.kind == CXType_Char_U) &&
             clang_isConstQualifiedType(pointee)) return "str";
+        return "ptr";
+    }
+    case CXType_ConstantArray:
+    case CXType_IncompleteArray:
+    case CXType_VariableArray: {
+        if (result) return "";
+        const auto element = clang_getCanonicalType(clang_getArrayElementType(type));
+        if ((element.kind == CXType_Char_S || element.kind == CXType_Char_U) &&
+            (clang_isConstQualifiedType(type) || clang_isConstQualifiedType(element))) return "str";
         return "ptr";
     }
     default: break;
@@ -69,7 +89,7 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) 
     if ((kind != CXCursor_StructDecl && kind != CXCursor_UnionDecl) || !identifier(name)) return "";
     const auto size = clang_Type_getSizeOf(type);
     const auto align = clang_Type_getAlignOf(type);
-    if (size <= 0 || size > 64 || align <= 0 || align > 16) return "";
+    if (size <= 0 || size > cAttachMaxRecordSize || align <= 0 || align > 16) return "";
     struct Fields {
         std::string text;
         std::map<std::string, std::string>& layouts;
@@ -91,8 +111,11 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) 
             encoding = "bits:" + encoding + ":" + std::to_string(width);
         } else if (type.kind == CXType_ConstantArray) {
             const auto count = clang_getArraySize(type);
-            const auto element = abiType(clang_getArrayElementType(type), true);
-            if (count <= 0 || count > 64 || element.empty()) return CXChildVisit_Break;
+            if (count <= 0 || count > cAttachMaxArrayElements) return CXChildVisit_Break;
+            const auto elementType = clang_getArrayElementType(type);
+            auto element = abiType(elementType, true);
+            if (element.empty()) element = abiRecord(elementType, result.layouts);
+            if (element.empty()) return CXChildVisit_Break;
             encoding = "array:" + element + ":" + std::to_string(count);
         } else if (encoding.empty()) {
             encoding = abiRecord(type, result.layouts);
@@ -202,6 +225,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     auto& selected = found->second;
     if (output.skippedFunctions.count(name)) return CXChildVisit_Continue;
     auto reject = [&](std::string reason) {
+        reason += declarationLocation(cursor);
         if (output.skipUnsupported && !selected.explicitlySelected) {
             output.skippedFunctions.emplace(name, std::move(reason));
             return CXChildVisit_Continue;
@@ -226,7 +250,8 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         return reject("unsupported return type " + text(clang_getTypeSpelling(returnType)));
     std::string record = "fn " + name + " " + selected.symbol + " " + returned;
     for (int i = 0; i < count; ++i) {
-        const auto arg = clang_getCursorType(clang_Cursor_getArgument(cursor, i));
+        // libclang can preserve the array spelling here; abiType also handles its decay.
+        const auto arg = clang_getArgType(type, i);
         auto encoding = abiType(arg, false);
         if (encoding.empty() && output.allowColor) encoding = abiRecord(arg, layouts);
         if (encoding.empty()) {
@@ -522,7 +547,12 @@ void generate(int argc, char** argv) {
         std::istringstream fields(layout);
         std::string token;
         while (fields >> token)
-            if (token.rfind("record:", 0) == 0) emit(emit, token.substr(7));
+            if (token.rfind("record:", 0) == 0) {
+                emit(emit, token.substr(7));
+            } else if (token.rfind("array:record:", 0) == 0) {
+                constexpr size_t prefix = sizeof("array:record:") - 1;
+                emit(emit, token.substr(prefix, token.rfind(':') - prefix));
+            }
         file << layout << '\n';
     };
     for (const auto& [name, layout] : recordLayouts) writeLayout(writeLayout, name);

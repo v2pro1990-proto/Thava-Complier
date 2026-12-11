@@ -6373,6 +6373,14 @@ public:
 
     void copyCRecord(int bytes) {
         using namespace x86;
+        if (bytes > 64) {
+            pe.addImport("msvcrt.dll", "memmove");
+            enc.mov_rr(RDX, RAX);
+            enc.mov_rr(RCX, R11);
+            enc.mov_ri64(R8, bytes);
+            enc.call_iat_func("memmove");
+            return;
+        }
         int offset = 0;
         for (int width : {8, 4, 2, 1}) {
             for (; bytes - offset >= width; offset += width) {
@@ -6380,6 +6388,7 @@ public:
                 writeCWord(R11, offset, R10, width);
             }
         }
+        enc.mov_rr(RAX, R11);
     }
 
     // The destination is in RCX and the source value or address is in RAX.
@@ -6458,7 +6467,6 @@ public:
                 const auto area = allocateCRecordTemp(bytes, call.span);
                 enc.lea_rm_rbp(R11, area);
                 copyCRecord(bytes);
-                enc.mov_rr(RAX, R11);
             }
             const auto slot = allocateFrameSlot();
             if (slot < -1984)
@@ -6962,6 +6970,8 @@ public:
         }
         if (const auto* call = dynamic_cast<CCallNode*>(n)) return call->recordResult();
         if (const auto* constructor = dynamic_cast<StructInstantiateNode*>(n)) return constructor->structName;
+        if (const auto* index = dynamic_cast<IndexNode*>(n); index && index->cArrayField)
+            return index->cArrayField->customType;
         if (dynamic_cast<LocVarNode*>(n)) return currentClassName;
         if (auto p = dynamic_cast<ParVarNode*>(n)) return p->baseClassName;
         if (auto m = dynamic_cast<MemberAccessNode*>(n)) {

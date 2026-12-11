@@ -64,6 +64,7 @@ def verify(generator, dll, target):
         )
         partial = generate("--all-exports", "--skip-unsupported", report=(
             "skipped fixture_signed:", "(variadic function)",
+            "fixture.hpp:",
             "skipped fixture_unsigned: unsupported return type Unsupported",
             "imported 1 function(s), skipped 2 unsupported function(s)",
         ))

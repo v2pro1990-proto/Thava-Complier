@@ -1,4 +1,5 @@
 #pragma once
+#include "cattach_abi_limits.hpp"
 
 // Versioned C ABI sidecar. Thava module metadata has a separate format.
 struct CAttachType {
@@ -141,7 +142,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             layout.cUnion = keyword == "union";
             if (!(record >> layout.name >> layout.totalSize >> layout.cAlignment) ||
                 !cAttachIdentifier(layout.name) || !declaredRecords.insert(layout.name).second ||
-                layout.totalSize <= 0 || layout.totalSize > 64 || layout.cAlignment <= 0 ||
+                layout.totalSize <= 0 || layout.totalSize > cAttachMaxRecordSize || layout.cAlignment <= 0 ||
                 layout.cAlignment > 16 || (layout.cAlignment & (layout.cAlignment - 1)) ||
                 layout.totalSize % layout.cAlignment)
                 error("invalid C record layout.");
@@ -157,22 +158,23 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 int extent = 1;
                 if (array || bits) {
                     const auto prefix = array ? 6u : 5u;
-                    const auto separator = typeName.find(':', prefix);
-                    if (separator == std::string::npos) error("invalid C record field extent.");
+                    const auto separator = typeName.rfind(':');
+                    if (separator < prefix) error("invalid C record field extent.");
                     const auto* end = typeName.data() + typeName.size();
                     const auto parsed = std::from_chars(typeName.data() + separator + 1, end, extent);
-                    if (parsed.ec != std::errc{} || parsed.ptr != end || extent <= 0 || extent > 64)
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || extent <= 0 ||
+                        extent > cAttachMaxArrayElements)
                         error("invalid C record field extent.");
                     typeName = typeName.substr(prefix, separator - prefix);
                 }
                 auto dependencies = &declaredRecords;
-                if (!extended || array || bits) dependencies = nullptr;
+                if (!extended || bits) dependencies = nullptr;
                 if (typeName == "record:" + layout.name) error("recursive C record layout.");
                 const auto fieldType = parseCAttachType(typeName, true, input.span, false, dependencies);
                 const int bytes = !fieldType.recordName.empty() ? g_cRecordLayouts.at(fieldType.recordName).totalSize :
                                   fieldType.type == ThavaType::FLOAT ? 4 :
                                   fieldType.type == ThavaType::DOUBLE ? 8 : fieldType.bits / 8;
-                if (offset < 0 || offset > 512 || bytes <= 0 ||
+                if (offset < 0 || offset > (bits ? layout.totalSize * 8 : layout.totalSize) || bytes <= 0 ||
                     (bits && (extent > 32 || extent > fieldType.bits ||
                               (fieldType.type != ThavaType::INT && fieldType.type != ThavaType::BOOL))))
                     error("invalid width in C record " + layout.name + ".");
