@@ -1,6 +1,6 @@
 # Thava Programming Language
 
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)]()
+[![CI Build & Release](https://github.com/v2pro1990-proto/Thava-Complier/actions/workflows/ci.yml/badge.svg?branch=codex%2Foptimizer)](https://github.com/v2pro1990-proto/Thava-Complier/actions/workflows/ci.yml?query=branch%3Acodex%2Foptimizer)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20ARM64-blue.svg)]()
 [![Standard](https://img.shields.io/badge/C%2B%2B-17-orange.svg)]()
 [![License](https://img.shields.io/badge/license-MIT-green.svg)]()
@@ -30,21 +30,19 @@ A systems programming language with direct PE and ELF machine code generation fo
 Thava is designed to bridge the gap between high-level expressive syntax and low-level bare-metal execution speed. It offers a dual-backend architecture:
 
 1. **Direct Native Machine Code Backend** emits Windows PE32/PE32+ and Linux ELF32/ELF64 executables and libraries without an external assembler or linker. A plain compiler invocation targets x86-64 on the current OS. Select `--target win-i686` or `--target linux-i686` for native i686.
-2. **C++17 Transpiler Backend (`--cpp`):** Targets optimized standard C++17, enabling seamless interoperability with legacy C/C++ libraries, complex template headers, and full object-oriented classes.
+2. **C++17 Transpiler Backend (`--cpp`):** Targets optimized standard C++17, using a host C++ toolchain to compile and link the generated program. This is the path for direct C/C++ header attachments.
 
 ---
 
 ## Key Features
 
-- **Instant Compilation:** Emits complete standalone native executables in ~15 to 30 milliseconds.
-- **Zero Toolchain Dependencies:** The native backend constructs PE and ELF headers, text/data sections, and import address tables from scratch.
-- **Multi-Architecture Support** includes x86-64, ARM64, and i686 on Windows and Linux. The native i686 backend does not support C interop.
-- **Dynamic Libraries** use `--lib` to build Windows `.thdl` or Linux `.so` modules. `@dlattach` reads exported signatures from embedded metadata. For native i686 exports that share classes or structs, include the same declarations on both sides with `@attach`.
-- **Constants** use `<type> const name = value` for read-only variables in programs and functions.
-- **C/C++ Interoperability:** Attach C headers via `@cattach <header.h>`, declare signatures with `cfunc`, or call routines dynamically using `c.function()`.
-- **Object-Oriented Programming:** Classes, constructors (`func init`), encapsulated fields, `locvar` (self reference), and `parvar` (base class reference).
-- **Sub-Microsecond AI Inference:** Optimized matrix operations and multi-layer neural network forward passes running purely in native machine code without Python/PyTorch runtime overhead.
-- **Native Game Engine Support:** Hardware-accelerated 2D graphics and input processing through native SDL3 integration.
+- **Direct native compilation.** `thavac --native` writes Windows PE or Linux ELF binaries without invoking an external compiler, assembler, or linker. Building `thavac` itself requires a C++17 compiler. An emitted program can still depend on system or third-party libraries it imports. See the [compilation benchmark](#compilation-benchmarks).
+- **Native targets.** Windows and Linux targets are available for x86-64, ARM64, and i686. The [CI workflow](.github/workflows/ci.yml) lists the builds and runtime checks for each target. Native i686 does not support C interop.
+- **Thava dynamic libraries.** `--lib` builds Windows `.thdl` or Linux `.so` modules. `@dlattach` reads exported signatures from embedded metadata by default. `--lib --secure` writes the metadata to a separate `.thdmeta` file. Native i686 consumers and libraries that share classes or structs need the same declarations on both sides via `@attach`. See the [dynamic library example](examples/07_dynamic_library) and [linkage documentation](docs/DOCUMENTATION.md#dynamic-library-linkage-dlattach).
+- **Constants and classes.** `<type> const name = value` declares a read-only binding. Classes support constructors (`func init`), fields, `locvar` for the current object, and `parvar` for the base class. See the [constant checks](tests/const_variables.thv) and [class example](examples/06_oop_classes.thv).
+- **Native C ABI imports.** On Windows x64 and ARM64, `@cattach "vendor.thdmeta"` imports supported C ABI exports from a DLL. Calls can use the attachment namespace, for example `vendor.add()`. Windows x64 also supports certain records passed or returned by value. See the [supported signatures](docs/DOCUMENTATION.md#native-imports-from-c-abi-metadata) and [Windows x64 record layout check](tests/cattach_layout_verify.py).
+- **C/C++ header interop.** Use `@cattach <header.h>` with `--cpp` and the appropriate host C++ toolchain. Raw header calls use `c.function()`. This path lets the C++ compiler process the header and link any required libraries.
+- **Graphics with Raylib.** On Windows x64, a native Thava program can open a window and issue drawing calls through `raylib.dll` using `@cattach "raylib.thdmeta" as "ray"`. The [Raylib metadata example](docs/DOCUMENTATION.md#native-imports-from-c-abi-metadata) covers `InitWindow`, `ClearBackground`, `DrawText`, and color constants. The program uses Raylib as a separate runtime DLL.
 
 ---
 
@@ -65,7 +63,7 @@ Thava is designed to bridge the gap between high-level expressive syntax and low
              +----------------+----------------+
              |                                 |
    [ Native Backend ]                  [ C++ Transpiler ]
-   (Zero Dependencies)                    (With --cpp)
+   (Direct code generation)                    (With --cpp)
              |                                 |
    x86-64 / ARM64 / i686                g++ / clang++ / cl
        PE and ELF                             |
@@ -73,7 +71,7 @@ Thava is designed to bridge the gap between high-level expressive syntax and low
              +----------------+----------------+
                               |
                     +---------v----------+
-                    | Standalone Binary  |
+                    |   Native Output    |
                     | (.exe / ELF / .so) |
                     +--------------------+
 ```
@@ -82,14 +80,25 @@ Thava is designed to bridge the gap between high-level expressive syntax and low
 
 ## Compilation Benchmarks
 
-Measured on an Intel Core i7 system compiling a standard 500-line systems utility:
+This smoke benchmark measures end-to-end compile time for the checked-in [Hello World example](examples/01_hello_world.thv), including compiler startup and writing the executable. It excludes running the generated program.
 
-| Compiler / Toolchain | Build Mode | Compilation Time | External Dependencies | Output Binary Size |
-| :--- | :--- | :--- | :--- | :--- |
-| **Thava Native Backend** | Direct PE Machine Code | **18 ms** | **None (Zero)** | **~8 KB** |
-| Thava C++ Transpiler | g++ -O0 | 480 ms | MinGW-w64 | ~120 KB |
-| Thava C++ Transpiler | g++ -O3 -march=native -s | 1,420 ms | MinGW-w64 | ~45 KB |
-| Standard Clang++ | clang++ -O2 | 1,650 ms | LLVM Toolchain | ~140 KB |
+On a Windows 10 x64 machine (build 19045, Intel Celeron N4020) using Thava commit [`978740f`](https://github.com/v2pro1990-proto/Thava-Complier/commit/978740f) with `--target win-x64 --native -O3`, the median of seven runs after one warm-up was **155 ms**. The resulting executable was **107,008 bytes**. Both figures describe this sample and build configuration.
+
+Run from the repository root with a Windows x64 build of `thavac.exe`.
+
+```powershell
+$out = Join-Path $env:TEMP "thava-hello-benchmark-$PID.exe"
+$times = foreach ($sample in 0..7) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    .\thavac.exe examples/01_hello_world.thv --target win-x64 --native -O3 -o $out | Out-Null
+    $watch.Stop()
+    if ($LASTEXITCODE -ne 0) { throw "Thava compilation failed" }
+    if ($sample -gt 0) { $watch.Elapsed.TotalMilliseconds }
+}
+$medianMs = ($times | Sort-Object)[3]
+[pscustomobject]@{ MedianMs = [math]::Round($medianMs, 1); Bytes = (Get-Item $out).Length }
+& $out
+```
 
 ---
 
@@ -191,7 +200,7 @@ Save this consumer as `main.thv`. The extensionless name lets the compiler selec
 @dlattach "math_lib"
 
 func main() {
-    <dbl> result = square(9.0)
+    <dbl> result = math_lib.square(9.0)
     cons.out("Square of 9.0 is: @{result}")
 }
 
@@ -238,6 +247,7 @@ Usage: thavac <input.thv> [options]
 | `--cpp` | Use the C++17 transpiler backend (auto-detects g++, clang++, or cl). |
 | `--cxx <compiler>` | Specify custom host C++ compiler command or path (also honors CXX env var). |
 | `--lib` | Build as a shared dynamic library (`.thdl` on Windows, `.so` on Linux). |
+| `--secure` | With `--lib`, write the export metadata to a separate `.thdmeta` file. |
 | `--info <file>` | Inspect metadata and exported signatures in a `.thdl` or `.so` file. |
 | `-O0`, `-O1`, `-O2`, `-O3` | Select an [optimization level](docs/DOCUMENTATION.md#optimization-levels--o0-to--o3). |
 | `--target win-x64`, `--target linux-x64` | Select Windows or Linux x86-64. |
