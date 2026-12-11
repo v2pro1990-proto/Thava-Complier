@@ -4,8 +4,16 @@ on:
   push:
     branches: [ "main", "codex/optimizer" ]
     tags: [ "v*" ]
+    paths-ignore:
+      - 'README.md'
+      - '**/README.md'
+      - 'docs/**'
   pull_request:
     branches: [ "main" ]
+    paths-ignore:
+      - 'README.md'
+      - '**/README.md'
+      - 'docs/**'
   workflow_dispatch:
 
 concurrency:
