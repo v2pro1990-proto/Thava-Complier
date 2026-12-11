@@ -33,6 +33,13 @@ class Encoder {
         branches.push_back({code.size(), label});
         word(0);
     }
+    size_t displacementFixup(Reg dest, Reg base) {
+        modrm(2, dest, base);
+        if (base == ESP) bytes({0x24});
+        const size_t offset = code.size();
+        word(0);
+        return offset;
+    }
 
 public:
     std::vector<uint8_t> code;
@@ -77,6 +84,14 @@ public:
     // Only the four low byte registers are available in 32-bit mode.
     void storeByte(Reg base, Reg src) { bytes({0x88}); address(src, base, 0); }
     void lea(Reg dest, Reg base, int32_t off) { bytes({0x8d}); address(dest, base, off); }
+    size_t loadWithDisplacementFixup(Reg dest, Reg base) {
+        bytes({0x8b});
+        return displacementFixup(dest, base);
+    }
+    size_t leaWithDisplacementFixup(Reg dest, Reg base) {
+        bytes({0x8d});
+        return displacementFixup(dest, base);
+    }
     void push(Reg value) { bytes({uint8_t(0x50 + value)}); }
     void pushImm(uint32_t value) {
         if (value <= 127 || value >= 0xFFFFFF80u) {

@@ -188,8 +188,7 @@ class Codegen {
     }
 
     void dataAddress(Reg reg, uint32_t offset) {
-        enc.lea(reg, EBX, 0);
-        dataFixups.push_back({enc.code.size() - 4, offset});
+        dataFixups.push_back({enc.leaWithDisplacementFixup(reg, EBX), offset});
     }
 
     void callWindows(const std::string& name) {
@@ -204,8 +203,7 @@ class Codegen {
     }
 
     void codeAddress(Reg reg, size_t label) {
-        enc.lea(reg, EBX, 0);
-        textFixups.push_back({enc.code.size() - 4, static_cast<uint32_t>(label)});
+        textFixups.push_back({enc.leaWithDisplacementFixup(reg, EBX), static_cast<uint32_t>(label)});
     }
 
     std::optional<size_t> messageBoxHook;
@@ -1100,8 +1098,7 @@ class Codegen {
 
     void loadOsImport(const char* library, const char* name, int32_t offset) {
         pe.addImport(library, name);
-        enc.load(EAX, EBX);
-        importFixups.emplace_back(enc.code.size() - 4, name);
+        importFixups.emplace_back(enc.loadWithDisplacementFixup(EAX, EBX), name);
         enc.store(ESP, offset, EAX);
     }
 
