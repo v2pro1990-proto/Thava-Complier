@@ -119,6 +119,7 @@ try { cons.out(data.to_utf8()) } except RuntimeError { cons.out("cannot decode")
         (r'<bytes> data = b"\xZ0"', b"hexadecimal"),
         ('<bytes> data = "text"', b"<bytes>"),
         ('<bytes> data = b"a"\ncons.out(data)', b".to_utf8()"),
+        ('<bytes> data = b"a"\ndata[0] = 66', b"immutable"),
     ):
         source.write_text(invalid + "\n", encoding="utf-8")
         result = subprocess.run([str(compiler), str(source), "--backend", backend,

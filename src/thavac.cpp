@@ -7576,6 +7576,8 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         rejectVariableWrite(env, idxAssign->varName, currentFuncName);
         if (env->unionOf(idxAssign->varName))
             diag::fail("A union value cannot be indexed.", node->span);
+        if (env->get(idxAssign->varName) == ThavaType::BYTES)
+            diag::fail("Byte buffers are immutable. Build a new buffer with .slice() and '+'.", node->span);
         idxAssign->indexExpr->getType(env);
         idxAssign->valExpr->getType(env);
         checkExpr(idxAssign->indexExpr.get(), env, currentClassName, currentBaseClassName);

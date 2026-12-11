@@ -136,7 +136,7 @@ bytes.write("payload.bin", payload)
 cons.out(bytes.from_utf8("Chào").to_utf8())
 ```
 
-Indexing starts at zero. `slice(first, last)` includes `first` and excludes `last`. Invalid indices and ranges raise `RuntimeError`. Concatenation uses `+` or `+=`.
+Byte buffers are immutable. Indexing starts at zero. `slice(first, last)` includes `first` and excludes `last`. Invalid indices and ranges raise `RuntimeError`. Concatenation uses `+` or `+=`.
 
 `bytes.read(path)` reads the entire file as bytes. `bytes.write(path, value)` replaces the file and returns the number of bytes written. I/O failures raise `RuntimeError`.
 
