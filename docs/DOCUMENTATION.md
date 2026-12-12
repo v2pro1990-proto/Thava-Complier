@@ -882,7 +882,7 @@ cons.out(c.vendor_add(20, 22))
 
 Build with `thavac example.thv --target win-x64 --native -o example.exe` and place the matching DLL alongside the executable. Windows resolves the DLL and its named exports when starting the executable. Consumers need only Thava and the DLL with its runtime dependencies. The metadata sidecar and libclang are build inputs for their respective steps.
 
-The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Standalone 64-bit unsigned parameters and results such as `uint64_t` and `size_t` use `u64`, with results exposed as `<uint64>`. Existing `u8`, `u16` and `u32` signatures keep their current Thava types. Variadic functions and mangled C++ functions remain unsupported. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
+The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Standalone 64-bit unsigned parameters and results such as `uint64_t` and `size_t` use `u64`, with results exposed as `<uint64>`. Existing `u8`, `u16` and `u32` signatures keep their current Thava types. Mangled C++ functions remain unsupported. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
 
 The original header form of `@cattach` retains its C++ backend behavior. Use one import form per build. C ABI sidecars and Thava module sidecars both use `.thdmeta` and have distinct contents and directives.
 
@@ -913,7 +913,7 @@ directly, assign it to a `<Color>` variable, or use `Color(24, 28, 38, 255)`.
 Previous sidecars with `rgba8` parameters also support these forms.
 
 Windows x64 supports passing and returning named C structs by value through
-version 4 through 6 metadata. The converter records the size, alignment, field types
+version 4 through 7 metadata. The converter records the size, alignment, field types
 and field offsets. Version 5 adds named unions, embedded records, fixed arrays
 of scalar, pointer, or named record elements, and integer bit fields up to
 32 bits. Unsigned 64-bit members, including `uint64_t` and 64-bit `size_t`, retain
@@ -953,8 +953,14 @@ a null callback. Callbacks can be invoked synchronously or stored and invoked la
 on the same thread. Keep any userdata alive until registration is cleared.
 Callbacks on foreign threads and exceptions crossing DLL frames are unsupported.
 
-Variadic exports, variadic callbacks, multidimensional array fields, and flexible
-array members remain unsupported. With `--skip-unsupported`, the converter
+Windows x64 metadata version 7 supports C variadic exports with at least one fixed
+parameter. Call them with regular Thava syntax. Extra `<fl>` values are promoted to
+C `double`, and booleans and narrow integers use the C integer promotions.
+Use `<int64>` or `<uint64>` when the C API expects 64-bit integers, `<str>` for
+C string pointers, and `none` for a null pointer. For printf-style functions,
+the arguments must match the format string. Calls can have up to 32 arguments.
+
+Variadic callbacks, multidimensional array fields, and flexible array members remain unsupported. With `--skip-unsupported`, the converter
 reports the function name, reason, and declaration location when available.
 
 For Raylib, call `ray.GetMousePosition()` to receive a `<Vector2>`, use

@@ -54,18 +54,25 @@ def verify(generator, dll, target):
         generate("--all-exports", selected_target=wrong, error="expected a Windows")
 
         header.write_text('extern "C" int fixture_signed(int, ...);\n', encoding="utf-8")
-        generate("--all-exports", error="fixture_signed: expected an external C-ABI function")
+        if target == "win-x64":
+            assert generate("--all-exports") == [
+                "thava-c-abi 7", *explicit[1:3], "fn fixture_signed fixture_signed i32 i32 ...",
+            ]
+        else:
+            generate("--all-exports", error="variadic C functions require win-x64")
+        header.write_text('extern "C" int fixture_signed(long double, ...);\n', encoding="utf-8")
+        generate("--all-exports", error="fixture_signed:")
         generate("--all-exports", "--skip-unsupported", error="no supported functions remain")
         generate("--skip-unsupported", error="--skip-unsupported requires --all-exports")
         header.write_text(
             'struct Unsupported { unsigned long long field : 40; };\n'
-            'extern "C" int fixture_signed(int, ...);\n'
+            'extern "C" int fixture_signed(long double);\n'
             'extern "C" Unsupported fixture_unsigned();\n'
             'extern "C" bool fixture_check(const void*, bool);\n',
             encoding="utf-8",
         )
         partial = generate("--all-exports", "--skip-unsupported", report=(
-            "skipped fixture_signed:", "(variadic function)",
+            "skipped fixture_signed: unsupported parameter 1",
             "fixture.hpp:",
             "skipped fixture_unsigned: unsupported return type Unsupported",
             "imported 1 function(s), skipped 2 unsupported function(s)",

@@ -19,6 +19,11 @@ struct CAttachFunction {
     std::string symbol;
     CAttachType result;
     std::vector<CAttachType> params;
+    bool variadic = false;
+
+    bool acceptsArgumentCount(size_t count) const {
+        return count <= cAttachMaxCallArgs && (variadic ? count >= params.size() : count == params.size());
+    }
 };
 
 struct CAttachFile {
@@ -144,12 +149,13 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool foreignReferences = line == "thava-c-abi 6";
+    const bool variadicSignatures = line == "thava-c-abi 7";
+    const bool foreignReferences = variadicSignatures || line == "thava-c-abi 6";
     const bool extended = foreignReferences || line == "thava-c-abi 5";
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 6.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 7.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -251,7 +257,14 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         CAttachFunction signature{dll, symbol, parseCAttachType(result, true, input.span, colors, &declaredRecords), {}};
         std::string param;
         while (record >> param) {
-            if (signature.params.size() == 32) error("at most 32 parameters are supported.");
+            if (variadicSignatures && param == "...") {
+                if (signature.params.empty() || (record >> param))
+                    error("expected ... after the fixed C parameters.");
+                signature.variadic = true;
+                break;
+            }
+            if (signature.params.size() == cAttachMaxCallArgs)
+                error("at most " + std::to_string(cAttachMaxCallArgs) + " parameters are supported.");
             signature.params.push_back(parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences));
         }
         const auto key = cAttachImportKey(input.path, name);

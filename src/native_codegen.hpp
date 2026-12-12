@@ -6524,7 +6524,8 @@ public:
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
         using namespace x86;
         const auto saved = currentFrameOffset;
-        std::vector<int32_t> slots;
+        struct ArgumentSlot { int32_t offset; bool floating; };
+        std::vector<ArgumentSlot> slots;
         const auto fp = [](ThavaType t) { return t == ThavaType::FLOAT || t == ThavaType::DOUBLE; };
         const auto& result = info.result;
         const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
@@ -6538,11 +6539,13 @@ public:
                 enc.lea_rm_rbp(RAX, area);
             }
             const auto slot = allocateFrameSlot();
-            slots.push_back(slot);
+            slots.push_back({slot, false});
             enc.mov_mr_rbp(slot, RAX);
         }
+        const CAttachType unspecified;
         for (size_t i = 0; i < call.args.size(); ++i) {
-            const auto& param = info.params[i];
+            const bool variadicArg = i >= info.params.size();
+            const auto& param = variadicArg ? unspecified : info.params[i];
             const auto expected = param.type;
             const auto& record = param.recordName;
             const int bytes = record.empty() || param.byReference ? 0 : g_cRecordLayouts.at(record).totalSize;
@@ -6566,10 +6569,11 @@ public:
             const auto slot = allocateFrameSlot();
             if (slot < -1984)
                 diag::fail("C arguments exceed the available native frame space.", call.span);
-            slots.push_back(slot);
-            if (fp(expected)) {
+            const auto abiType = variadicArg && fp(actual) ? ThavaType::DOUBLE : expected;
+            slots.push_back({slot, fp(abiType)});
+            if (fp(abiType)) {
                 if (!fp(actual)) enc.cvtsi2sd(XMM0, RAX);
-                if (expected == ThavaType::FLOAT) {
+                if (abiType == ThavaType::FLOAT) {
                     enc.cvtsd2ss(XMM0, XMM0);
                     enc.xor_r32(R10, R10);
                     enc.mov_mr_rbp(currentFrameOffset, R10);
@@ -6585,12 +6589,12 @@ public:
         enc.sub_ri32(RSP, frame);
         for (size_t i = 0; i < slots.size(); ++i) {
             if (i >= 4) {
-                enc.mov_rm_rbp(R10, slots[i]);
+                enc.mov_rm_rbp(R10, slots[i].offset);
                 enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
-            } else if ((!indirectResult || i != 0) && fp(info.params[i - indirectResult].type)) {
-                enc.movsd_rm_rbp(simd[i], slots[i]);
             } else {
-                enc.mov_rm_rbp(gp[i], slots[i]);
+                if (slots[i].floating) enc.movsd_rm_rbp(simd[i], slots[i].offset);
+                // C variadic callees can read floating arguments from the integer register bank.
+                if (info.variadic || !slots[i].floating) enc.mov_rm_rbp(gp[i], slots[i].offset);
             }
         }
         pe.addImport(info.dll, info.symbol);

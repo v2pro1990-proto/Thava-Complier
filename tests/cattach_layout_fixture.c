@@ -1,4 +1,5 @@
 #include "cattach_layout_fixture.h"
+#include <stdarg.h>
 
 WideRecord read_wide(void) {
     return (WideRecord){SIZE_MAX - 1, UINT64_C(1) << 63, {UINT64_MAX, (UINT64_C(1) << 63) + 1}};
@@ -54,6 +55,37 @@ int unregister_probe(ProbeCallback callback) {
 
 float invoke_probe(void) {
     return call_probe(registered_probe, registered_data);
+}
+
+double probe_variadic(float fixed, int mode, ...) {
+    if (mode == 0) return fixed;
+    va_list args;
+    va_start(args, mode);
+    double from_register = va_arg(args, double);
+    int small_integer = va_arg(args, int);
+    double from_stack = va_arg(args, double);
+    const char *text = va_arg(args, const char *);
+    uint64_t wide = va_arg(args, uint64_t);
+    void *null_ptr = va_arg(args, void *);
+    int bool_arg = va_arg(args, int);
+    va_end(args);
+    if (fixed != 1.5f || from_register != 2.25 || small_integer != -7 || from_stack != 3.5 ||
+        !text || text[0] != 'T' || wide != UINT64_MAX || null_ptr || bool_arg != 1)
+        return -999.0;
+    return fixed + from_register + from_stack;
+}
+
+WideRecord read_variadic_wide(int mode, ...) {
+    va_list args;
+    va_start(args, mode);
+    double first = va_arg(args, double);
+    uint64_t count = va_arg(args, uint64_t);
+    double last = va_arg(args, double);
+    va_end(args);
+    if (mode != 1 || first != 2.25 || last != 3.5) return (WideRecord){0};
+    WideRecord result = read_wide();
+    result.count = count;
+    return result;
 }
 
 Sample read_sample(void) {

@@ -86,6 +86,13 @@ cons.out(abi.unregister_probe(probe_handler))
 cons.out(abi.invoke_probe())
 cons.out(abi.call_probe(none, buffer))
 clib.free_mem(buffer)
+
+<fl> first_extra = 2.25
+<fl> stack_extra = 3.5
+<int16> small = -7
+cons.out(abi.probe_variadic(1.5, 0))
+cons.out(abi.probe_variadic(1.5, 1, first_extra, small, stack_extra, "THV", 0xFFFFFFFFFFFFFFFF, none, true))
+cons.out(abi.read_variadic_wide(1, first_extra, 0xFFFFFFFFFFFFFFFF, stack_extra).count)
 """, encoding="utf-8")
         expected = ["1.5", "-2.75", "42", "1", "-7", "2049", "-4.5", "6", "1",
                     "-27", "301", "-9", "-7.5", "11.5", "731", "1", "1", "2.25", "1",
@@ -93,7 +100,8 @@ clib.free_mem(buffer)
                     "9223372036854775810", "18446744073709551615",
                     "18446744073709551615", "18446744073709551614",
                     "1", "42", "81", "32", "-1", "-2", "4", "255", "64",
-                    "32.25", "32.25", "1", "-999", "-999"]
+                    "32.25", "32.25", "1", "-999", "-999",
+                    "1.5", "7.25", "18446744073709551615"]
         for level in ("-O0", "-O3"):
             program = work / f"layout{level}.exe"
             run([*build, level, "-o", program], work)
@@ -118,6 +126,9 @@ clib.free_mem(buffer)
             ("abi.fill_probe(Sample(), 42)", "Expected C record <ProbeOut>"),
             ("<ProbeOut> const output = ProbeOut()\nabi.fill_probe(output, 42)", "Cannot modify const variable"),
             ("abi.call_probe(1, 0)", "Expected a named Thava function"),
+            ("abi.probe_variadic(1.5)", "Wrong argument count"),
+            ("abi.probe_variadic(1.5, 0, [1])", "Invalid variadic C argument 3"),
+            ("abi.probe_variadic(1.5, 0" + ", 1" * 31 + ")", "Wrong argument count"),
             ("<int> func wrong() { return 0 }\nabi.call_probe(wrong, 0)", "C callback signature does not match"),
         ):
             source.write_text(attach + program + "\n", encoding="utf-8")

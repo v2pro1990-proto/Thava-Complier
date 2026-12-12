@@ -57,6 +57,8 @@ __declspec(dllexport) float call_probe(ProbeCallback callback, void *data);
 __declspec(dllexport) void register_probe(ProbeCallback callback, void *data);
 __declspec(dllexport) int unregister_probe(ProbeCallback callback);
 __declspec(dllexport) float invoke_probe(void);
+__declspec(dllexport) double probe_variadic(float fixed, int mode, ...);
+__declspec(dllexport) WideRecord read_variadic_wide(int mode, ...);
 __declspec(dllexport) Sample read_sample(void);
 __declspec(dllexport) int check_sample(Sample sample);
 __declspec(dllexport) Reading flip_reading(Reading reading);

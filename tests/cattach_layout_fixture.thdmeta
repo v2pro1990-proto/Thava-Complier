@@ -1,4 +1,4 @@
-thava-c-abi 6
+thava-c-abi 7
 target win-x64
 library layout_fixture.dll
 record Coordinates 8 4 x f32 0 y f32 4
@@ -19,8 +19,10 @@ fn fill_probe fill_probe i32 ref:ProbeOut i32
 fn fill_probe_bytes fill_probe_bytes u64 ptr u64
 fn flip_reading flip_reading record:Reading record:Reading
 fn invoke_probe invoke_probe f32
+fn probe_variadic probe_variadic f64 f32 i32 ...
 fn read_batch read_batch record:Batch
 fn read_sample read_sample record:Sample
+fn read_variadic_wide read_variadic_wide record:WideRecord i32 ...
 fn read_wide read_wide record:WideRecord
 fn register_probe register_probe void cb:f32,i32,f32,ptr,f64,f32,u64 ptr
 fn roundtrip_wide roundtrip_wide record:WideRecord record:WideRecord

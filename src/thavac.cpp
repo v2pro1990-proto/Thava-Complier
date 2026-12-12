@@ -4680,13 +4680,21 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         if (auto* call = dynamic_cast<CCallNode*>(expr)) {
             const auto* info = call->metadata();
             if (!info) diag::fail("No C metadata declaration for " + call->displayName + ".", expr->span);
-            if (call->args.size() != info->params.size())
+            if (!info->acceptsArgumentCount(call->args.size()))
                 diag::fail("Wrong argument count for " + call->displayName + ".", expr->span);
             for (size_t i = 0; i < call->args.size(); ++i) {
                 auto* arg = call->args[i].get();
                 checkExpr(arg, env, currentClassName, currentBaseClassName);
-                const auto& param = info->params[i];
                 const auto actual = arg->getType(env);
+                if (i >= info->params.size()) {
+                    if (actual != ThavaType::INT && actual != ThavaType::BOOL &&
+                        actual != ThavaType::FLOAT && actual != ThavaType::DOUBLE &&
+                        actual != ThavaType::STRING && actual != ThavaType::NONE)
+                        diag::fail("Invalid variadic C argument " + std::to_string(i + 1) + " for " +
+                                   call->displayName + ". Expected an integer, boolean, real, string, or none.", arg->span);
+                    continue;
+                }
+                const auto& param = info->params[i];
                 if (!param.callback.empty()) {
                     if (actual == ThavaType::NONE) continue;
                     const auto* fn = dynamic_cast<VarNode*>(arg);
@@ -5376,7 +5384,7 @@ class Parser {
                     const auto found = g_cMetadataFunctions.find(cItem);
                     if (found == g_cMetadataFunctions.end())
                         diag::fail("No C metadata declaration for " + label + ".", previous().span);
-                    if (found->second.params.size() != args.size())
+                    if (!found->second.acceptsArgumentCount(args.size()))
                         diag::fail("Wrong argument count for " + label + ".", previous().span);
                 }
                 return std::make_unique<CCallNode>(cItem, std::move(args), label);

@@ -279,10 +279,11 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     std::map<std::string, std::string> layouts;
     if (returned.empty() && output.allowColor) returned = abiRecord(returnType, layouts);
     if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
-        type.kind != CXType_FunctionProto || count < 0 || count > 32)
+        type.kind != CXType_FunctionProto || count < 0 || count > cAttachMaxCallArgs)
         return reject("expected an external C-ABI function with a supported fixed signature");
-    if (clang_Cursor_isVariadic(cursor))
-        return reject("expected an external C-ABI function with a supported fixed signature (variadic function)");
+    const bool variadic = clang_Cursor_isVariadic(cursor);
+    if (variadic && (!output.allowColor || count == 0))
+        return reject("variadic C functions require win-x64 and at least one fixed parameter");
     if (returned.empty())
         return reject("unsupported return type " + text(clang_getTypeSpelling(returnType)));
     std::string record = "fn " + name + " " + selected.symbol + " " + returned;
@@ -296,6 +297,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         }
         record += " " + encoding;
     }
+    if (variadic) record += " ...";
     if (!selected.record.empty() && selected.record != record) return reject("ambiguous declarations");
     selected.record = std::move(record);
     selected.layouts = std::move(layouts);
@@ -578,7 +580,11 @@ void generate(int argc, char** argv) {
         return signature.find(" ref:") != std::string::npos || signature.find(" cref:") != std::string::npos ||
                signature.find(" cb:") != std::string::npos;
     });
-    const int version = foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool variadic = std::any_of(result.functions.begin(), result.functions.end(), [](const auto& item) {
+        const auto& record = item.second.record;
+        return record.size() >= 4 && record.compare(record.size() - 4, 4, " ...") == 0;
+    });
+    const int version = variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
