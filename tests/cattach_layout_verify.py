@@ -65,6 +65,10 @@ cons.out(output.value)
 cons.out(output.marker)
 <ProbeOut> const input = ProbeOut(12, 20)
 cons.out(abi.check_probe(input))
+<int64> probe_handle = abi.get_probe_pointer()
+cons.out(abi.check_probe(abi.get_probe_pointer()))
+cons.out(abi.fill_probe(probe_handle, 5))
+cons.out(abi.check_probe(<int64>(probe_handle)))
 cons.out(abi.fill_probe(none, 42))
 cons.out(abi.check_probe(none))
 
@@ -99,7 +103,7 @@ cons.out(abi.read_variadic_wide(1, first_extra, 0xFFFFFFFFFFFFFFFF, stack_extra)
                     "18446744073709551614", "true", "true", "true", "6148914691236517205",
                     "9223372036854775810", "18446744073709551615",
                     "18446744073709551615", "18446744073709551614",
-                    "1", "42", "81", "32", "-1", "-2", "4", "255", "64",
+                    "1", "42", "81", "32", "32", "1", "86", "-1", "-2", "4", "255", "64",
                     "32.25", "32.25", "1", "-999", "-999",
                     "1.5", "7.25", "18446744073709551615"]
         for level in ("-O0", "-O3"):
@@ -124,6 +128,7 @@ cons.out(abi.read_variadic_wide(1, first_extra, 0xFFFFFFFFFFFFFFFF, stack_extra)
 
         for program, message in (
             ("abi.fill_probe(Sample(), 42)", "Expected C record <ProbeOut>"),
+            ("abi.fill_probe(1, 42)", "Expected C record <ProbeOut>"),
             ("<ProbeOut> const output = ProbeOut()\nabi.fill_probe(output, 42)", "Cannot modify const variable"),
             ("abi.call_probe(1, 0)", "Expected a named Thava function"),
             ("abi.probe_variadic(1.5)", "Wrong argument count"),

@@ -50,6 +50,7 @@ typedef struct ProbeOut {
 typedef float (*ProbeCallback)(int base, float weight, void *data, double offset,
                                float extra, uint64_t wide);
 
+__declspec(dllexport) ProbeOut *get_probe_pointer(void);
 __declspec(dllexport) int fill_probe(ProbeOut *out, int value);
 __declspec(dllexport) int check_probe(const ProbeOut *input);
 __declspec(dllexport) size_t fill_probe_bytes(uint8_t *out, size_t capacity);

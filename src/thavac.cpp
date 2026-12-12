@@ -4706,6 +4706,16 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                 }
                 if (param.byReference) {
                     if (actual == ThavaType::NONE) continue;
+                    if (actual == ThavaType::INT) {
+                        const auto* variable = dynamic_cast<const VarNode*>(arg);
+                        const auto* cast = dynamic_cast<const CastNode*>(arg);
+                        const auto* foreignCall = dynamic_cast<const CCallNode*>(arg);
+                        const auto* foreignSignature = foreignCall ? foreignCall->metadata() : nullptr;
+                        if ((variable && env->getCustomType(variable->getName()) == "int64") ||
+                            (cast && cast->customTarget == "int64") ||
+                            (foreignSignature && foreignSignature->result.isPointerHandle()))
+                            continue;
+                    }
                     if (!param.readOnly) rejectConstTargetWrite(*env, arg);
                 }
                 const auto& record = param.recordName;

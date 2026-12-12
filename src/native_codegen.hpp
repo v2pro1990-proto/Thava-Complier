@@ -4134,11 +4134,14 @@ public:
                 // 1. Right operand is an integer literal
                 if (auto litR = dynamic_cast<LiteralNode*>(bin->right.get())) {
                     if (litR->getLitType() == ThavaType::INT) {
-                        int64_t imm = 0;
-                        try { imm = std::stoll(litR->getVal()); } catch (...) {}
-
-                        if (op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" ||
-                            op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") {
+                        const auto text = litR->getVal();
+                        int32_t imm = 0;
+                        const auto* end = text.data() + text.size();
+                        const auto parsed = std::from_chars(text.data(), end, imm);
+                        // x86-64 sign-extends these immediates. Wider operands use the register path.
+                        if (parsed.ec == std::errc{} && parsed.ptr == end &&
+                            (op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" ||
+                             op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=")) {
                             ThavaType lt = emitExpr(bin->left.get());
                             if (lt == ThavaType::BOXED || lt == ThavaType::MULTYPE) rejectMixedOperand();
                             if (lt == ThavaType::INT) {

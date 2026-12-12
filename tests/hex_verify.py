@@ -16,14 +16,21 @@ def verify_hex(compiler, tmp, backend, runner):
 enum Code { BASE = 0x29, NEXT }
 cons.out("@{mask} @{offset} @{wide} @{smallest} @{largest} @{bits}")
 cons.out((0X2a % 0x10) + Code.NEXT)
+<int64> operand = 0x100000001
+<int64> factor = 3
+cons.out(operand == 0x100000001)
+cons.out(operand > -0x80000001)
+cons.out(operand + 0x100000000)
+cons.out(operand - 0x100000000)
+cons.out(factor * 0x100000000)
 """, encoding="utf-8")
     for level in ("-O0", "-O3"):
         subprocess.run([*command, level], cwd=tmp, check=True)
         result = subprocess.run([*runner, str(output)], cwd=tmp, check=True,
                                 capture_output=True, encoding="utf-8", timeout=10)
-        assert result.stdout.splitlines()[:2] == [
+        assert result.stdout.splitlines()[:7] == [
             "2147483647 -32768 5000000000 -9223372036854775808 9223372036854775807 -1",
-            "52",
+            "52", "true", "true", "8589934593", "1", "12884901888",
         ], (backend, level, result.stdout)
 
     for literal, diagnostic in (

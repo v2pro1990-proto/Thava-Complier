@@ -18,6 +18,7 @@ fn check_sample check_sample i32 record:Sample
 fn fill_probe fill_probe i32 ref:ProbeOut i32
 fn fill_probe_bytes fill_probe_bytes u64 ptr u64
 fn flip_reading flip_reading record:Reading record:Reading
+fn get_probe_pointer get_probe_pointer ptr
 fn invoke_probe invoke_probe f32
 fn probe_variadic probe_variadic f64 f32 i32 ...
 fn read_batch read_batch record:Batch

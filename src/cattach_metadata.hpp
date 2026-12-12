@@ -12,6 +12,10 @@ struct CAttachType {
     bool readOnly = false;
     // For callback parameters the first entry is the return type.
     std::vector<CAttachType> callback{};
+
+    bool isPointerHandle() const {
+        return type == ThavaType::INT && bits == 64 && !signedInteger && !unsigned64;
+    }
 };
 
 struct CAttachFunction {

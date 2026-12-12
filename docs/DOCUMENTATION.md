@@ -938,7 +938,11 @@ Windows x64 metadata version 6 supports pointers to complete named C records as
 parameters. Pass a matching Thava record to provide its address. DLL writes through
 a mutable pointer update that record, and a `const` binding is only accepted for
 a pointer to const. Pass `none` for a null record pointer. Opaque pointers, record
-pointer returns and scalar buffers use numeric handles. For a writable byte buffer,
+pointer returns and scalar buffers use numeric handles. Pass a C pointer result
+or an explicit `<int64>` handle to a record-pointer parameter when the C API
+expects an address it previously returned, such as `UnloadImageColors`.
+The caller is responsible for the validity and lifetime of numeric handles.
+For a writable byte buffer,
 use `clib.alloc`, pass its handle and capacity, read it with `clib.peek_u8`, and
 call `clib.free_mem` after the DLL stops using it. The caller supplies the capacity
 specified by the C API.

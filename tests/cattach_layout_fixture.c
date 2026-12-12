@@ -16,6 +16,11 @@ WideValue roundtrip_wide_value(WideValue value) {
     return value;
 }
 
+ProbeOut *get_probe_pointer(void) {
+    static ProbeOut probe = {12, 20};
+    return &probe;
+}
+
 int fill_probe(ProbeOut *out, int value) {
     if (!out) return -1;
     *out = (ProbeOut){value, 81};
