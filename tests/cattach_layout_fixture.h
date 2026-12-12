@@ -1,3 +1,6 @@
+#include <stddef.h>
+#include <stdint.h>
+
 typedef struct Coordinates {
     float x, y;
 } Coordinates;
@@ -25,6 +28,20 @@ typedef struct Batch {
     int marker;
 } Batch;
 
+typedef struct WideRecord {
+    size_t size;
+    uint64_t count;
+    uint64_t values[2];
+} WideRecord;
+
+typedef union WideValue {
+    uint64_t number;
+    int64_t signed_number;
+} WideValue;
+
+__declspec(dllexport) WideRecord read_wide(void);
+__declspec(dllexport) WideRecord roundtrip_wide(WideRecord record);
+__declspec(dllexport) WideValue roundtrip_wide_value(WideValue value);
 __declspec(dllexport) Sample read_sample(void);
 __declspec(dllexport) int check_sample(Sample sample);
 __declspec(dllexport) Reading flip_reading(Reading reading);

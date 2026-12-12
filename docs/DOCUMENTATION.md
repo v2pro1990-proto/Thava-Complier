@@ -916,7 +916,9 @@ Windows x64 supports passing and returning named C structs by value through
 version 4 or 5 metadata. The converter records the size, alignment, field types
 and field offsets. Version 5 adds named unions, embedded records, fixed arrays
 of scalar, pointer, or named record elements, and integer bit fields up to
-32 bits. Records can occupy up to 512 bytes with alignment up to 16 bytes.
+32 bits. Unsigned 64-bit members, including `uint64_t` and 64-bit `size_t`, retain
+`<uint64>` semantics when read directly or through a fixed array index.
+Records can occupy up to 512 bytes with alignment up to 16 bytes.
 Previous sidecar versions remain readable.
 
 Read a fixed array with a zero-based index such as `result.v[0]` or
@@ -932,7 +934,7 @@ The converter emits `str` for a const character buffer and `ptr` for other
 element types. The caller must provide enough storage for what the C function
 reads or writes.
 
-Callbacks, variadic functions, unsigned 64-bit record fields, multidimensional array fields, and flexible
+Callbacks, variadic functions, multidimensional array fields, and flexible
 array members remain unsupported. With `--skip-unsupported`, the converter
 reports the function name, reason, and declaration location when available.
 

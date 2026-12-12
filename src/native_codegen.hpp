@@ -5242,7 +5242,7 @@ public:
             bool emitted = false;
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
                 if (const auto* call = dynamic_cast<CCallNode*>(mem->target.get());
-                    call && sinfo.cAlignment && fld.customType.empty()) {
+                    call && sinfo.cAlignment && fld.type != ThavaType::CUSTOM) {
                     if (const auto* info = call->metadata(); info && !info->result.recordName.empty()) {
                         emitCAttachCall(*call, *info, false);
                         if (cRecordInRegister(sinfo.totalSize)) {
@@ -6346,7 +6346,7 @@ public:
 
     ThavaType readCField(const StructFieldInfo& field) {
         using namespace x86;
-        if (!field.customType.empty()) {
+        if (field.type == ThavaType::CUSTOM) {
             if (field.offset) enc.add_ri(RAX, field.offset);
         } else if (field.type == ThavaType::FLOAT) {
             enc.movss_rm(XMM0, RAX, field.offset);
@@ -6394,7 +6394,7 @@ public:
     // The destination is in RCX and the source value or address is in RAX.
     void writeCField(const StructFieldInfo& field) {
         using namespace x86;
-        if (!field.customType.empty()) {
+        if (field.type == ThavaType::CUSTOM) {
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
                 pe.addImport("msvcrt.dll", "memmove");
                 enc.mov_rr(RDX, RAX);
@@ -7305,7 +7305,7 @@ public:
                     enc.divsd_rr(x86::XMM1, x86::XMM0);
                     enc.movsd_mr(x86::RCX, fld.offset, x86::XMM1);
                 }
-            } else if (fld.bitWidth || (sinfo.cAlignment && !fld.customType.empty())) {
+            } else if (fld.bitWidth || (sinfo.cAlignment && fld.type == ThavaType::CUSTOM)) {
                 writeCField(fld);
             } else if (fld.cBytes) {
                 if (massign->op != "=") {

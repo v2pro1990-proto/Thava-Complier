@@ -1,5 +1,20 @@
 #include "cattach_layout_fixture.h"
 
+WideRecord read_wide(void) {
+    return (WideRecord){SIZE_MAX - 1, UINT64_C(1) << 63, {UINT64_MAX, (UINT64_C(1) << 63) + 1}};
+}
+
+WideRecord roundtrip_wide(WideRecord record) {
+    if (record.size != SIZE_MAX || record.count != (UINT64_C(1) << 63) + 2 ||
+        record.values[0] != UINT64_MAX || record.values[1] != (UINT64_C(1) << 63) + 1)
+        return (WideRecord){0};
+    return record;
+}
+
+WideValue roundtrip_wide_value(WideValue value) {
+    return value;
+}
+
 Sample read_sample(void) {
     return (Sample){{1.5f, -2.75f}, {.integer = 42}, {1, -7, 2049}, {3.25f, -4.5f, 6.0f}};
 }

@@ -2978,6 +2978,9 @@ public:
     bool bytesIndex = false;
     ThavaType singletonType = ThavaType::UNKNOWN;
     const StructFieldInfo* cArrayField = nullptr;
+    const StructFieldInfo* resolveCArrayField(const std::shared_ptr<Environment>& env,
+                                              const std::string& currentClassName = "",
+                                              const std::string& currentBaseClassName = "") const;
 
     IndexNode(ASTPtr b, ASTPtr i) : base(std::move(b)), indexExpr(std::move(i)) {}
 
@@ -2992,6 +2995,10 @@ public:
     }
 
     ThavaType getType(std::shared_ptr<Environment> env) override {
+        if (const auto* field = cArrayField ? cArrayField : resolveCArrayField(env)) {
+            unsignedBits = field->type == ThavaType::INT ? unsignedWidth(field->customType) : 0;
+            return field->type;
+        }
         if (base->getType(env) == ThavaType::BYTES) {
             if (indexExpr->getType(env) != ThavaType::INT)
                 diag::fail("Byte index must be an integer.", indexExpr->span);
@@ -2999,7 +3006,7 @@ public:
             unsignedBits = 8;
             return ThavaType::INT;
         }
-        return cArrayField ? cArrayField->type : singletonType;
+        return singletonType;
     }
 };
 
@@ -4538,11 +4545,9 @@ inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environme
         if (imported != g_dlFunctions.end()) return imported->second.returnWidth;
     }
     if (auto* index = dynamic_cast<IndexNode*>(target)) {
-        if (const auto* member = dynamic_cast<MemberAccessNode*>(index->base.get())) {
-            const auto owner = resolveTargetClass(member->target.get(), env, currentClassName, currentBaseClassName);
-            if (const auto* field = cRecordField(owner, member->memberName); field && field->arrayCount)
-                return field->customType;
-        }
+        if (const auto* field = index->resolveCArrayField(env, currentClassName, currentBaseClassName);
+            field && field->type == ThavaType::CUSTOM)
+            return field->customType;
     }
     if (auto mem = dynamic_cast<MemberAccessNode*>(target)) {
         std::string subTargetClass = resolveTargetClass(mem->target.get(), env, currentClassName, currentBaseClassName);
@@ -4597,6 +4602,16 @@ inline const StructFieldInfo* cRecordField(const std::string& type, const std::s
     if (layout == g_cRecordLayouts.end()) return nullptr;
     const auto index = layout->second.fieldIndex.find(field);
     return index == layout->second.fieldIndex.end() ? nullptr : &layout->second.fields[index->second];
+}
+
+const StructFieldInfo* IndexNode::resolveCArrayField(const std::shared_ptr<Environment>& env,
+                                                     const std::string& currentClassName,
+                                                     const std::string& currentBaseClassName) const {
+    const auto* member = dynamic_cast<const MemberAccessNode*>(base.get());
+    if (!member) return nullptr;
+    const auto owner = resolveTargetClass(member->target.get(), env, currentClassName, currentBaseClassName);
+    const auto* field = cRecordField(owner, member->memberName);
+    return field && field->arrayCount ? field : nullptr;
 }
 
 // Element type of a list/tuple literal or of a list variable, as known by the
@@ -4839,16 +4854,15 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
             diag::fail("Use bytes.from_utf8() or .to_utf8() to convert between text and bytes.", c->span);
     }
     else if (auto idx = dynamic_cast<IndexNode*>(expr)) {
-        if (auto* member = dynamic_cast<MemberAccessNode*>(idx->base.get())) {
-            const auto target = resolveTargetClass(member->target.get(), env, currentClassName, currentBaseClassName);
-            if (const auto* field = cRecordField(target, member->memberName); field && field->arrayCount) {
-                checkExpr(member->target.get(), env, currentClassName, currentBaseClassName);
-                checkExpr(idx->indexExpr.get(), env, currentClassName, currentBaseClassName);
-                if (idx->indexExpr->getType(env) != ThavaType::INT)
-                    diag::fail("C array index must be an integer.", idx->indexExpr->span);
-                idx->cArrayField = field;
-                return;
-            }
+        if (const auto* field = idx->resolveCArrayField(env, currentClassName, currentBaseClassName)) {
+            const auto* member = static_cast<const MemberAccessNode*>(idx->base.get());
+            checkExpr(member->target.get(), env, currentClassName, currentBaseClassName);
+            checkExpr(idx->indexExpr.get(), env, currentClassName, currentBaseClassName);
+            if (idx->indexExpr->getType(env) != ThavaType::INT)
+                diag::fail("C array index must be an integer.", idx->indexExpr->span);
+            idx->cArrayField = field;
+            idx->getType(env);
+            return;
         }
         checkExpr(idx->base.get(), env, currentClassName, currentBaseClassName, idx->unionPayload);
         checkExpr(idx->indexExpr.get(), env, currentClassName, currentBaseClassName);

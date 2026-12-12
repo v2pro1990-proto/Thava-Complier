@@ -171,7 +171,6 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 }
                 auto dependencies = &declaredRecords;
                 if (!extended || bits) dependencies = nullptr;
-                if (typeName == "u64") error("unsigned 64-bit C record fields are not supported.");
                 if (typeName == "record:" + layout.name) error("recursive C record layout.");
                 const auto fieldType = parseCAttachType(typeName, true, input.span, false, dependencies);
                 const int bytes = !fieldType.recordName.empty() ? g_cRecordLayouts.at(fieldType.recordName).totalSize :
@@ -185,7 +184,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 const int lastBit = firstBit + (bits ? extent : bytes * 8 * extent);
                 if ((!layout.cUnion && firstBit < endBit) || lastBit > layout.totalSize * 8)
                     error("invalid field offset in C record " + layout.name + ".");
-                layout.fields.push_back({field, fieldType.type, fieldType.recordName, firstBit / 8, bytes,
+                layout.fields.push_back({field, fieldType.type, fieldType.unsigned64 ? "uint64" : fieldType.recordName,
+                                         firstBit / 8, bytes,
                                          fieldType.signedInteger, array ? extent : 0, bits ? extent : 0, firstBit % 8});
                 endBit = lastBit;
             }

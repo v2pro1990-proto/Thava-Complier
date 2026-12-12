@@ -45,9 +45,26 @@ cons.out(abi.check_batch(0.5, batch, 731))
 cons.out(abi.check_batch(0.5, abi.read_batch(), 731))
 cons.out(batch.positions[1].x)
 cons.out(abi.check_array_parameter("THV"))
+<WideRecord> wide = abi.read_wide()
+cons.out(wide.size)
+cons.out(type(wide.count) is <uint64>)
+cons.out(type(wide.values[0]) is <uint64>)
+cons.out(wide.values[index] > 0)
+cons.out(wide.values[0] / 3)
+wide.size = 0xFFFFFFFFFFFFFFFF
+wide.count += 2
+cons.out(abi.roundtrip_wide(wide).count)
+cons.out(abi.roundtrip_wide(wide).values[0])
+<WideValue> value64 = WideValue(0xFFFFFFFFFFFFFFFF)
+cons.out(abi.roundtrip_wide_value(value64).number)
+value64.signed_number = -2
+cons.out(abi.roundtrip_wide_value(value64).number)
 """, encoding="utf-8")
         expected = ["1.5", "-2.75", "42", "1", "-7", "2049", "-4.5", "6", "1",
-                    "-27", "301", "-9", "-7.5", "11.5", "731", "1", "1", "2.25", "1"]
+                    "-27", "301", "-9", "-7.5", "11.5", "731", "1", "1", "2.25", "1",
+                    "18446744073709551614", "true", "true", "true", "6148914691236517205",
+                    "9223372036854775810", "18446744073709551615",
+                    "18446744073709551615", "18446744073709551614"]
         for level in ("-O0", "-O3"):
             program = work / f"layout{level}.exe"
             run([*build, level, "-o", program], work)
