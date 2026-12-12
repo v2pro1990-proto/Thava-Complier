@@ -7,6 +7,7 @@ struct CAttachType {
     int bits = 0;
     bool signedInteger = false;
     std::string recordName{};
+    bool unsigned64 = false;
 };
 
 struct CAttachFunction {
@@ -92,6 +93,7 @@ inline CAttachType parseCAttachType(const std::string& name, bool result, Source
     if (name == "str" && !result) return {ThavaType::STRING};
     if (name == "ptr") return {ThavaType::INT, 64};
     if (name == "bool") return {ThavaType::BOOL, 8};
+    if (name == "u64") return {ThavaType::INT, 64, false, {}, true};
     if (name == "f32") return {ThavaType::FLOAT};
     if (name == "f64") return {ThavaType::DOUBLE};
     for (int width : {8, 16, 32, 64}) {
@@ -169,6 +171,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 }
                 auto dependencies = &declaredRecords;
                 if (!extended || bits) dependencies = nullptr;
+                if (typeName == "u64") error("unsigned 64-bit C record fields are not supported.");
                 if (typeName == "record:" + layout.name) error("recursive C record layout.");
                 const auto fieldType = parseCAttachType(typeName, true, input.span, false, dependencies);
                 const int bytes = !fieldType.recordName.empty() ? g_cRecordLayouts.at(fieldType.recordName).totalSize :

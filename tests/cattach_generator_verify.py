@@ -37,9 +37,11 @@ def verify(generator, dll, target):
         assert selected[:3] == ["thava-c-abi 2", *explicit[1:3]]
         assert {line.split()[1] for line in selected if line.startswith("fn ")} == {
             "fixture_signed", "fixture_unsigned", "fixture_mixed", "fixture_pointer",
-            "fixture_check", "fixture_reset", "fixture_mode", "fixture_wide",
+            "fixture_check", "fixture_reset", "fixture_mode", "fixture_wide", "fixture_u64", "fixture_size",
         }
         assert "const FIXTURE_FLAGS 36" in selected
+        assert "fn fixture_u64 fixture_u64 u64 u64" in selected
+        assert "fn fixture_size fixture_size u64 i32 i32 i32 i32 i32 i32 i32 i32 u64" in selected
         alias = generate("fixture_alias=fixture_signed")
         assert alias == [*explicit[:3], "fn fixture_alias fixture_signed i32 i32"]
         combined = generate("fixture_alias=fixture_signed", "--all-exports", "--constant", "FIXTURE_FLAGS")

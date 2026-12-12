@@ -882,11 +882,11 @@ cons.out(c.vendor_add(20, 22))
 
 Build with `thavac example.thv --target win-x64 --native -o example.exe` and place the matching DLL alongside the executable. Windows resolves the DLL and its named exports when starting the executable. Consumers need only Thava and the DLL with its runtime dependencies. The metadata sidecar and libclang are build inputs for their respective steps.
 
-The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Variadic functions, by-value structs, callbacks, unsigned 64-bit values and mangled C++ functions are outside this format. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
+The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Standalone 64-bit unsigned parameters and results such as `uint64_t` and `size_t` use `u64`, with results exposed as `<uint64>`. Existing `u8`, `u16` and `u32` signatures keep their current Thava types. Variadic functions, callbacks and mangled C++ functions remain unsupported. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
 
 The original header form of `@cattach` retains its C++ backend behavior. Use one import form per build. C ABI sidecars and Thava module sidecars both use `.thdmeta` and have distinct contents and directives.
 
-Enums in function signatures use their underlying C integer type. Existing ABI width rules apply, including the current restriction on unsigned 64-bit parameters and return values. To import a member's integer value from the header, pass `--constant MEMBER` before the optional Clang flags. Repeat this option for each member. Member names must be unambiguous and values must fit in a signed 64-bit integer. Use `<int64>` to store a value outside the signed 32-bit range.
+Enums in function signatures use their underlying C integer type. Enums used as parameters and return values can have unsigned 64-bit storage. To import a member's integer value from the header, pass `--constant MEMBER` before the optional Clang flags. Repeat this option for each member. Member names must be unambiguous and values must fit in a signed 64-bit integer. Use `<int64>` to store a value outside the signed 32-bit range.
 
 ```sh
 ./cattach-meta win-x64 vendor.h vendor.dll vendor.thdmeta vendor_set_mode --constant VENDOR_FAST
@@ -932,7 +932,7 @@ The converter emits `str` for a const character buffer and `ptr` for other
 element types. The caller must provide enough storage for what the C function
 reads or writes.
 
-Callbacks, variadic functions, multidimensional array fields, and flexible
+Callbacks, variadic functions, unsigned 64-bit record fields, multidimensional array fields, and flexible
 array members remain unsupported. With `--skip-unsupported`, the converter
 reports the function name, reason, and declaration location when available.
 

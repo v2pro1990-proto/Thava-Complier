@@ -22,6 +22,9 @@ __declspec(dllexport) bool fixture_check(const FixtureOpaque* pointer, bool flag
 __declspec(dllexport) void fixture_reset();
 __declspec(dllexport) FixtureMode fixture_mode(FixtureMode mode);
 __declspec(dllexport) FixtureWide fixture_wide(FixtureWide mode);
+__declspec(dllexport) unsigned long long fixture_u64(unsigned long long value);
+__declspec(dllexport) decltype(sizeof(0)) fixture_size(int a, int b, int c, int d,
+                                                  int e, int f, int g, int h, decltype(sizeof(0)) size);
 int fixture_variadic(const char* format, ...);
 }
 

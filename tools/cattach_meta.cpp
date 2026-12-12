@@ -39,7 +39,7 @@ std::string declarationLocation(CXCursor cursor) {
            ":" + std::to_string(column) + "]";
 }
 
-std::string abiType(CXType type, bool result) {
+std::string abiType(CXType type, bool result, bool allowU64 = false) {
     type = clang_getCanonicalType(type);
     switch (type.kind) {
     case CXType_Void: return result ? "void" : "";
@@ -47,7 +47,7 @@ std::string abiType(CXType type, bool result) {
     case CXType_Float: return "f32";
     case CXType_Double: return "f64";
     case CXType_Enum:
-        return abiType(clang_getEnumDeclIntegerType(clang_getTypeDeclaration(type)), result);
+        return abiType(clang_getEnumDeclIntegerType(clang_getTypeDeclaration(type)), result, allowU64);
     case CXType_Pointer: {
         CXType pointee = clang_getCanonicalType(clang_getPointeeType(type));
         if (pointee.kind == CXType_FunctionProto || pointee.kind == CXType_FunctionNoProto)
@@ -74,7 +74,7 @@ std::string abiType(CXType type, bool result) {
                              kind == CXType_UInt || kind == CXType_ULong || kind == CXType_ULongLong;
     if (!signedInt && !unsignedInt) return "";
     const auto bytes = clang_Type_getSizeOf(type);
-    if (bytes != 1 && bytes != 2 && bytes != 4 && !(bytes == 8 && signedInt)) return "";
+    if (bytes != 1 && bytes != 2 && bytes != 4 && !(bytes == 8 && (signedInt || allowU64))) return "";
     return std::string(signedInt ? "i" : "u") + std::to_string(bytes * 8);
 }
 
@@ -238,7 +238,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     const auto convention = clang_getFunctionTypeCallingConv(type);
     const auto count = clang_Cursor_getNumArguments(cursor);
     const auto returnType = clang_getCursorResultType(cursor);
-    auto returned = abiType(returnType, true);
+    auto returned = abiType(returnType, true, true);
     std::map<std::string, std::string> layouts;
     if (returned.empty() && output.allowColor) returned = abiRecord(returnType, layouts);
     if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
@@ -252,7 +252,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     for (int i = 0; i < count; ++i) {
         // libclang can preserve the array spelling here; abiType also handles its decay.
         const auto arg = clang_getArgType(type, i);
-        auto encoding = abiType(arg, false);
+        auto encoding = abiType(arg, false, true);
         if (encoding.empty() && output.allowColor) encoding = abiRecord(arg, layouts);
         if (encoding.empty()) {
             return reject("unsupported parameter " + std::to_string(i + 1) +

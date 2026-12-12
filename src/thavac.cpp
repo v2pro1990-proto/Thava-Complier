@@ -2636,7 +2636,9 @@ public:
     std::vector<ASTPtr> args;
     CCallNode(std::string name, std::vector<ASTPtr> a, std::string display = "")
         : funcName(std::move(name)), displayName(display.empty() ? "c." + funcName : std::move(display)),
-          args(std::move(a)) {}
+          args(std::move(a)) {
+        if (const auto* info = metadata(); info && info->result.unsigned64) unsignedBits = 64;
+    }
 
     std::string generateCode() override {
         std::string code = funcName + "(";

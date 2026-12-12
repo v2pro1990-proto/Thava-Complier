@@ -47,6 +47,12 @@ jobs:
       - name: Verify attachment namespaces
         run: python tests/attachment_namespace_verify.py ./thavac.exe win-x64
 
+      - name: Verify Windows x64 C scalar ABI
+        shell: bash
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -shared tests/cattach_fixture.cpp -o fixture.dll
+          python tests/cattach_verify.py ./thavac.exe tests/cattach_fixture.thdmeta ./fixture.dll win-x64
+
       - name: Verify Win64 C struct ABI
         shell: bash
         run: |
@@ -96,6 +102,13 @@ jobs:
 
       - name: Execute global-write fixture on Windows ARM64
         run: python tests/gw_verify.py ./thavac-windows-arm64.exe --run-windows-arm64
+
+      - name: Verify Windows ARM64 C scalar ABI
+        run: |
+          cl.exe /nologo /LD /std:c++17 /EHsc /MT tests\cattach_fixture.cpp /Fe:fixture.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          (Get-Content tests/cattach_fixture.thdmeta -Raw).Replace('target win-x64', 'target win-arm64') | Set-Content -Encoding ascii fixture-arm64.thdmeta
+          python tests/cattach_verify.py ./thavac-windows-arm64.exe ./fixture-arm64.thdmeta ./fixture.dll win-arm64
 
       - name: Verify the Windows ARM64 C++ toolchain target
         run: python tests/i686_verify.py ./thavac-windows-arm64.exe --windows-arm64

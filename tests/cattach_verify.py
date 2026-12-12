@@ -17,6 +17,15 @@ c.fixture_reset()
 cons.out(c.fixture_signed(1))
 """
 
+UINT64_PROGRAM = """cons.out(c.fixture_u64(1))
+cons.out(c.fixture_u64(c.fixture_u64(1)))
+cons.out(c.fixture_u64(1) > 0)
+cons.out(type(c.fixture_u64(1)) is <uint64>)
+<uint64> near_max = 18446744073709551579
+cons.out(c.fixture_size(1, 2, 3, 4, 5, 6, 7, 8, near_max))
+"""
+
+
 ENUM_PROGRAM = """cons.out(c.FIXTURE_OFF)
 cons.out(c.fixture_mode(c.FIXTURE_ON))
 <int64> enum_wide = c.fixture_wide(c.FIXTURE_WIDE)
@@ -42,7 +51,9 @@ def verify(compiler, metadata, dll, target, execute):
         source = work / "fixture.thv"
         metadata_text = metadata.read_text(encoding="utf-8")
         enum_support = metadata_text.startswith("thava-c-abi 2\n")
-        source.write_text(PROGRAM + (ENUM_PROGRAM if enum_support else ""), encoding="utf-8")
+        uint64_support = "fn fixture_u64 " in metadata_text and "fn fixture_size " in metadata_text
+        source.write_text(PROGRAM + (ENUM_PROGRAM if enum_support else "") +
+                          (UINT64_PROGRAM if uint64_support else ""), encoding="utf-8")
         program = work / "fixture.exe"
         build = [compiler, source, "--target", target, "--native", "-o", program]
         for level in ("-O0", "-O3"):
@@ -54,6 +65,8 @@ def verify(compiler, metadata, dll, target, execute):
                 expected = ["-2", "4000000000", "22.5", "true", "false", "-7"]
                 if enum_support:
                     expected.extend(["-9", "-9", "4000000000"])
+                if uint64_support:
+                    expected.extend(["9223372036854775809", "1", "true", "true", "18446744073709551615"])
                 assert result.stdout.splitlines()[:len(expected)] == expected, result
 
         if "const FIXTURE_FLAGS " in metadata_text:
