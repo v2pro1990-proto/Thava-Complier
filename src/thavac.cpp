@@ -4685,12 +4685,26 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
             for (size_t i = 0; i < call->args.size(); ++i) {
                 auto* arg = call->args[i].get();
                 checkExpr(arg, env, currentClassName, currentBaseClassName);
-                const auto& record = info->params[i].recordName;
+                const auto& param = info->params[i];
+                const auto actual = arg->getType(env);
+                if (!param.callback.empty()) {
+                    if (actual == ThavaType::NONE) continue;
+                    const auto* fn = dynamic_cast<VarNode*>(arg);
+                    if (!fn || actual != ThavaType::FUNC || env->count(fn->getName()) ||
+                        !g_funcReturnTypes.count(fn->getName()))
+                        diag::fail("Expected a named Thava function or none for C callback in " +
+                                   call->displayName + ".", arg->span);
+                    continue;
+                }
+                if (param.byReference) {
+                    if (actual == ThavaType::NONE) continue;
+                    if (!param.readOnly) rejectConstTargetWrite(*env, arg);
+                }
+                const auto& record = param.recordName;
                 if (!record.empty() && resolveTargetClass(arg, env, currentClassName, currentBaseClassName) != record)
                     diag::fail("Invalid argument " + std::to_string(i + 1) + " for " + call->displayName +
                                ". Expected C record <" + record + ">.", arg->span);
-                const auto actual = arg->getType(env);
-                const auto expected = info->params[i].type;
+                const auto expected = param.type;
                 const bool actualReal = actual == ThavaType::FLOAT || actual == ThavaType::DOUBLE;
                 if (actual != expected &&
                     !((expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE) &&

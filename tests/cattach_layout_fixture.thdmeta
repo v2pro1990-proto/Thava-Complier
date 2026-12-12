@@ -1,20 +1,28 @@
-thava-c-abi 5
+thava-c-abi 6
 target win-x64
 library layout_fixture.dll
 record Coordinates 8 4 x f32 0 y f32 4
 record Batch 100 4 positions array:record:Coordinates:12 0 marker i32 96
 record Flags 4 4 on bits:u32:1 0 mood bits:i32:5 1 count bits:u32:12 6
+record ProbeOut 8 4 value i32 0 marker i32 4
 union Reading 4 4 integer i32 0 real f32 0
 record Sample 28 4 point record:Coordinates 0 reading record:Reading 8 flags record:Flags 12 values array:f32:3 16
 record WideRecord 32 8 size u64 0 count u64 8 values array:u64:2 16
 union WideValue 8 8 number u64 0 signed_number i64 0
+fn call_probe call_probe f32 cb:f32,i32,f32,ptr,f64,f32,u64 ptr
+fn check_array_parameter check_array_parameter i32 str
+fn check_batch check_batch i32 f32 record:Batch i32
+fn check_flags check_flags record:Flags record:Flags
+fn check_probe check_probe i32 cref:ProbeOut
+fn check_sample check_sample i32 record:Sample
+fn fill_probe fill_probe i32 ref:ProbeOut i32
+fn fill_probe_bytes fill_probe_bytes u64 ptr u64
+fn flip_reading flip_reading record:Reading record:Reading
+fn invoke_probe invoke_probe f32
+fn read_batch read_batch record:Batch
+fn read_sample read_sample record:Sample
 fn read_wide read_wide record:WideRecord
+fn register_probe register_probe void cb:f32,i32,f32,ptr,f64,f32,u64 ptr
 fn roundtrip_wide roundtrip_wide record:WideRecord record:WideRecord
 fn roundtrip_wide_value roundtrip_wide_value record:WideValue record:WideValue
-fn check_flags check_flags record:Flags record:Flags
-fn check_batch check_batch i32 f32 record:Batch i32
-fn check_array_parameter check_array_parameter i32 str
-fn check_sample check_sample i32 record:Sample
-fn flip_reading flip_reading record:Reading record:Reading
-fn read_sample read_sample record:Sample
-fn read_batch read_batch record:Batch
+fn unregister_probe unregister_probe i32 cb:f32,i32,f32,ptr,f64,f32,u64

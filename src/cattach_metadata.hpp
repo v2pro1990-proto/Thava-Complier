@@ -8,6 +8,10 @@ struct CAttachType {
     bool signedInteger = false;
     std::string recordName{};
     bool unsigned64 = false;
+    bool byReference = false;
+    bool readOnly = false;
+    // For callback parameters the first entry is the return type.
+    std::vector<CAttachType> callback{};
 };
 
 struct CAttachFunction {
@@ -103,6 +107,34 @@ inline CAttachType parseCAttachType(const std::string& name, bool result, Source
     diag::fail("Unsupported C ABI type in metadata: " + name, span);
 }
 
+inline CAttachType parseCAttachParameter(const std::string& name, SourceSpan span, bool colors,
+                                             const std::set<std::string>& records, bool foreignReferences) {
+    if (foreignReferences && (name.rfind("ref:", 0) == 0 || name.rfind("cref:", 0) == 0)) {
+        const bool readOnly = name.front() == 'c';
+        const auto record = name.substr(readOnly ? 5 : 4);
+        if (!records.count(record)) diag::fail("No layout for referenced C record: " + record, span);
+        CAttachType type{ThavaType::CUSTOM, 0, false, record};
+        type.byReference = true;
+        type.readOnly = readOnly;
+        return type;
+    }
+    if (foreignReferences && name.rfind("cb:", 0) == 0) {
+        CAttachType type{ThavaType::FUNC};
+        size_t start = 3;
+        for (;;) {
+            const auto end = name.find(',', start);
+            const auto scalar = parseCAttachType(name.substr(start, end - start), type.callback.empty(), span, false);
+            if (scalar.type == ThavaType::STRING || type.callback.size() == 33)
+                diag::fail("Unsupported C callback signature in metadata.", span);
+            type.callback.push_back(scalar);
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+        return type;
+    }
+    return parseCAttachType(name, false, span, colors, &records);
+}
+
 inline void loadCAttachMetadata(const CAttachFile& input, const std::string& target) {
     std::ifstream file(input.path);
     auto error = [&](const std::string& reason) {
@@ -112,11 +144,12 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool extended = line == "thava-c-abi 5";
+    const bool foreignReferences = line == "thava-c-abi 6";
+    const bool extended = foreignReferences || line == "thava-c-abi 5";
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 5.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 6.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -219,7 +252,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         std::string param;
         while (record >> param) {
             if (signature.params.size() == 32) error("at most 32 parameters are supported.");
-            signature.params.push_back(parseCAttachType(param, false, input.span, colors, &declaredRecords));
+            signature.params.push_back(parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences));
         }
         const auto key = cAttachImportKey(input.path, name);
         if (g_cMetadataConstants.count(key) || g_cMetadataColors.count(key) ||

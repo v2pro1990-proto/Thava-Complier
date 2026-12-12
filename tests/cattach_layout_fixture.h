@@ -42,6 +42,21 @@ typedef union WideValue {
 __declspec(dllexport) WideRecord read_wide(void);
 __declspec(dllexport) WideRecord roundtrip_wide(WideRecord record);
 __declspec(dllexport) WideValue roundtrip_wide_value(WideValue value);
+typedef struct ProbeOut {
+    int value;
+    int marker;
+} ProbeOut;
+
+typedef float (*ProbeCallback)(int base, float weight, void *data, double offset,
+                               float extra, uint64_t wide);
+
+__declspec(dllexport) int fill_probe(ProbeOut *out, int value);
+__declspec(dllexport) int check_probe(const ProbeOut *input);
+__declspec(dllexport) size_t fill_probe_bytes(uint8_t *out, size_t capacity);
+__declspec(dllexport) float call_probe(ProbeCallback callback, void *data);
+__declspec(dllexport) void register_probe(ProbeCallback callback, void *data);
+__declspec(dllexport) int unregister_probe(ProbeCallback callback);
+__declspec(dllexport) float invoke_probe(void);
 __declspec(dllexport) Sample read_sample(void);
 __declspec(dllexport) int check_sample(Sample sample);
 __declspec(dllexport) Reading flip_reading(Reading reading);

@@ -153,6 +153,43 @@ bool rgbaColor(CXType type) {
     return !invalid && fields == 4;
 }
 
+// Callback pointers are passed directly, with plain scalar C ABI parameters.
+std::string callbackType(CXType type) {
+    if (type.kind != CXType_FunctionProto || clang_isFunctionTypeVariadic(type)) return "";
+    const auto convention = clang_getFunctionTypeCallingConv(type);
+    if (convention != CXCallingConv_C && convention != CXCallingConv_Win64) return "";
+    const int count = clang_getNumArgTypes(type);
+    if (count < 0 || count > 32) return "";
+    auto result = abiType(clang_getResultType(type), true);
+    if (result.empty()) return "";
+    std::string encoding = "cb:" + result;
+    for (int i = 0; i < count; ++i) {
+        // Treat character pointers as handles inside a callback, too.
+        auto param = abiType(clang_getArgType(type, i), true);
+        if (param.empty() || param == "void") return "";
+        encoding += "," + param;
+    }
+    return encoding;
+}
+
+std::string win64ParameterType(CXType type, std::map<std::string, std::string>& layouts) {
+    type = clang_getCanonicalType(type);
+    if (type.kind == CXType_Pointer) {
+        const auto pointee = clang_getCanonicalType(clang_getPointeeType(type));
+        if (pointee.kind == CXType_FunctionProto) return callbackType(pointee);
+        if (pointee.kind == CXType_Record && !clang_isVolatileQualifiedType(pointee)) {
+            auto candidateLayouts = layouts;
+            const auto record = abiRecord(pointee, candidateLayouts);
+            if (!record.empty()) {
+                layouts.swap(candidateLayouts);
+                return std::string(clang_isConstQualifiedType(pointee) ? "cref:" : "ref:") + record.substr(7);
+            }
+        }
+    }
+    auto encoded = abiType(type, false);
+    return encoded.empty() ? abiRecord(type, layouts) : encoded;
+}
+
 struct FunctionImport {
     std::string symbol;
     std::string record;
@@ -252,8 +289,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     for (int i = 0; i < count; ++i) {
         // libclang can preserve the array spelling here; abiType also handles its decay.
         const auto arg = clang_getArgType(type, i);
-        auto encoding = abiType(arg, false);
-        if (encoding.empty() && output.allowColor) encoding = abiRecord(arg, layouts);
+        const auto encoding = output.allowColor ? win64ParameterType(arg, layouts) : abiType(arg, false);
         if (encoding.empty()) {
             return reject("unsupported parameter " + std::to_string(i + 1) +
                           " of type " + text(clang_getTypeSpelling(arg)));
@@ -537,7 +573,12 @@ void generate(int argc, char** argv) {
         return layout.rfind("union ", 0) == 0 || layout.find(" array:") != std::string::npos ||
                layout.find(" bits:") != std::string::npos || layout.find(" record:") != std::string::npos;
     });
-    const int version = extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool foreignReferences = std::any_of(result.functions.begin(), result.functions.end(), [](const auto& item) {
+        const auto& signature = item.second.record;
+        return signature.find(" ref:") != std::string::npos || signature.find(" cref:") != std::string::npos ||
+               signature.find(" cb:") != std::string::npos;
+    });
+    const int version = foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

@@ -15,6 +15,47 @@ WideValue roundtrip_wide_value(WideValue value) {
     return value;
 }
 
+int fill_probe(ProbeOut *out, int value) {
+    if (!out) return -1;
+    *out = (ProbeOut){value, 81};
+    return 1;
+}
+
+int check_probe(const ProbeOut *input) {
+    return input ? input->value + input->marker : -2;
+}
+
+size_t fill_probe_bytes(uint8_t *out, size_t capacity) {
+    if (!out || capacity < 4) return 0;
+    out[0] = 32;
+    out[1] = 255;
+    out[2] = 0;
+    out[3] = 64;
+    return 4;
+}
+
+float call_probe(ProbeCallback callback, void *data) {
+    return callback ? callback(-7, 1.5f, data, 2.25, 3.5f, UINT64_MAX) : -999.0f;
+}
+
+static ProbeCallback registered_probe = NULL;
+static void *registered_data = NULL;
+
+void register_probe(ProbeCallback callback, void *data) {
+    registered_probe = callback;
+    registered_data = data;
+}
+
+int unregister_probe(ProbeCallback callback) {
+    if (!callback || callback != registered_probe) return 0;
+    register_probe(NULL, NULL);
+    return 1;
+}
+
+float invoke_probe(void) {
+    return call_probe(registered_probe, registered_data);
+}
+
 Sample read_sample(void) {
     return (Sample){{1.5f, -2.75f}, {.integer = 42}, {1, -7, 2049}, {3.25f, -4.5f, 6.0f}};
 }

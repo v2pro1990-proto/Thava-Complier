@@ -51,9 +51,11 @@ public:
         size_t labelId;
         ThavaType returnType;
         std::vector<std::pair<ThavaType, std::string>> params;
+        const FunctionDeclNode* declaration = nullptr;
     };
 
     std::map<std::string, FuncInfo> functions;
+    std::map<std::pair<std::string, std::string>, size_t> cAttachCallbackLabels;
     std::vector<std::map<std::string, VarInfo>> scopeStack;
     std::map<const ASTNode*, int32_t> localSlots;
     std::map<const ExceptClause*, int32_t> exceptionSlots;
@@ -6431,6 +6433,94 @@ public:
         return currentFrameOffset;
     }
 
+    static bool cCallbackTypeMatches(const CAttachType& type, ThavaType actual, const std::string& width) {
+        if (type.type != actual) return false;
+        if (actual != ThavaType::INT) return true;
+        if (type.unsigned64 || (!type.signedInteger && type.bits < 64))
+            return unsignedWidth(width) == static_cast<unsigned>(type.bits);
+        if (type.bits == 64) return width == "int64";
+        if (type.bits == 16) return width == "int16";
+        return width.empty();
+    }
+
+    ThavaType emitCAttachCallback(ASTNode* argument, const std::vector<CAttachType>& signature) {
+        using namespace x86;
+        const auto* name = dynamic_cast<const VarNode*>(argument);
+        const auto fn = name ? functions.find(name->getName()) : functions.end();
+        if (fn == functions.end() || !fn->second.declaration)
+            diag::fail("Expected a locally defined Thava function for C callback.", argument->span);
+        const auto& decl = *fn->second.declaration;
+        const size_t count = signature.size() - 1;
+        if (decl.params.size() != count ||
+            !cCallbackTypeMatches(signature.front(), decl.returnType, decl.customReturnType))
+            diag::fail("C callback signature does not match '" + decl.name + "'.", argument->span);
+        for (size_t i = 0; i < count; ++i) {
+            if (!cCallbackTypeMatches(signature[i + 1], decl.params[i].first, decl.paramCustomTypes.at(i)))
+                diag::fail("C callback parameter " + std::to_string(i + 1) +
+                           " does not match '" + decl.name + "'.", argument->span);
+        }
+
+        std::string abiKey;
+        for (const auto& type : signature) {
+            abiKey += std::to_string(static_cast<int>(type.type)) + ":" + std::to_string(type.bits) +
+                      (type.signedInteger ? "s;" : type.unsigned64 ? "u;" : ";");
+        }
+        const auto key = std::make_pair(decl.name, abiKey);
+        if (const auto found = cAttachCallbackLabels.find(key); found != cAttachCallbackLabels.end()) {
+            enc.lea_rip_label(RAX, found->second);
+            return ThavaType::FUNC;
+        }
+
+        // The address is stable for the lifetime of the generated program.
+        // Skip the thunk in the outgoing caller's instruction stream.
+        const auto thunk = enc.createLabel();
+        cAttachCallbackLabels.emplace(key, thunk);
+        const auto after = enc.createLabel();
+        enc.jmp(after);
+        enc.bindLabel(thunk);
+        enc.push(RBP);
+        enc.mov_rr(RBP, RSP);
+        constexpr Reg saved[] = {RBX, RSI, RDI, R12, R13, R14, R15};
+        for (auto reg : saved) enc.push(reg);
+        const int frame = static_cast<int>((std::max<size_t>(4, count) * 8 + 15) & ~size_t(15)) + 8;
+        enc.sub_ri32(RSP, frame);
+
+        constexpr Reg gp[] = {RCX, RDX, R8, R9};
+        constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3};
+        for (size_t i = 0; i < count; ++i) {
+            const auto& param = signature[i + 1];
+            if (i < 4 && param.type == ThavaType::FLOAT) {
+                enc.cvtss2sd(simd[i], simd[i]);  // Thava uses doubles internally.
+            } else if (i >= 4 && param.type == ThavaType::FLOAT) {
+                enc.movss_rm(XMM4, RBP, static_cast<int32_t>(16 + i * 8));
+                enc.cvtss2sd(XMM4, XMM4);
+                enc.movsd_mr_rsp(static_cast<int32_t>(i * 8), XMM4);
+            } else {
+                const auto reg = i < 4 ? gp[i] : R10;
+                if (i >= 4) enc.mov_rm_rbp(reg, static_cast<int32_t>(16 + i * 8));
+                if (param.bits > 0 && param.bits < 64) {
+                    const auto shift = static_cast<uint8_t>(64 - param.bits);
+                    enc.shl_ri(reg, shift);
+                    if (param.signedInteger) enc.sar_ri(reg, shift);
+                    else enc.shr_ri(reg, shift);
+                }
+                if (i >= 4) enc.mov_mr_rsp(static_cast<int32_t>(i * 8), reg);
+            }
+        }
+
+        // An exception may be caught inside the callback. It cannot unwind C frames.
+        enc.xor_r32(R15, R15);
+        enc.call_label(fn->second.labelId);
+        if (signature.front().type == ThavaType::FLOAT) enc.cvtsd2ss(XMM0, XMM0);
+        enc.add_ri32(RSP, frame);
+        for (size_t i = sizeof(saved) / sizeof(*saved); i > 0; --i) enc.pop(saved[i - 1]);
+        enc.pop(RBP);
+        enc.ret();
+        enc.bindLabel(after);
+        enc.lea_rip_label(RAX, thunk);
+        return ThavaType::FUNC;
+    }
+
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
         using namespace x86;
         const auto saved = currentFrameOffset;
@@ -6452,15 +6542,20 @@ public:
             enc.mov_mr_rbp(slot, RAX);
         }
         for (size_t i = 0; i < call.args.size(); ++i) {
-            const auto expected = info.params[i].type;
-            const auto& record = info.params[i].recordName;
-            const int bytes = record.empty() ? 0 : g_cRecordLayouts.at(record).totalSize;
+            const auto& param = info.params[i];
+            const auto expected = param.type;
+            const auto& record = param.recordName;
+            const int bytes = record.empty() || param.byReference ? 0 : g_cRecordLayouts.at(record).totalSize;
             const auto* inner = dynamic_cast<CCallNode*>(call.args[i].get());
             const bool directRecord = bytes && inner && inner->recordResult() == record;
             const auto* constructor = dynamic_cast<StructInstantiateNode*>(call.args[i].get());
-            const auto actual = directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
-                bytes && constructor ? emitExprRaw(call.args[i].get(), expected, true) :
-                emitExpr(call.args[i].get(), expected);
+            auto* argument = call.args[i].get();
+            const auto* literal = dynamic_cast<const LiteralNode*>(argument);
+            const bool callback = !param.callback.empty() && (!literal || literal->getLitType() != ThavaType::NONE);
+            const auto actual = callback ? emitCAttachCallback(argument, param.callback) :
+                directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
+                bytes && constructor ? emitExprRaw(argument, expected, true) :
+                emitExpr(argument, expected);
             if (bytes && !directRecord && cRecordInRegister(bytes))
                 readCWord(RAX, RAX, 0, bytes);
             if (bytes && !cRecordInRegister(bytes)) {
@@ -8833,6 +8928,7 @@ public:
                     fi.params = func->params;
                     functions[func->name] = fi;
                 }
+                functions.at(func->name).declaration = func;
             } else if (auto fwd = dynamic_cast<ForwardDeclNode*>(node.get())) {
                 if (functions.find(fwd->name) == functions.end()) {
                     FuncInfo fi;
