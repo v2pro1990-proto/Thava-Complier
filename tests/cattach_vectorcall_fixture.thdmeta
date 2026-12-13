@@ -1,7 +1,19 @@
-thava-c-abi 9
+thava-c-abi 10
 target win-x64
 library vectorcall_fixture.dll
+record __m128 16 16 x f32 0 y f32 4 z f32 8 w f32 12
+record VcArray 64 16 values array:record:__m128:4 0
+record VcPair 32 16 first record:__m128 0 second record:__m128 16
+record __m128d 16 16 x f64 0 y f64 8
+record __m128i 16 16 lo u64 0 hi u64 8
+vcfn vc_add128 vc_add128@@32 vec:__m128 vec:__m128 vec:__m128
+vcfn vc_addpd vc_addpd@@32 vec:__m128d vec:__m128d vec:__m128d
+vcfn vc_array vc_array@@16 hva:VcArray vec:__m128
 vcfn vc_float vc_float@@16 f32 f32 f32
+vcfn vc_hva_mixed vc_hva_mixed@@80 hva:VcPair i32 vec:__m128 hva:VcPair vec:__m128 f64
+vcfn vc_identity_i vc_identity_i@@16 vec:__m128i vec:__m128i
 vcfn vc_mask vc_mask@@8 u64 u64
 vcfn vc_mixed vc_mixed@@72 f64 i32 f32 ptr f64 f32 f64 f32 i32 f64
 vcfn vc_spaced vc_spaced@@56 f64 f32 f64 f32 f64 i32 f64 f32
+vcfn vc_spilled vc_spilled@@128 vec:__m128 vec:__m128 vec:__m128 vec:__m128 vec:__m128 vec:__m128 hva:VcPair vec:__m128
+vcfn vc_sum_array vc_sum_array@@64 vec:__m128 hva:VcArray

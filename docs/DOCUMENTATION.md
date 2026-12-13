@@ -986,11 +986,24 @@ Each access reads the current value from the DLL. Use a DLL-provided function
 to change that value. Imported variables cannot be assigned in Thava.
 
 Windows x64 metadata version 9 supports C `__vectorcall` exports with
-fixed scalar and pointer signatures. The converter reads the actual
-decorated DLL export, and Thava calls it through the declaration name as usual.
-Use `DECLARATION=EXPORT` when the DLL exposes an alias. SIMD vector values,
-homogeneous vector aggregates and record-by-value `__vectorcall` signatures
-remain unsupported.
+fixed scalar and pointer signatures. Version 10 adds 128-bit SIMD values and
+homogeneous vector aggregates (HVAs). The converter reads the decorated DLL
+export, and Thava calls it through the declaration name as usual.
+Use `DECLARATION=EXPORT` when the DLL exposes an alias.
+
+Thava exposes these vector types as imported records:
+
+| C type | Thava constructor | Fields |
+| --- | --- | --- |
+| `__m128` | `__m128(x, y, z, w)` | Four 32-bit floats |
+| `__m128d` | `__m128d(x, y)` | Two 64-bit floats |
+| `__m128i` | `__m128i(lo, hi)` | Two unsigned 64-bit lanes |
+
+An HVA uses the original C struct name. The converter accepts one to four
+contiguous vectors of the same type, as individual fields or fixed-size array
+fields. Thava can pass and return those structs by value and access their
+fields. Wider vectors, heterogeneous records, and SIMD operators in Thava
+are outside this support.
 
 Variadic callbacks, multidimensional array fields, and flexible array members remain unsupported. With `--skip-unsupported`, the converter
 reports the function name, reason, and declaration location when available.

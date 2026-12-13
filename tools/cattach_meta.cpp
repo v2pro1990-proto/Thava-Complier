@@ -80,7 +80,32 @@ std::string abiType(CXType type, bool result) {
 
 constexpr const char* colorFields[] = {"r", "g", "b", "a"};
 
+std::string vector128Name(CXType type) {
+    if (clang_Type_getSizeOf(type) != 16 || clang_Type_getAlignOf(type) != 16) return "";
+    const auto canonical = clang_getCanonicalType(type);
+    if (canonical.kind == CXType_Record) {
+        const auto decl = clang_getTypeDeclaration(canonical);
+        const auto name = text(clang_getCursorSpelling(decl));
+        if (cAttachVector128Name(name) && clang_Location_isInSystemHeader(clang_getCursorLocation(decl)))
+            return name;
+    }
+    if (canonical.kind == CXType_Vector || canonical.kind == CXType_ExtVector) {
+        while (type.kind == CXType_Typedef || type.kind == CXType_Elaborated) {
+            if (type.kind == CXType_Elaborated) {
+                type = clang_Type_getNamedType(type);
+                continue;
+            }
+            const auto decl = clang_getTypeDeclaration(type);
+            const auto name = text(clang_getCursorSpelling(decl));
+            if (cAttachVector128Name(name)) return name;
+            type = clang_getTypedefDeclUnderlyingType(decl);
+        }
+    }
+    return "";
+}
+
 std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) {
+    if (!vector128Name(type).empty()) return "";
     type = clang_getCanonicalType(type);
     if (type.kind != CXType_Record || !clang_isPODType(type)) return "";
     const auto record = clang_getTypeDeclaration(type);
@@ -130,6 +155,61 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) 
     const auto [previous, fresh] = layouts.emplace(name, layout);
     if (!fresh && previous->second != layout) return "";
     return "record:" + name;
+}
+
+bool addVector128Layout(const std::string& name, std::map<std::string, std::string>& layouts) {
+    const auto fields = name == "__m128" ? "x f32 0 y f32 4 z f32 8 w f32 12" :
+                        name == "__m128d" ? "x f64 0 y f64 8" : "lo u64 0 hi u64 8";
+    const auto layout = "record " + name + " 16 16 " + fields;
+    const auto [entry, fresh] = layouts.emplace(name, layout);
+    return fresh || entry->second == layout;
+}
+
+std::string vectorcallType(CXType type, bool result, std::map<std::string, std::string>& layouts) {
+    const auto scalar = abiType(type, result);
+    if (!scalar.empty()) return scalar;
+    const auto vector = vector128Name(type);
+    if (!vector.empty()) return addVector128Layout(vector, layouts) ? "vec:" + vector : "";
+
+    type = clang_getCanonicalType(type);
+    if (type.kind != CXType_Record || !clang_isPODType(type) || clang_Type_getAlignOf(type) != 16) return "";
+    const auto decl = clang_getTypeDeclaration(type);
+    const auto name = text(clang_getCursorSpelling(decl));
+    if (clang_getCursorKind(decl) != CXCursor_StructDecl || !identifier(name)) return "";
+    struct Aggregate {
+        int count = 0;
+        std::string element;
+        std::string fields;
+    } aggregate;
+    const auto invalid = clang_visitChildren(decl, [](CXCursor field, CXCursor, CXClientData data) {
+        if (clang_getCursorKind(field) != CXCursor_FieldDecl) return CXChildVisit_Continue;
+        auto& aggregate = *static_cast<Aggregate*>(data);
+        const auto name = text(clang_getCursorSpelling(field));
+        auto type = clang_getCursorType(field);
+        const auto canonical = clang_getCanonicalType(type);
+        const bool array = canonical.kind == CXType_ConstantArray;
+        const auto count = array ? clang_getArraySize(canonical) : 1;
+        if (array) {
+            const auto declaredElement = clang_getArrayElementType(type);
+            type = declaredElement.kind == CXType_Invalid ? clang_getArrayElementType(canonical) : declaredElement;
+        }
+        const auto element = vector128Name(type);
+        const auto offset = clang_Cursor_getOffsetOfField(field);
+        if (!identifier(name) || element.empty() || count < 1 || count > 4 - aggregate.count ||
+            offset != aggregate.count * 128 || (!aggregate.element.empty() && aggregate.element != element))
+            return CXChildVisit_Break;
+        aggregate.element = element;
+        const auto encoding = "record:" + element;
+        aggregate.fields += " " + name + " " + (array ? "array:" + encoding + ":" + std::to_string(count) : encoding) +
+                            " " + std::to_string(offset / 8);
+        aggregate.count += static_cast<int>(count);
+        return CXChildVisit_Continue;
+    }, &aggregate);
+    if (invalid || !aggregate.count || clang_Type_getSizeOf(type) != aggregate.count * 16 ||
+        !addVector128Layout(aggregate.element, layouts)) return "";
+    const auto layout = "record " + name + " " + std::to_string(aggregate.count * 16) + " 16" + aggregate.fields;
+    const auto [entry, fresh] = layouts.emplace(name, layout);
+    return fresh || entry->second == layout ? "hva:" + name : "";
 }
 
 bool rgbaColor(CXType type) {
@@ -307,8 +387,8 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
 
     const auto count = clang_Cursor_getNumArguments(cursor);
     const auto returnType = clang_getCursorResultType(cursor);
-    auto returned = abiType(returnType, true);
     std::map<std::string, std::string> layouts;
+    auto returned = vectorcall ? vectorcallType(returnType, true, layouts) : abiType(returnType, true);
     if (returned.empty() && output.allowColor && !vectorcall) returned = abiRecord(returnType, layouts);
     if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64 && !cVectorcall) ||
         type.kind != CXType_FunctionProto || count < 0 || count > cAttachMaxCallArgs)
@@ -331,8 +411,8 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     for (int i = 0; i < count; ++i) {
         // libclang can preserve the array spelling here; abiType also handles its decay.
         const auto arg = clang_getArgType(type, i);
-        const auto encoding = output.allowColor && !vectorcall ?
-            win64ParameterType(arg, layouts) : abiType(arg, false);
+        const auto encoding = vectorcall ? vectorcallType(arg, false, layouts) :
+            output.allowColor ? win64ParameterType(arg, layouts) : abiType(arg, false);
         if (encoding.empty()) {
             return reject("unsupported parameter " + std::to_string(i + 1) +
                           " of type " + text(clang_getTypeSpelling(arg)));
@@ -646,7 +726,11 @@ void generate(int argc, char** argv) {
     const bool vectorcall = std::any_of(result.functions.begin(), result.functions.end(), [](const auto& item) {
         return item.second.record.rfind("vcfn ", 0) == 0;
     });
-    const int version = vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool vectors = std::any_of(result.functions.begin(), result.functions.end(), [](const auto& item) {
+        const auto& record = item.second.record;
+        return record.find(" vec:") != std::string::npos || record.find(" hva:") != std::string::npos;
+    });
+    const int version = vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

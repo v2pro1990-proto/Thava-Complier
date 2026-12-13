@@ -6548,6 +6548,32 @@ public:
         return ThavaType::FUNC;
     }
 
+    static std::vector<std::vector<x86::Xmm>> vectorcallRegisters(const CAttachFunction& info) {
+        if (!info.vectorcall) return {};
+        std::vector<std::vector<x86::Xmm>> args(info.params.size());
+        bool used[6]{};
+        // Reserve positional SIMD registers before assigning any HVA.
+        for (size_t i = 0; i < std::min<size_t>(6, info.params.size()); ++i) {
+            const auto& param = info.params[i];
+            if (param.type == ThavaType::FLOAT || param.type == ThavaType::DOUBLE) used[i] = true;
+            else if (param.vectorCount && !param.homogeneousVectors) {
+                args[i].push_back(static_cast<x86::Xmm>(i));
+                used[i] = true;
+            }
+        }
+        for (size_t i = 0; i < info.params.size(); ++i) {
+            const auto& param = info.params[i];
+            if (!param.homogeneousVectors || static_cast<unsigned>(std::count(used, used + 6, false)) < param.vectorCount)
+                continue;
+            for (size_t reg = 0; reg < 6 && args[i].size() < param.vectorCount; ++reg) {
+                if (used[reg]) continue;
+                args[i].push_back(static_cast<x86::Xmm>(reg));
+                used[reg] = true;
+            }
+        }
+        return args;
+    }
+
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
         using namespace x86;
         const auto saved = currentFrameOffset;
@@ -6556,8 +6582,9 @@ public:
         const auto fp = [](ThavaType t) { return t == ThavaType::FLOAT || t == ThavaType::DOUBLE; };
         const auto& result = info.result;
         const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
-        const bool indirectResult = resultSize && !cRecordInRegister(resultSize);
-        if (indirectResult) {
+        const bool indirectResult = resultSize && !result.vectorCount && !cRecordInRegister(resultSize);
+        int32_t resultSlot = 0;
+        if (indirectResult || result.vectorCount) {
             if (materialize) {
                 enc.mov_ri64(RCX, resultSize);
                 enc.call_iat_func("malloc");
@@ -6565,9 +6592,9 @@ public:
                 const auto area = allocateCRecordTemp(resultSize, call.span);
                 enc.lea_rm_rbp(RAX, area);
             }
-            const auto slot = allocateFrameSlot();
-            slots.push_back({slot, false});
-            enc.mov_mr_rbp(slot, RAX);
+            resultSlot = allocateFrameSlot();
+            if (indirectResult) slots.push_back({resultSlot, false});
+            enc.mov_mr_rbp(resultSlot, RAX);
         }
         const CAttachType unspecified;
         for (size_t i = 0; i < call.args.size(); ++i) {
@@ -6613,10 +6640,15 @@ public:
         constexpr Reg gp[] = {RCX, RDX, R8, R9};
         constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
         const size_t simdLimit = info.vectorcall ? 6 : 4;
+        const auto vectorArgs = vectorcallRegisters(info);
         const auto frame = static_cast<int32_t>((std::max<size_t>(4, slots.size()) * 8 + 15) & ~size_t(15));
         enc.sub_ri32(RSP, frame);
         for (size_t i = 0; i < slots.size(); ++i) {
-            if (slots[i].floating && i < simdLimit) {
+            if (i < vectorArgs.size() && !vectorArgs[i].empty()) {
+                enc.mov_rm_rbp(RAX, slots[i].offset);
+                for (size_t lane = 0; lane < vectorArgs[i].size(); ++lane)
+                    enc.movups_rm(vectorArgs[i][lane], RAX, static_cast<int32_t>(lane * 16));
+            } else if (slots[i].floating && i < simdLimit) {
                 enc.movsd_rm_rbp(simd[i], slots[i].offset);
                 // Ordinary C variadic calls also pass floating register arguments in GP registers.
                 if (info.variadic) enc.mov_rm_rbp(gp[i], slots[i].offset);
@@ -6632,7 +6664,11 @@ public:
         enc.call_iat_func(info.dll + ":" + info.symbol);
         enc.add_ri32(RSP, frame);
         currentFrameOffset = saved;
-        if (resultSize && !indirectResult && materialize) {
+        if (result.vectorCount) {
+            enc.mov_rm_rbp(RAX, resultSlot);
+            for (unsigned lane = 0; lane < result.vectorCount; ++lane)
+                enc.movups_mr(RAX, static_cast<int32_t>(lane * 16), static_cast<Xmm>(lane));
+        } else if (resultSize && !indirectResult && materialize) {
             const auto slot = allocateFrameSlot();
             enc.mov_mr_rbp(slot, RAX);
             enc.mov_ri64(RCX, resultSize);

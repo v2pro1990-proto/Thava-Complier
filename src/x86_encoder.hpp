@@ -930,6 +930,21 @@ public:
         emit8(makeModRm(3, dst & 7, src & 7));
     }
 
+    void movups_mem(Xmm xmm, Reg base, int32_t disp, bool store) {
+        if (xmm >= 8 || base >= 8) emit8(makeRex(false, xmm >= 8, false, base >= 8));
+        emit8(0x0F);
+        emit8(store ? 0x11 : 0x10);
+        const auto rm = base & 7;
+        const uint8_t mode = disp == 0 && rm != 5 ? 0 : (disp >= -128 && disp <= 127 ? 1 : 2);
+        emit8(makeModRm(mode, xmm & 7, rm));
+        if (rm == 4) emit8(0x24);  // SIB with no index.
+        if (mode == 1) emit8(static_cast<uint8_t>(disp));
+        else if (mode == 2) emit32(disp);
+    }
+
+    void movups_rm(Xmm dst, Reg base, int32_t disp) { movups_mem(dst, base, disp, false); }
+    void movups_mr(Reg base, int32_t disp, Xmm src) { movups_mem(src, base, disp, true); }
+
     // movss [base + disp], xmm_src (store 32-bit float)
     void movss_mr(Reg base, int32_t disp, Xmm src) {
         emit8(0xF3);
