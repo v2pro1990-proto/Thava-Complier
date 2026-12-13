@@ -216,6 +216,7 @@ struct StructFieldInfo {
     int bitOffset = 0;
     std::vector<int> arrayShape{};
 
+    bool isFlexibleArray() const { return !arrayShape.empty() && arrayShape.front() == 0; }
     size_t arrayRank() const { return arrayShape.empty() ? 1 : arrayShape.size(); }
     int arrayExtent(size_t axis) const { return arrayShape.empty() ? arrayCount : arrayShape[axis]; }
 };
@@ -227,6 +228,8 @@ struct StructInfo {
     int32_t totalSize = 0;
     int cAlignment = 0;
     bool cUnion = false;
+
+    bool hasFlexibleArray() const { return !fields.empty() && fields.back().isFlexibleArray(); }
 };
 inline std::unordered_map<std::string, StructInfo> g_structs;
 
@@ -4704,11 +4707,18 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                 const auto maxArgs = layout->second.cUnion ? size_t{1} : layout->second.fields.size();
                 if (constructor->args.size() > maxArgs)
                     diag::fail("Too many fields for C record <" + constructor->structName + ">.", expr->span);
-                for (size_t i = 0; i < constructor->args.size(); ++i) {
+                const size_t firstField = layout->second.hasFlexibleArray() && !constructor->args.empty() ? 1 : 0;
+                if (firstField) {
+                    auto* capacity = constructor->args.front().get();
+                    checkExpr(capacity, env, currentClassName, currentBaseClassName);
+                    if (capacity->getType(env) != ThavaType::INT)
+                        diag::fail("Flexible C array capacity must be an integer.", capacity->span);
+                }
+                for (size_t i = firstField; i < constructor->args.size(); ++i) {
                     auto* arg = constructor->args[i].get();
                     checkExpr(arg, env, currentClassName, currentBaseClassName);
                     const auto actual = arg->getType(env);
-                    const auto& field = layout->second.fields[i];
+                    const auto& field = layout->second.fields[i - firstField];
                     const auto expected = field.type;
                     if (field.arrayCount)
                         diag::fail("C array fields are initialized by the C API or default to zero.", arg->span);
@@ -4718,7 +4728,7 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                     const bool real = expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE;
                     if (actual != expected && !(real && (actual == ThavaType::INT || actual == ThavaType::FLOAT ||
                                                          actual == ThavaType::DOUBLE)))
-                        diag::fail("Invalid initializer for C record field '" + layout->second.fields[i].name + "'.",
+                        diag::fail("Invalid initializer for C record field '" + field.name + "'.",
                                    arg->span);
                 }
                 return;

@@ -4871,11 +4871,19 @@ public:
                 int stride = field->cBytes * field->arrayCount;
                 for (size_t axis = 0; axis < indices.size(); ++axis) {
                     const int extent = field->arrayExtent(axis);
-                    stride /= extent;
+                    if (extent) stride /= extent;
                     emitExpr(indices[axis]->indexExpr.get(), ThavaType::INT);
                     enc.cmp_ri(RAX, 0);
                     enc.jl(bad);
-                    enc.cmp_ri(RAX, extent);
+                    if (extent) {
+                        enc.cmp_ri(RAX, extent);
+                    } else {
+                        enc.mov_rm_rbp(R10, slot);
+                        enc.test_rr(R10, R10);
+                        enc.je(bad);
+                        enc.mov_rm(R10, R10, cFlexibleCapacityOffset);
+                        enc.cmp_rr(RAX, R10);
+                    }
                     enc.jge(bad);
                     enc.mov_ri64(R10, stride);
                     enc.imul_rr(RAX, R10);
@@ -5303,10 +5311,19 @@ public:
             }
             const auto& sinfo = sit->second;
 
-            // 1. Evaluate constructor arguments first
+            const bool flexible = sinfo.hasFlexibleArray();
+            const size_t firstField = flexible && !sinst->args.empty() ? 1 : 0;
+            int32_t capacitySlot = 0;
+            if (firstField) {
+                emitExpr(sinst->args.front().get(), ThavaType::INT);
+                capacitySlot = allocateFrameSlot();
+                enc.mov_mr_rbp(capacitySlot, x86::RAX);
+            }
+
+            // Evaluate the field initializers before writing the record.
             std::vector<int32_t> argSlots;
             std::vector<ThavaType> argTypes;
-            for (size_t i = 0; i < sinst->args.size() && i < sinfo.fields.size(); ++i) {
+            for (size_t i = firstField; i < sinst->args.size() && i < sinfo.fields.size(); ++i) {
                 ThavaType at = emitExpr(sinst->args[i].get());
                 currentFrameOffset -= 8;
                 if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
@@ -5321,7 +5338,9 @@ public:
             }
 
             // Direct by-value C arguments only need storage for the current call.
-            if (temporaryCRecord) {
+            if (flexible) {
+                emitAllocateCFlexibleRecord(sinfo, capacitySlot);
+            } else if (temporaryCRecord) {
                 const auto area = allocateCRecordTemp(sinfo.totalSize, sinst->span);
                 enc.lea_rm_rbp(x86::RAX, area);
             } else {
@@ -5333,13 +5352,14 @@ public:
             int32_t ptrSlot = currentFrameOffset;
             enc.mov_mr_rbp(ptrSlot, x86::RAX);
 
-            // 3. Zero out struct memory
-            enc.mov_rr(x86::RCX, x86::RAX);
-            enc.xor_r32(x86::RDX, x86::RDX);
-            enc.mov_ri64(x86::R8, sinfo.totalSize);
-            enc.call_iat_func("memset");
+            if (!flexible) {
+                enc.mov_rr(x86::RCX, x86::RAX);
+                enc.xor_r32(x86::RDX, x86::RDX);
+                enc.mov_ri64(x86::R8, sinfo.totalSize);
+                enc.call_iat_func("memset");
+            }
 
-            // 4. Assign initial values to fields
+            // Write the fixed fields; flexible array storage starts zeroed.
             for (size_t i = 0; i < argSlots.size(); ++i) {
                 const auto& f = sinfo.fields[i];
                 enc.mov_rm_rbp(x86::RCX, ptrSlot);
@@ -6460,6 +6480,51 @@ public:
             }
         } else {
             writeCWord(RCX, field.offset, RAX, field.cBytes);
+        }
+    }
+
+    static constexpr int cFlexibleCapacityOffset = -8;
+
+    void emitAllocateCFlexibleRecord(const StructInfo& layout, int32_t capacitySlot) {
+        using namespace x86;
+        // Keep the capacity outside the DLL-visible record and retain 16-byte alignment.
+        constexpr int prefix = 16;
+        const auto& tail = layout.fields.back();
+        const int stride = tail.cBytes * tail.arrayCount;
+        const int overhead = layout.totalSize + layout.cAlignment - 1;
+        const auto invalid = enc.createLabel();
+        const auto allocate = enc.createLabel();
+        if (capacitySlot) {
+            enc.mov_rm_rbp(RAX, capacitySlot);
+            enc.cmp_ri(RAX, 0);
+            enc.jl(invalid);
+            enc.mov_ri64(R10, (std::numeric_limits<int64_t>::max() - prefix - overhead) / stride);
+            enc.cmp_rr(RAX, R10);
+            enc.jle(allocate);
+            enc.bindLabel(invalid);
+            emitThrowCall(nullptr, nullptr, "Flexible C array capacity out of range.");
+            enc.bindLabel(allocate);
+        } else {
+            enc.xor_r32(RAX, RAX);
+        }
+        enc.mov_ri64(R10, stride);
+        enc.imul_rr(RAX, R10);
+        enc.add_ri32(RAX, overhead);
+        enc.and_ri(RAX, -layout.cAlignment);
+        enc.add_ri32(RAX, prefix);
+        enc.mov_rr(RDX, RAX);
+        enc.mov_ri64(RCX, 1);
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) pe.addImport("msvcrt.dll", "calloc");
+        enc.call_iat_func("calloc");
+        const auto allocated = enc.createLabel();
+        enc.test_rr(RAX, RAX);
+        enc.jne(allocated);
+        emitThrowCall(nullptr, nullptr, "Unable to allocate flexible C record.");
+        enc.bindLabel(allocated);
+        enc.add_ri32(RAX, prefix);
+        if (capacitySlot) {
+            enc.mov_rm_rbp(R10, capacitySlot);
+            enc.mov_mr(RAX, cFlexibleCapacityOffset, R10);
         }
     }
 
@@ -7658,6 +7723,12 @@ public:
                 }
             } else if (g_structs.count(vdecl->customTypeName)) {
                 const auto& sinfo = g_structs[vdecl->customTypeName];
+                if (sinfo.hasFlexibleArray()) {
+                    emitAllocateCFlexibleRecord(sinfo, 0);
+                    enc.mov_mr_rbp(offset, x86::RAX);
+                    invalidateRegCache();
+                    return;
+                }
                 enc.mov_ri64(x86::RCX, sinfo.totalSize);
                 enc.call_iat_func("malloc");
                 currentFrameOffset -= 8;

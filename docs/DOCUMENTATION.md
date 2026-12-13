@@ -1038,9 +1038,32 @@ imported type name. Thava copies by-value inputs into its own records.
 Changes inside a callback therefore apply to its copy. Returning a record
 passes its bytes back according to the Windows x64 C ABI.
 
+Windows x64 metadata version 13 supports a final flexible array in a C struct.
+The first constructor argument sets the array capacity. The remaining
+arguments initialize fixed fields in declaration order. A declaration without
+an initializer or a constructor with no arguments gives zero capacity.
+
+```thava
+@cattach "flex.thdmeta" as "abi"
+<int> capacity = 128
+<FlexPacket> packet = FlexPacket(capacity, 0xFEDCBA9876543210, 7)
+abi.flex_fill_packet(packet, capacity)
+cons.out(packet.payload[127])
+```
+
+The converter preserves the fixed header size and the array's byte offset
+separately. Thava allocates zeroed storage and checks indexes against the
+constructor capacity, even if the DLL changes a count field in the header.
+For `T rows[][N]`, the capacity counts rows, and each inner index is checked
+against its fixed extent.
+
+Pass a flexible record to the DLL through a pointer parameter. Supply a count
+within the allocated capacity and keep ownership with Thava. DLL-owned pointers
+returned by C functions use numeric handles.
+
 With `--skip-unsupported`, the converter reports the function name, reason,
-and declaration location when available. Flexible array members, variadic
-callbacks and `__vectorcall` callbacks are outside this support.
+and declaration location when available. Variadic callbacks and
+`__vectorcall` callbacks are outside this support.
 
 For Raylib, call `ray.GetMousePosition()` to receive a `<Vector2>`, use
 `Vector2(3, 4)` to construct one, and pass the value to `math.Vector2Length()`.

@@ -77,6 +77,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/cattach_abi12_verify.py ./thavac.exe tests/cattach_abi12_fixture.thdmeta ./abi12_fixture.dll ./abi12-reference.exe
 
+      - name: Verify flexible C array layouts and bounds with MSVC
+        run: |
+          cl.exe /nologo /O2 /std:c17 /MT /W4 /WX /LD tests\cattach_flex_fixture.c /Fe:flex_fixture.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl.exe /nologo /O2 /std:c17 /MT /W4 /WX /DTHAVA_FLEX_REFERENCE tests\cattach_flex_fixture.c flex_fixture.lib /Fe:flex-reference.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cattach_flex_verify.py ./thavac.exe tests/cattach_flex_fixture.thdmeta ./flex_fixture.dll ./flex-reference.exe
+
       - name: Verify Windows x64 __vectorcall with MSVC
         run: |
           cl.exe /nologo /O2 /std:c17 /MT /LD tests\cattach_vectorcall_fixture.c /Fe:vectorcall_fixture.dll

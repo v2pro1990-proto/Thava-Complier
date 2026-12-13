@@ -105,7 +105,7 @@ std::string vectorName(CXType type) {
     return "";
 }
 
-std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) {
+std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts, bool allowFlexible = false) {
     if (!vectorName(type).empty()) return "";
     type = clang_getCanonicalType(type);
     if (type.kind != CXType_Record || !clang_isPODType(type)) return "";
@@ -119,11 +119,14 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) 
     struct Fields {
         std::string text;
         std::map<std::string, std::string>& layouts;
-    } fields{"", layouts};
+        bool allowFlexible;
+        bool hasFlexible = false;
+    } fields{"", layouts, allowFlexible && kind == CXCursor_StructDecl};
     const auto invalid = clang_visitChildren(record, [](CXCursor field, CXCursor, CXClientData data) {
         if (clang_getCursorKind(field) != CXCursor_FieldDecl) return CXChildVisit_Continue;
         const auto fieldName = text(clang_getCursorSpelling(field));
         auto& result = *static_cast<Fields*>(data);
+        if (result.hasFlexible) return CXChildVisit_Break;
         const auto type = clang_getCanonicalType(clang_getCursorType(field));
         auto encoding = abiType(type, true);
         const auto offset = clang_Cursor_getOffsetOfField(field);
@@ -135,10 +138,12 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) 
             if (width <= 0 || width > 32 || encoding.empty() ||
                 (encoding[0] != 'i' && encoding[0] != 'u' && encoding != "bool")) return CXChildVisit_Break;
             encoding = "bits:" + encoding + ":" + std::to_string(width);
-        } else if (type.kind == CXType_ConstantArray) {
-            auto elementType = type;
+        } else if (type.kind == CXType_ConstantArray || type.kind == CXType_IncompleteArray) {
+            const bool flexible = type.kind == CXType_IncompleteArray;
+            if (flexible && (!result.allowFlexible || result.text.empty())) return CXChildVisit_Break;
+            auto elementType = flexible ? clang_getArrayElementType(type) : type;
             int elements = 1;
-            std::string shape;
+            std::string shape = flexible ? "0" : "";
             while (elementType.kind == CXType_ConstantArray) {
                 const auto count = clang_getArraySize(elementType);
                 if (count <= 0 || count > cAttachMaxArrayElements / elements) return CXChildVisit_Break;
@@ -150,7 +155,9 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) 
             auto element = abiType(elementType, true);
             if (element.empty()) element = abiRecord(elementType, result.layouts);
             if (element.empty()) return CXChildVisit_Break;
-            encoding = (shape.find('x') == std::string::npos ? "array:" : "arrayN:") + element + ":" + shape;
+            const auto prefix = flexible ? "flex:" : shape.find('x') == std::string::npos ? "array:" : "arrayN:";
+            encoding = prefix + element + ":" + shape;
+            result.hasFlexible = flexible;
         } else if (encoding.empty()) {
             encoding = abiRecord(type, result.layouts);
         }
@@ -280,7 +287,7 @@ std::string win64ParameterType(CXType type, std::map<std::string, std::string>& 
         if (pointee.kind == CXType_FunctionProto) return callbackType(pointee, layouts);
         if (pointee.kind == CXType_Record && !clang_isVolatileQualifiedType(pointee)) {
             auto candidateLayouts = layouts;
-            const auto record = abiRecord(pointee, candidateLayouts);
+            const auto record = abiRecord(pointee, candidateLayouts, true);
             if (!record.empty()) {
                 layouts.swap(candidateLayouts);
                 return std::string(clang_isConstQualifiedType(pointee) ? "cref:" : "ref:") + record.substr(7);
@@ -764,7 +771,10 @@ void generate(int argc, char** argv) {
             if (token.rfind("cb:", 0) == 0 && token.find("record:", 3) != std::string::npos) return true;
         return false;
     });
-    const int version = shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool flexibleArrays = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& entry) {
+        return entry.second.find(" flex:") != std::string::npos;
+    });
+    const int version = flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
@@ -776,7 +786,8 @@ void generate(int argc, char** argv) {
         while (fields >> token)
             if (token.rfind("record:", 0) == 0) {
                 emit(emit, token.substr(7));
-            } else if (token.rfind("array:record:", 0) == 0 || token.rfind("arrayN:record:", 0) == 0) {
+            } else if (token.rfind("array:record:", 0) == 0 || token.rfind("arrayN:record:", 0) == 0 ||
+                       token.rfind("flex:record:", 0) == 0) {
                 const size_t prefix = token.find("record:") + sizeof("record:") - 1;
                 emit(emit, token.substr(prefix, token.rfind(':') - prefix));
             }

@@ -116,8 +116,12 @@ inline CAttachType parseCAttachType(const std::string& name, bool result, Source
         addCAttachRecord(std::move(vector), span);
         return {ThavaType::CUSTOM, 0, false, "Vector2"};
     }
-    if (records && name.rfind("record:", 0) == 0 && records->count(name.substr(7)))
-        return {ThavaType::CUSTOM, 0, false, name.substr(7)};
+    if (records && name.rfind("record:", 0) == 0 && records->count(name.substr(7))) {
+        const auto record = name.substr(7);
+        if (g_cRecordLayouts.at(record).hasFlexibleArray())
+            diag::fail("Flexible C records require a pointer parameter.", span);
+        return {ThavaType::CUSTOM, 0, false, record};
+    }
     if (name == "void" && result) return {ThavaType::VOID};
     if (name == "str" && !result) return {ThavaType::STRING};
     if (name == "ptr") return {ThavaType::INT, 64};
@@ -172,7 +176,7 @@ inline CAttachType parseCAttachVectorcallType(const std::string& name, bool resu
     if (!records.count(record)) diag::fail("Missing C vector record " + record + ".", span);
     const auto& layout = g_cRecordLayouts.at(record);
     const int width = layout.cAlignment;
-    if (layout.cUnion || (width != 16 && !(wideVectors && width == 32)))
+    if (layout.cUnion || layout.hasFlexibleArray() || (width != 16 && !(wideVectors && width == 32)))
         diag::fail("Invalid C vector record " + record + ".", span);
 
     unsigned count = 1;
@@ -208,7 +212,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool extendedRecords = line == "thava-c-abi 12";
+    const bool flexibleArrays = line == "thava-c-abi 13";
+    const bool extendedRecords = flexibleArrays || line == "thava-c-abi 12";
     const bool wideVectors = extendedRecords || line == "thava-c-abi 11";
     const bool vectors = wideVectors || line == "thava-c-abi 10";
     const bool vectorcallSignatures = vectors || line == "thava-c-abi 9";
@@ -219,7 +224,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 12.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 13.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -258,27 +263,36 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 if (!(record >> typeName >> offset) || !cAttachIdentifier(field) ||
                     !layout.fieldIndex.emplace(field, layout.fields.size()).second)
                     error("invalid field in C record " + layout.name + ".");
+                if (layout.hasFlexibleArray()) error("the flexible C array must be the last field.");
+                const bool flexible = flexibleArrays && typeName.rfind("flex:", 0) == 0;
                 const bool shaped = extendedRecords && typeName.rfind("arrayN:", 0) == 0;
-                const bool array = shaped || (extended && typeName.rfind("array:", 0) == 0);
+                const bool array = flexible || shaped || (extended && typeName.rfind("array:", 0) == 0);
+                if (flexible && (layout.cUnion || layout.fields.empty() || layout.cAlignment > 16))
+                    error("invalid flexible C array layout.");
                 const bool bits = extended && typeName.rfind("bits:", 0) == 0;
                 int extent = 1;
                 std::vector<int> shape;
                 if (array || bits) {
-                    const auto prefix = shaped ? 7u : array ? 6u : 5u;
+                    const auto prefix = shaped ? 7u : (flexible || bits) ? 5u : 6u;
                     const auto separator = typeName.rfind(':');
                     if (separator == std::string::npos || separator < prefix)
                         error("invalid C record field extent.");
                     size_t begin = separator + 1;
                     for (;;) {
-                        const auto next = shaped ? typeName.find('x', begin) : std::string::npos;
+                        const auto next = (shaped || flexible) ? typeName.find('x', begin) : std::string::npos;
                         const auto* end = typeName.data() + (next == std::string::npos ? typeName.size() : next);
                         int axis = 0;
                         const auto parsed = std::from_chars(typeName.data() + begin, end, axis);
-                        if (parsed.ec != std::errc{} || parsed.ptr != end || axis <= 0 ||
-                            axis > cAttachMaxArrayElements / extent)
+                        if (parsed.ec != std::errc{} || parsed.ptr != end)
                             error("invalid C record field extent.");
-                        extent *= axis;
-                        if (shaped) shape.push_back(axis);
+                        if (flexible && shape.empty()) {
+                            if (axis != 0) error("invalid flexible C array extent.");
+                        } else {
+                            if (axis <= 0 || axis > cAttachMaxArrayElements / extent)
+                                error("invalid C record field extent.");
+                            extent *= axis;
+                        }
+                        if (shaped || flexible) shape.push_back(axis);
                         if (next == std::string::npos) break;
                         begin = next + 1;
                     }
@@ -297,7 +311,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                               (fieldType.type != ThavaType::INT && fieldType.type != ThavaType::BOOL))))
                     error("invalid width in C record " + layout.name + ".");
                 const int firstBit = bits ? offset : offset * 8;
-                const int lastBit = firstBit + (bits ? extent : bytes * 8 * extent);
+                const int lastBit = flexible ? firstBit : firstBit + (bits ? extent : bytes * 8 * extent);
                 if ((!layout.cUnion && firstBit < endBit) || lastBit > layout.totalSize * 8)
                     error("invalid field offset in C record " + layout.name + ".");
                 layout.fields.push_back({field, fieldType.type, fieldType.unsigned64 ? "uint64" : fieldType.recordName,
