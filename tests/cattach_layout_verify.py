@@ -97,6 +97,23 @@ clib.free_mem(buffer)
 cons.out(abi.probe_variadic(1.5, 0))
 cons.out(abi.probe_variadic(1.5, 1, first_extra, small, stack_extra, "THV", 0xFFFFFFFFFFFFFFFF, none, true))
 cons.out(abi.read_variadic_wide(1, first_extra, 0xFFFFFFFFFFFFFFFF, stack_extra).count)
+
+cons.out(abi.probe_counter)
+abi.change_probe_counter(-2026)
+cons.out(abi.probe_counter)
+cons.out(c.probe_readonly)
+cons.out(abi.probe_mask)
+cons.out(type(abi.probe_mask) is <uint64>)
+cons.out(abi.probe_fraction)
+cons.out(abi.probe_ratio)
+cons.out(abi.probe_ready)
+cons.out(clib.peek_u8(abi.probe_message, 0))
+<PackedProbe> packed = abi.read_packed_probe()
+cons.out(packed.tag)
+cons.out(packed.serial)
+cons.out(packed.delta)
+packed.delta = -4
+cons.out(abi.check_packed_probe(packed))
 """, encoding="utf-8")
         expected = ["1.5", "-2.75", "42", "1", "-7", "2049", "-4.5", "6", "1",
                     "-27", "301", "-9", "-7.5", "11.5", "731", "1", "1", "2.25", "1",
@@ -105,7 +122,9 @@ cons.out(abi.read_variadic_wide(1, first_extra, 0xFFFFFFFFFFFFFFFF, stack_extra)
                     "18446744073709551615", "18446744073709551614",
                     "1", "42", "81", "32", "32", "1", "86", "-1", "-2", "4", "255", "64",
                     "32.25", "32.25", "1", "-999", "-999",
-                    "1.5", "7.25", "18446744073709551615"]
+                    "1.5", "7.25", "18446744073709551615",
+                    "0", "-2026", "-703", "18446744073709551615", "true", "1.25", "-2.5", "true", "84",
+                    "7", "18446744073709551615", "-1025", "1"]
         for level in ("-O0", "-O3"):
             program = work / f"layout{level}.exe"
             run([*build, level, "-o", program], work)
@@ -129,6 +148,8 @@ cons.out(abi.read_variadic_wide(1, first_extra, 0xFFFFFFFFFFFFFFFF, stack_extra)
         for program, message in (
             ("abi.fill_probe(Sample(), 42)", "Expected C record <ProbeOut>"),
             ("abi.fill_probe(1, 42)", "Expected C record <ProbeOut>"),
+            ("abi.probe_counter = 1", "Imported C variable 'abi.probe_counter' is read-only"),
+            ("c.probe_counter += 1", "Imported C variable 'c.probe_counter' is read-only"),
             ("<ProbeOut> const output = ProbeOut()\nabi.fill_probe(output, 42)", "Cannot modify const variable"),
             ("abi.call_probe(1, 0)", "Expected a named Thava function"),
             ("abi.probe_variadic(1.5)", "Wrong argument count"),

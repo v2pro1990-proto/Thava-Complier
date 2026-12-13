@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -9,6 +10,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+struct CAttachPEExports {
+    std::set<std::string> names;
+    std::set<std::string> data;
+};
 
 class CAttachPE {
     std::vector<unsigned char> bytes;
@@ -56,8 +62,21 @@ class CAttachPE {
         return pos;
     }
 
+    bool isDataRva(std::uint32_t rva) const {
+        for (unsigned i = 0; i < count; ++i) {
+            const auto section = sections + i * 40;
+            const auto address = read(section + 12, 4);
+            const auto size = std::max(read(section + 8, 4), read(section + 16, 4));
+            if (rva < address || rva - address >= size) continue;
+            constexpr std::uint32_t readable = 0x40000000;
+            constexpr std::uint32_t executable = 0x20000000;
+            return (read(section + 36, 4) & (readable | executable)) == readable;
+        }
+        return false;
+    }
+
 public:
-    std::set<std::string> readExports(const std::filesystem::path& dll, bool arm64) {
+    CAttachPEExports readExports(const std::filesystem::path& dll, bool arm64) {
         std::ifstream stream(dll, std::ios::binary);
         if (!stream) throw std::runtime_error("cannot open DLL");
         bytes.assign(std::istreambuf_iterator<char>(stream), {});
@@ -89,16 +108,20 @@ public:
         const auto addressTable = table(read(directory + 28, 4), addresses, 4);
         const auto nameTable = table(read(directory + 32, 4), names, 4);
         const auto ordinalTable = table(read(directory + 36, 4), names, 2);
-        std::set<std::string> exports;
+        CAttachPEExports exports;
         for (std::size_t i = 0; i < names; ++i) {
             const auto ordinal = read(ordinalTable + 2 * i, 2);
             if (ordinal >= addresses) invalid();
-            if (!read(addressTable + 4 * ordinal, 4)) continue;
+            const auto address = read(addressTable + 4 * ordinal, 4);
+            if (!address) continue;
             const auto [pos, size] = region(read(nameTable + 4 * i, 4));
             std::size_t length = 0;
             while (length < size && bytes[pos + length]) ++length;
             if (!length || length == size) invalid();
-            exports.emplace(reinterpret_cast<const char*>(bytes.data() + pos), length);
+            const std::string name(reinterpret_cast<const char*>(bytes.data() + pos), length);
+            exports.names.insert(name);
+            const bool forwarded = address >= exportRva && address - exportRva < exportSize;
+            if (!forwarded && isDataRva(address)) exports.data.insert(name);
         }
         return exports;
     }

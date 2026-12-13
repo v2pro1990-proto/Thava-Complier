@@ -5081,6 +5081,13 @@ public:
             diag::fail("Native c." + call->funcName + " requires C ABI metadata on this target.", node->span);
         }
 
+        if (const auto* variable = dynamic_cast<const CVarNode*>(node)) {
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                if (const auto* info = variable->metadata()) return emitCAttachVariable(*info);
+            }
+            diag::fail("Native " + variable->displayName + " requires C ABI data metadata on this target.", node->span);
+        }
+
         // --- LocVar / ParVar: the current object / the parent sub-object ---
         if (dynamic_cast<LocVarNode*>(node) || dynamic_cast<ParVarNode*>(node)) {
             VarInfo* thi = lookupVar("@this");
@@ -6340,6 +6347,23 @@ public:
             enc.shl_ri(out, shift);
             enc.sar_ri(out, shift);
         }
+    }
+
+    ThavaType emitCAttachVariable(const CAttachVariable& variable) {
+        using namespace x86;
+        pe.addImport(variable.dll, variable.symbol);
+        qualifiedPEImports.emplace(variable.dll, variable.symbol);
+        enc.load_iat_func(RAX, variable.dll + ":" + variable.symbol);
+        const auto& type = variable.type;
+        if (type.type == ThavaType::FLOAT) {
+            enc.movss_rm(XMM0, RAX, 0);
+            enc.cvtss2sd(XMM0, XMM0);
+        } else if (type.type == ThavaType::DOUBLE) {
+            enc.movsd_rm(XMM0, RAX, 0);
+        } else {
+            readCWord(RAX, RAX, 0, type.bits / 8, type.signedInteger);
+        }
+        return type.type;
     }
 
     void writeCWord(x86::Reg base, int offset, x86::Reg value, int bytes) {

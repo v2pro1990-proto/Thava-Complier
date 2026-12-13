@@ -913,12 +913,14 @@ directly, assign it to a `<Color>` variable, or use `Color(24, 28, 38, 255)`.
 Previous sidecars with `rgba8` parameters also support these forms.
 
 Windows x64 supports passing and returning named C structs by value through
-version 4 through 7 metadata. The converter records the size, alignment, field types
+version 4 through 8 metadata. The converter records the size, alignment, field types
 and field offsets. Version 5 adds named unions, embedded records, fixed arrays
 of scalar, pointer, or named record elements, and integer bit fields up to
 32 bits. Unsigned 64-bit members, including `uint64_t` and 64-bit `size_t`, retain
 `<uint64>` semantics when read directly or through a fixed array index.
-Records can occupy up to 512 bytes with alignment up to 16 bytes.
+Records can occupy up to 512 bytes with alignment up to 16 bytes. The converter
+records offsets and alignment for packed structs, including unaligned fields
+from `#pragma pack(1)` on Windows x64.
 Previous sidecar versions remain readable.
 
 Read a fixed array with a zero-based index such as `result.v[0]` or
@@ -963,6 +965,25 @@ C `double`, and booleans and narrow integers use the C integer promotions.
 Use `<int64>` or `<uint64>` when the C API expects 64-bit integers, `<str>` for
 C string pointers, and `none` for a null pointer. For printf-style functions,
 the arguments must match the format string. Calls can have up to 32 arguments.
+
+Windows x64 metadata version 8 can import exported C variables for reading.
+Select each variable with `--variable NAME` or `--variable DECLARATION=EXPORT`.
+This option requires the matching local DLL. The converter checks that the
+symbol points to a readable data section. It accepts scalar integer, boolean
+and floating-point variables and pointer-valued variables. Array, struct,
+thread-local and forwarded data exports remain outside this support.
+
+```sh
+./cattach-meta win-x64 vendor.h ./vendor.dll vendor.thdmeta --variable vendor_counter
+```
+
+```thava
+@cattach "vendor.thdmeta" as "vendor"
+cons.out(vendor.vendor_counter)
+```
+
+Each access reads the current value from the DLL. Use a DLL-provided function
+to change that value. Imported variables cannot be assigned in Thava.
 
 Variadic callbacks, multidimensional array fields, and flexible array members remain unsupported. With `--skip-unsupported`, the converter
 reports the function name, reason, and declaration location when available.

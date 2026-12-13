@@ -1,3 +1,4 @@
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -60,6 +61,24 @@ __declspec(dllexport) int unregister_probe(ProbeCallback callback);
 __declspec(dllexport) float invoke_probe(void);
 __declspec(dllexport) double probe_variadic(float fixed, int mode, ...);
 __declspec(dllexport) WideRecord read_variadic_wide(int mode, ...);
+#pragma pack(push, 1)
+typedef struct PackedProbe {
+    uint8_t tag;
+    uint64_t serial;
+    int16_t delta;
+} PackedProbe;
+#pragma pack(pop)
+
+__declspec(dllexport) extern int32_t probe_counter;
+__declspec(dllexport) extern const int16_t probe_readonly;
+__declspec(dllexport) extern uint64_t probe_mask;
+__declspec(dllexport) extern float probe_fraction;
+__declspec(dllexport) extern double probe_ratio;
+__declspec(dllexport) extern bool probe_ready;
+__declspec(dllexport) extern const char *probe_message;
+__declspec(dllexport) void change_probe_counter(int32_t count);
+__declspec(dllexport) PackedProbe read_packed_probe(void);
+__declspec(dllexport) int check_packed_probe(PackedProbe probe);
 __declspec(dllexport) Sample read_sample(void);
 __declspec(dllexport) int check_sample(Sample sample);
 __declspec(dllexport) Reading flip_reading(Reading reading);

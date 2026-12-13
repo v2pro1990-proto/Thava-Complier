@@ -93,6 +93,26 @@ WideRecord read_variadic_wide(int mode, ...) {
     return result;
 }
 
+int32_t probe_counter;
+const int16_t probe_readonly = -703;
+uint64_t probe_mask = UINT64_MAX;
+float probe_fraction = 1.25f;
+double probe_ratio = -2.5;
+bool probe_ready = true;
+const char *probe_message = "Thava";
+
+void change_probe_counter(int32_t count) {
+    probe_counter = count;
+}
+
+PackedProbe read_packed_probe(void) {
+    return (PackedProbe){7, UINT64_MAX, -1025};
+}
+
+int check_packed_probe(PackedProbe probe) {
+    return probe.tag == 7 && probe.serial == UINT64_MAX && probe.delta == -4;
+}
+
 Sample read_sample(void) {
     return (Sample){{1.5f, -2.75f}, {.integer = 42}, {1, -7, 2049}, {3.25f, -4.5f, 6.0f}};
 }

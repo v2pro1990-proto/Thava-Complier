@@ -30,6 +30,12 @@ struct CAttachFunction {
     }
 };
 
+struct CAttachVariable {
+    std::string dll;
+    std::string symbol;
+    CAttachType type;
+};
+
 struct CAttachFile {
     std::filesystem::path path;
     SourceSpan span;
@@ -37,12 +43,18 @@ struct CAttachFile {
 
 inline std::vector<CAttachFile> g_cMetadataFiles;
 inline std::map<std::string, CAttachFunction> g_cMetadataFunctions;
+inline std::map<std::string, CAttachVariable> g_cMetadataVariables;
 inline std::map<std::string, std::string> g_cMetadataConstants;
 inline std::map<std::string, std::string> g_cMetadataColors;
 inline std::map<std::string, StructInfo> g_cRecordLayouts;
 
 inline std::string cAttachImportKey(const std::filesystem::path& file, const std::string& name) {
     return file.generic_string() + '\n' + name;
+}
+
+inline bool cAttachImportExists(const std::string& key) {
+    return g_cMetadataFunctions.count(key) || g_cMetadataVariables.count(key) ||
+           g_cMetadataConstants.count(key) || g_cMetadataColors.count(key);
 }
 
 inline bool cAttachIdentifier(const std::string& value) {
@@ -153,13 +165,14 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool variadicSignatures = line == "thava-c-abi 7";
+    const bool dataExports = line == "thava-c-abi 8";
+    const bool variadicSignatures = dataExports || line == "thava-c-abi 7";
     const bool foreignReferences = variadicSignatures || line == "thava-c-abi 6";
     const bool extended = foreignReferences || line == "thava-c-abi 5";
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 7.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 8.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -236,6 +249,19 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             addCAttachRecord(std::move(layout), input.span);
             continue;
         }
+        if (keyword == "var" && dataExports) {
+            std::string extra;
+            if (!(record >> name >> symbol >> result) || !cAttachIdentifier(name) ||
+                !cAttachIdentifier(symbol) || (record >> extra))
+                error("invalid C variable record.");
+            const auto type = parseCAttachType(result, true, input.span, false);
+            if (type.type == ThavaType::VOID) error("C variable cannot have void type.");
+            const auto key = cAttachImportKey(input.path, name);
+            if (cAttachImportExists(key)) error("duplicate C import " + name + ".");
+            g_cMetadataVariables.emplace(key, CAttachVariable{dll, symbol, type});
+            ++count;
+            continue;
+        }
         if ((keyword == "const" && constants) || (keyword == "color" && colors)) {
             std::string value, extra;
             if (!(record >> name >> value) || !cAttachIdentifier(name) || (record >> extra))
@@ -248,8 +274,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             if (keyword == "color" && (number < 0 || number > 0xffffffffLL))
                 error("color " + name + " must fit in an unsigned 32-bit RGBA value.");
             const auto key = cAttachImportKey(input.path, name);
-            if (g_cMetadataFunctions.count(key) || g_cMetadataConstants.count(key) || g_cMetadataColors.count(key))
-                error("duplicate C import " + name + ".");
+            if (cAttachImportExists(key)) error("duplicate C import " + name + ".");
             if (keyword == "color") addCAttachColorRecord(input.span);
             (keyword == "color" ? g_cMetadataColors : g_cMetadataConstants).emplace(key, std::to_string(number));
             ++count;
@@ -272,9 +297,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             signature.params.push_back(parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences));
         }
         const auto key = cAttachImportKey(input.path, name);
-        if (g_cMetadataConstants.count(key) || g_cMetadataColors.count(key) ||
-            !g_cMetadataFunctions.emplace(key, std::move(signature)).second)
-            error("duplicate C function " + name + ".");
+        if (cAttachImportExists(key)) error("duplicate C function " + name + ".");
+        g_cMetadataFunctions.emplace(key, std::move(signature));
         ++count;
     }
     if (file.bad() || count == 0) error("no readable import records.");

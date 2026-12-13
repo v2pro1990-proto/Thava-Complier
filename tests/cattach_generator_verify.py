@@ -80,6 +80,11 @@ def verify(generator, dll, target):
         assert partial == [*explicit[:3], "fn fixture_check fixture_check bool ptr bool"]
         generate("--all-exports", "--skip-unsupported", "fixture_unsigned",
                  error="fixture_unsigned: unsupported return type Unsupported")
+        if target == "win-x64":
+            header.write_text('extern "C" { extern int fixture_signed; }\n', encoding="utf-8")
+            generate("--variable", "fixture_signed", error="expected a named data export")
+            generate("--variable", "fixture_signed", library="absent.dll", error="requires a local DLL")
+            generate("--variable", error="--variable requires a name")
         header.write_text('extern "C" int unknown(int);\n', encoding="utf-8")
         generate("--all-exports", error="no DLL exports match")
 

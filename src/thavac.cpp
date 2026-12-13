@@ -2672,13 +2672,23 @@ public:
     std::string varName;
     std::string displayName;
     CVarNode(std::string name, std::string display = "")
-        : varName(std::move(name)), displayName(display.empty() ? "c." + varName : std::move(display)) {}
+        : varName(std::move(name)), displayName(display.empty() ? "c." + varName : std::move(display)) {
+        if (const auto* info = metadata(); info && info->type.unsigned64) unsignedBits = 64;
+    }
 
     std::string generateCode() override {
         return varName;
     }
 
-    ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::UNKNOWN; }
+    const CAttachVariable* metadata() const {
+        const auto found = g_cMetadataVariables.find(varName);
+        return found == g_cMetadataVariables.end() ? nullptr : &found->second;
+    }
+
+    ThavaType getType(std::shared_ptr<Environment>) override {
+        const auto* info = metadata();
+        return info ? info->type.type : ThavaType::UNKNOWN;
+    }
 };
 
 // AST node for 'in' membership check in list/tuple (element-wise comparison)
@@ -5371,7 +5381,7 @@ class Parser {
                 for (const auto& file : g_cMetadataFiles) {
                     const auto key = cAttachImportKey(file.path, member.lexeme);
                     const bool found = isCall ? g_cMetadataFunctions.count(key) :
-                        g_cMetadataConstants.count(key) || g_cMetadataColors.count(key);
+                        g_cMetadataConstants.count(key) || g_cMetadataColors.count(key) || g_cMetadataVariables.count(key);
                     if (!found) continue;
                     if (!resolved.empty()) diag::fail("Ambiguous C metadata member '" + label +
                                                        "'. Use its attachment namespace.", member.span);
@@ -5408,6 +5418,8 @@ class Parser {
                                 std::to_string((rgba >> shift) & 255), ThavaType::INT)));
                         return std::make_unique<StructInstantiateNode>("Color", std::move(channels), member.line);
                     }
+                    if (g_cMetadataVariables.count(cItem))
+                        return located(member.span, std::make_unique<CVarNode>(cItem, label));
                     const auto value = g_cMetadataConstants.find(cItem);
                     if (value == g_cMetadataConstants.end())
                         diag::fail("No C metadata constant for " + label + ".", previous().span);
@@ -6196,6 +6208,18 @@ class Parser {
                 look += 2;
             }
             if (look > 1 && isAssignOp(peekAt(look).type)) {
+                if (look == 3 && check(TokenType::IDENTIFIER) && !g_cMetadataVariables.empty()) {
+                    const auto& qualifier = peek().lexeme;
+                    const auto& name = peekAt(2).lexeme;
+                    const auto module = g_attachmentNamespaces.find(qualifier);
+                    const bool legacyC = qualifier == "c" && !g_cNameIsVariable;
+                    if ((module != g_attachmentNamespaces.end() && module->second.kind == AttachmentKind::CMetadata &&
+                         g_cMetadataVariables.count(cAttachImportKey(module->second.path, name))) ||
+                        (legacyC && std::any_of(g_cMetadataFiles.begin(), g_cMetadataFiles.end(), [&](const auto& file) {
+                            return g_cMetadataVariables.count(cAttachImportKey(file.path, name));
+                        })))
+                        diag::fail("Imported C variable '" + qualifier + "." + name + "' is read-only.", peekAt(2).span);
+                }
                 if (peek().type == TokenType::IDENTIFIER && g_enums.count(peek().lexeme)) {
                     std::cerr << "Parser Error: Cannot assign value to enum member '" << peek().lexeme << "' at line " << peek().line << "\n";
                     exit(1);
@@ -8335,6 +8359,7 @@ int main(int argc, char* argv[]) {
     g_cMetadataFiles.clear();
     g_cMetadataFunctions.clear();
     g_cMetadataConstants.clear();
+    g_cMetadataVariables.clear();
     g_cMetadataColors.clear();
     g_cRecordLayouts.clear();
     g_isCFunc.clear();

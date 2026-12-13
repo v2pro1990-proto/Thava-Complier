@@ -197,8 +197,14 @@ struct FunctionImport {
     std::map<std::string, std::string> layouts{};
 };
 
+struct VariableImport {
+    std::string symbol;
+    std::string encoding;
+};
+
 struct ParseResult {
     std::map<std::string, FunctionImport> functions;
+    std::map<std::string, VariableImport> variables;
     std::map<std::string, std::string> constants;
     std::map<std::string, std::string> constantDeclarations;
     std::map<std::string, std::string> skippedFunctions;
@@ -243,6 +249,27 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         }
         return CXChildVisit_Continue;
     }
+    if (kind == CXCursor_VarDecl) {
+        const auto name = text(clang_getCursorSpelling(cursor));
+        const auto found = output.variables.find(name);
+        if (found == output.variables.end() || clang_getCursorLinkage(cursor) != CXLinkage_External ||
+            text(clang_Cursor_getMangling(cursor)) != name)
+            return CXChildVisit_Continue;
+        const auto type = clang_getCursorType(cursor);
+        const auto encoding = abiType(type, true);
+        auto& variable = found->second;
+        if (encoding.empty() || encoding == "void" || clang_getCursorTLSKind(cursor) != CXTLS_None) {
+            output.error = name + ": unsupported exported variable type " + text(clang_getTypeSpelling(type)) +
+                           declarationLocation(cursor);
+            return CXChildVisit_Break;
+        }
+        if (!variable.encoding.empty() && variable.encoding != encoding) {
+            output.error = name + ": ambiguous variable declarations" + declarationLocation(cursor);
+            return CXChildVisit_Break;
+        }
+        variable.encoding = encoding;
+        return CXChildVisit_Continue;
+    }
     if (kind != CXCursor_FunctionDecl) return CXChildVisit_Continue;
     const auto name = text(clang_getCursorSpelling(cursor));
     auto found = output.functions.find(name);
@@ -253,8 +280,8 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     const auto symbol = text(clang_Cursor_getMangling(cursor));
     if (symbol != name || linkage != CXLinkage_External) return CXChildVisit_Continue;
     if (found == output.functions.end()) {
-        if (output.constants.count(name)) {
-            output.error = name + ": conflicts with a selected constant";
+        if (output.constants.count(name) || output.variables.count(name)) {
+            output.error = name + ": conflicts with a selected import";
             return CXChildVisit_Break;
         }
         found = output.functions.emplace(name, FunctionImport{name, ""}).first;
@@ -466,7 +493,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -499,28 +526,36 @@ void generate(int argc, char** argv) {
         }
         const bool constant = std::string(argv[i]) == "--constant";
         const bool color = std::string(argv[i]) == "--color";
-        if (color && !result.allowColor) throw std::runtime_error("--color currently requires win-x64");
-        if ((constant || color) && ++i == argc)
-            throw std::runtime_error(color ? "--color requires a name" : "--constant requires a name");
+        const bool variable = std::string(argv[i]) == "--variable";
+        if ((color || variable) && !result.allowColor)
+            throw std::runtime_error(std::string(argv[i]) + " currently requires win-x64");
+        if (constant || color || variable) {
+            const std::string option = argv[i];
+            if (++i == argc || std::string(argv[i]).rfind("--", 0) == 0)
+                throw std::runtime_error(option + " requires a name");
+        }
         const std::string argument = argv[i];
         const auto separator = constant || color ? std::string::npos : argument.find('=');
         const auto name = argument.substr(0, separator);
         const auto symbol = separator == std::string::npos ? name : argument.substr(separator + 1);
-        if (!identifier(name) || result.functions.count(name) || result.constants.count(name) || colors.count(name))
+        if (!identifier(name) || result.functions.count(name) || result.variables.count(name) ||
+            result.constants.count(name) || colors.count(name))
             throw std::runtime_error("invalid or duplicate import name " + name);
         if (color) colors.emplace(name, 0);
         else if (constant) result.constants.emplace(name, "");
         else {
             if (!identifier(symbol)) throw std::runtime_error("invalid export name for " + name + ": " + symbol);
-            result.functions.emplace(name, FunctionImport{symbol, "", true});
+            if (variable) result.variables.emplace(name, VariableImport{symbol, ""});
+            else result.functions.emplace(name, FunctionImport{symbol, "", true});
         }
     }
     if (result.skipUnsupported && !allExports)
         throw std::runtime_error("--skip-unsupported requires --all-exports");
-    if (!allExports && result.functions.empty() && result.constants.empty() && colors.empty())
-        throw std::runtime_error("select at least one function or constant");
+    if (!allExports && result.functions.empty() && result.variables.empty() && result.constants.empty() && colors.empty())
+        throw std::runtime_error("select at least one function, variable, or constant");
     if (allExports && !verifyDll) throw std::runtime_error("--all-exports requires a local DLL");
-    std::set<std::string> exports;
+    if (!result.variables.empty() && !verifyDll) throw std::runtime_error("--variable requires a local DLL");
+    CAttachPEExports exports;
     if (verifyDll) {
         try {
             exports = CAttachPE{}.readExports(dllPath, target == "win-arm64");
@@ -528,7 +563,7 @@ void generate(int argc, char** argv) {
             throw std::runtime_error(dllPath.string() + ": " + error.what());
         }
     }
-    if (allExports) result.discoverExports = &exports;
+    if (allExports) result.discoverExports = &exports.names;
     std::string targetFlag = "--target=" + triple;
     std::vector<const char*> options{"-x", "c++", "-std=c++17"};
     for (++i; i < argc; ++i) options.push_back(argv[i]);
@@ -544,20 +579,20 @@ void generate(int argc, char** argv) {
         throw std::runtime_error("Clang target does not match " + target);
     clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visit, &result);
     if (!result.error.empty()) throw std::runtime_error(result.error);
-    if (allExports && result.functions.empty())
+    if (allExports && result.functions.empty() && result.variables.empty())
         throw std::runtime_error("no DLL exports match external C declarations in the header");
     for (const auto& [name, reason] : result.skippedFunctions) {
         std::cerr << "cattach-meta: skipped " << name << ": " << reason << '\n';
         result.functions.erase(name);
     }
-    if (result.functions.empty() && result.constants.empty() && colors.empty())
+    if (result.functions.empty() && result.variables.empty() && result.constants.empty() && colors.empty())
         throw std::runtime_error("no supported functions remain");
     std::map<std::string, std::string> recordLayouts;
     for (const auto& [name, entry] : result.functions) {
         if (colors.count(name)) throw std::runtime_error(name + ": conflicts with a selected color");
         if (entry.record.empty())
             throw std::runtime_error("function declaration not found: " + name + " (expected external C linkage)");
-        if (verifyDll && !exports.count(entry.symbol))
+        if (verifyDll && !exports.names.count(entry.symbol))
             throw std::runtime_error(dllPath.string() + ": missing named export " + entry.symbol +
                                      (entry.symbol == name ? "" : " for " + name));
         for (const auto& [typeName, layout] : entry.layouts) {
@@ -565,6 +600,12 @@ void generate(int argc, char** argv) {
             if (!fresh && previous->second != layout)
                 throw std::runtime_error("conflicting C record layouts for " + typeName);
         }
+    }
+    for (const auto& [name, variable] : result.variables) {
+        if (variable.encoding.empty())
+            throw std::runtime_error("variable declaration not found: " + name + " (expected external C linkage)");
+        if (!exports.data.count(variable.symbol))
+            throw std::runtime_error(dllPath.string() + ": expected a named data export " + variable.symbol);
     }
     resolveMacroConstants(header, options, result);
     resolveColors(header, options, colors);
@@ -584,7 +625,7 @@ void generate(int argc, char** argv) {
         const auto& record = item.second.record;
         return record.size() >= 4 && record.compare(record.size() - 4, 4, " ...") == 0;
     });
-    const int version = variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
@@ -604,6 +645,8 @@ void generate(int argc, char** argv) {
     };
     for (const auto& [name, layout] : recordLayouts) writeLayout(writeLayout, name);
     for (const auto& [name, entry] : result.functions) file << entry.record << '\n';
+    for (const auto& [name, entry] : result.variables)
+        file << "var " << name << ' ' << entry.symbol << ' ' << entry.encoding << '\n';
     for (const auto& [name, value] : result.constants) file << "const " << name << ' ' << value << '\n';
     for (const auto& [name, value] : colors) file << "color " << name << ' ' << value << '\n';
     file.close();
