@@ -300,7 +300,7 @@ Use three double quotes to write a multiline `<str>`. The value keeps
 indentation and leading and trailing newlines. A line ending written as CRLF
 in the source becomes a single newline in the string. Escapes and
 `@{expression}` work as in ordinary strings. One or two consecutive double
-quotes can appear directly. Write `\"""` for three literal double quotes.
+quotes can appear directly in the body. Write `\"\"\"` for three literal double quotes.
 
 ```thava
 <str> title = "Thava"
