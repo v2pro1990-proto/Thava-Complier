@@ -80,13 +80,14 @@ std::string abiType(CXType type, bool result) {
 
 constexpr const char* colorFields[] = {"r", "g", "b", "a"};
 
-std::string vector128Name(CXType type) {
-    if (clang_Type_getSizeOf(type) != 16 || clang_Type_getAlignOf(type) != 16) return "";
+std::string vectorName(CXType type) {
+    const auto width = clang_Type_getSizeOf(type);
+    if ((width != 16 && width != 32) || clang_Type_getAlignOf(type) != width) return "";
     const auto canonical = clang_getCanonicalType(type);
     if (canonical.kind == CXType_Record) {
         const auto decl = clang_getTypeDeclaration(canonical);
         const auto name = text(clang_getCursorSpelling(decl));
-        if (cAttachVector128Name(name) && clang_Location_isInSystemHeader(clang_getCursorLocation(decl)))
+        if (cAttachVectorBytes(name) == width && clang_Location_isInSystemHeader(clang_getCursorLocation(decl)))
             return name;
     }
     if (canonical.kind == CXType_Vector || canonical.kind == CXType_ExtVector) {
@@ -97,7 +98,7 @@ std::string vector128Name(CXType type) {
             }
             const auto decl = clang_getTypeDeclaration(type);
             const auto name = text(clang_getCursorSpelling(decl));
-            if (cAttachVector128Name(name)) return name;
+            if (cAttachVectorBytes(name) == width) return name;
             type = clang_getTypedefDeclUnderlyingType(decl);
         }
     }
@@ -105,7 +106,7 @@ std::string vector128Name(CXType type) {
 }
 
 std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) {
-    if (!vector128Name(type).empty()) return "";
+    if (!vectorName(type).empty()) return "";
     type = clang_getCanonicalType(type);
     if (type.kind != CXType_Record || !clang_isPODType(type)) return "";
     const auto record = clang_getTypeDeclaration(type);
@@ -157,10 +158,17 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) 
     return "record:" + name;
 }
 
-bool addVector128Layout(const std::string& name, std::map<std::string, std::string>& layouts) {
-    const auto fields = name == "__m128" ? "x f32 0 y f32 4 z f32 8 w f32 12" :
-                        name == "__m128d" ? "x f64 0 y f64 8" : "lo u64 0 hi u64 8";
-    const auto layout = "record " + name + " 16 16 " + fields;
+bool addVectorLayout(const std::string& name, std::map<std::string, std::string>& layouts) {
+    static const std::map<std::string_view, std::string_view> fields = {
+        {"__m128", "x f32 0 y f32 4 z f32 8 w f32 12"},
+        {"__m128d", "x f64 0 y f64 8"},
+        {"__m128i", "lo u64 0 hi u64 8"},
+        {"__m256", "x0 f32 0 x1 f32 4 x2 f32 8 x3 f32 12 x4 f32 16 x5 f32 20 x6 f32 24 x7 f32 28"},
+        {"__m256d", "x f64 0 y f64 8 z f64 16 w f64 24"},
+        {"__m256i", "x u64 0 y u64 8 z u64 16 w u64 24"},
+    };
+    const auto width = std::to_string(cAttachVectorBytes(name));
+    const auto layout = "record " + name + " " + width + " " + width + " " + std::string(fields.at(name));
     const auto [entry, fresh] = layouts.emplace(name, layout);
     return fresh || entry->second == layout;
 }
@@ -168,11 +176,12 @@ bool addVector128Layout(const std::string& name, std::map<std::string, std::stri
 std::string vectorcallType(CXType type, bool result, std::map<std::string, std::string>& layouts) {
     const auto scalar = abiType(type, result);
     if (!scalar.empty()) return scalar;
-    const auto vector = vector128Name(type);
-    if (!vector.empty()) return addVector128Layout(vector, layouts) ? "vec:" + vector : "";
+    const auto vector = vectorName(type);
+    if (!vector.empty()) return addVectorLayout(vector, layouts) ? "vec:" + vector : "";
 
     type = clang_getCanonicalType(type);
-    if (type.kind != CXType_Record || !clang_isPODType(type) || clang_Type_getAlignOf(type) != 16) return "";
+    const auto align = clang_Type_getAlignOf(type);
+    if (type.kind != CXType_Record || !clang_isPODType(type) || (align != 16 && align != 32)) return "";
     const auto decl = clang_getTypeDeclaration(type);
     const auto name = text(clang_getCursorSpelling(decl));
     if (clang_getCursorKind(decl) != CXCursor_StructDecl || !identifier(name)) return "";
@@ -193,10 +202,11 @@ std::string vectorcallType(CXType type, bool result, std::map<std::string, std::
             const auto declaredElement = clang_getArrayElementType(type);
             type = declaredElement.kind == CXType_Invalid ? clang_getArrayElementType(canonical) : declaredElement;
         }
-        const auto element = vector128Name(type);
+        const auto element = vectorName(type);
+        const auto width = cAttachVectorBytes(element);
         const auto offset = clang_Cursor_getOffsetOfField(field);
-        if (!identifier(name) || element.empty() || count < 1 || count > 4 - aggregate.count ||
-            offset != aggregate.count * 128 || (!aggregate.element.empty() && aggregate.element != element))
+        if (!identifier(name) || !width || count < 1 || count > 4 - aggregate.count ||
+            offset != aggregate.count * width * 8 || (!aggregate.element.empty() && aggregate.element != element))
             return CXChildVisit_Break;
         aggregate.element = element;
         const auto encoding = "record:" + element;
@@ -205,9 +215,10 @@ std::string vectorcallType(CXType type, bool result, std::map<std::string, std::
         aggregate.count += static_cast<int>(count);
         return CXChildVisit_Continue;
     }, &aggregate);
-    if (invalid || !aggregate.count || clang_Type_getSizeOf(type) != aggregate.count * 16 ||
-        !addVector128Layout(aggregate.element, layouts)) return "";
-    const auto layout = "record " + name + " " + std::to_string(aggregate.count * 16) + " 16" + aggregate.fields;
+    const auto bytes = aggregate.count * align;
+    if (invalid || !aggregate.count || align != cAttachVectorBytes(aggregate.element) ||
+        clang_Type_getSizeOf(type) != bytes || !addVectorLayout(aggregate.element, layouts)) return "";
+    const auto layout = "record " + name + " " + std::to_string(bytes) + " " + std::to_string(align) + aggregate.fields;
     const auto [entry, fresh] = layouts.emplace(name, layout);
     return fresh || entry->second == layout ? "hva:" + name : "";
 }
@@ -730,7 +741,10 @@ void generate(int argc, char** argv) {
         const auto& record = item.second.record;
         return record.find(" vec:") != std::string::npos || record.find(" hva:") != std::string::npos;
     });
-    const int version = vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool wideVectors = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& entry) {
+        return cAttachVectorBytes(entry.first) == 32;
+    });
+    const int version = wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

@@ -1,0 +1,17 @@
+thava-c-abi 11
+target win-x64
+library avx_fixture.dll
+record __m256 32 32 x0 f32 0 x1 f32 4 x2 f32 8 x3 f32 12 x4 f32 16 x5 f32 20 x6 f32 24 x7 f32 28
+record VcWidePair 64 32 first record:__m256 0 second record:__m256 32
+record VcWideQuad 128 32 values array:record:__m256:4 0
+record __m128 16 16 x f32 0 y f32 4 z f32 8 w f32 12
+record __m256d 32 32 x f64 0 y f64 8 z f64 16 w f64 24
+record __m256i 32 32 x u64 0 y u64 8 z u64 16 w u64 24
+vcfn avx_add avx_add@@64 vec:__m256 vec:__m256 vec:__m256
+vcfn avx_add_d avx_add_d@@64 vec:__m256d vec:__m256d vec:__m256d
+vcfn avx_bits avx_bits@@32 vec:__m256i vec:__m256i
+vcfn avx_cascade avx_cascade@@312 vec:__m128 hva:VcWideQuad vec:__m256 vec:__m128 hva:VcWidePair hva:VcWidePair f64
+vcfn avx_fold avx_fold@@128 vec:__m256 hva:VcWideQuad
+vcfn avx_mix avx_mix@@128 hva:VcWidePair i32 vec:__m128 hva:VcWidePair vec:__m256 f64
+vcfn avx_quad avx_quad@@32 hva:VcWideQuad vec:__m256
+vcfn avx_spill avx_spill@@256 vec:__m256 vec:__m256 vec:__m256 vec:__m256 vec:__m256 vec:__m256 hva:VcWidePair vec:__m256

@@ -987,7 +987,8 @@ to change that value. Imported variables cannot be assigned in Thava.
 
 Windows x64 metadata version 9 supports C `__vectorcall` exports with
 fixed scalar and pointer signatures. Version 10 adds 128-bit SIMD values and
-homogeneous vector aggregates (HVAs). The converter reads the decorated DLL
+homogeneous vector aggregates (HVAs). Version 11 adds 256-bit AVX vectors and
+HVAs. The converter reads the decorated DLL
 export, and Thava calls it through the declaration name as usual.
 Use `DECLARATION=EXPORT` when the DLL exposes an alias.
 
@@ -998,12 +999,18 @@ Thava exposes these vector types as imported records:
 | `__m128` | `__m128(x, y, z, w)` | Four 32-bit floats |
 | `__m128d` | `__m128d(x, y)` | Two 64-bit floats |
 | `__m128i` | `__m128i(lo, hi)` | Two unsigned 64-bit lanes |
+| `__m256` | `__m256(x0, x1, x2, x3, x4, x5, x6, x7)` | Eight 32-bit floats |
+| `__m256d` | `__m256d(x, y, z, w)` | Four 64-bit floats |
+| `__m256i` | `__m256i(x, y, z, w)` | Four unsigned 64-bit lanes |
 
 An HVA uses the original C struct name. The converter accepts one to four
 contiguous vectors of the same type, as individual fields or fixed-size array
 fields. Thava can pass and return those structs by value and access their
-fields. Wider vectors, heterogeneous records, and SIMD operators in Thava
-are outside this support.
+fields. Executing a call with 256-bit vectors requires AVX support from the
+CPU and operating system. Thava reports a runtime error if AVX is unavailable
+when the call is reached. The ABI uses AVX instructions for register transfers.
+The DLL determines any additional instruction set requirements for its code.
+SIMD arithmetic is handled by the imported functions.
 
 Variadic callbacks, multidimensional array fields, and flexible array members remain unsupported. With `--skip-unsupported`, the converter
 reports the function name, reason, and declaration location when available.

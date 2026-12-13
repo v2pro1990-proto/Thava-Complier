@@ -13,6 +13,7 @@ struct CAttachType {
     // For callback parameters the first entry is the return type.
     std::vector<CAttachType> callback{};
     unsigned vectorCount = 0;
+    int vectorBytes = 0;
     bool homogeneousVectors = false;
 
     bool isPointerHandle() const {
@@ -160,14 +161,15 @@ inline CAttachType parseCAttachParameter(const std::string& name, SourceSpan spa
 }
 
 inline CAttachType parseCAttachVectorcallType(const std::string& name, bool result, SourceSpan span,
-                                               const std::set<std::string>& records, bool vectors) {
+                                               const std::set<std::string>& records, bool vectors, bool wideVectors) {
     const bool aggregate = vectors && name.rfind("hva:", 0) == 0;
     if (!aggregate && (!vectors || name.rfind("vec:", 0) != 0))
         return parseCAttachType(name, result, span, false);
     const auto record = name.substr(4);
     if (!records.count(record)) diag::fail("Missing C vector record " + record + ".", span);
     const auto& layout = g_cRecordLayouts.at(record);
-    if (layout.cUnion || layout.cAlignment != 16 || layout.totalSize < 16 || layout.totalSize > 64)
+    const int width = layout.cAlignment;
+    if (layout.cUnion || (width != 16 && !(wideVectors && width == 32)))
         diag::fail("Invalid C vector record " + record + ".", span);
 
     unsigned count = 1;
@@ -175,20 +177,21 @@ inline CAttachType parseCAttachVectorcallType(const std::string& name, bool resu
         count = 0;
         std::string element;
         for (const auto& field : layout.fields) {
-            if (field.type != ThavaType::CUSTOM || !cAttachVector128Name(field.customType) ||
-                field.cBytes != 16 || field.offset != static_cast<int>(count * 16) ||
+            if (field.type != ThavaType::CUSTOM || cAttachVectorBytes(field.customType) != width ||
+                field.cBytes != width || field.offset != static_cast<int>(count) * width ||
                 (!element.empty() && element != field.customType))
                 diag::fail("Invalid homogeneous C vector aggregate " + record + ".", span);
             element = field.customType;
             count += static_cast<unsigned>(std::max(1, field.arrayCount));
         }
-    } else if (!cAttachVector128Name(record)) {
+    } else if (cAttachVectorBytes(record) != width) {
         diag::fail("Unsupported C SIMD type " + record + ".", span);
     }
-    if (!count || count > 4 || layout.totalSize != static_cast<int>(count * 16))
+    if (!count || count > 4 || layout.totalSize != static_cast<int>(count) * width)
         diag::fail("Invalid size for C vector record " + record + ".", span);
     CAttachType type{ThavaType::CUSTOM, 0, false, record};
     type.vectorCount = count;
+    type.vectorBytes = width;
     type.homogeneousVectors = aggregate;
     return type;
 }
@@ -202,7 +205,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool vectors = line == "thava-c-abi 10";
+    const bool wideVectors = line == "thava-c-abi 11";
+    const bool vectors = wideVectors || line == "thava-c-abi 10";
     const bool vectorcallSignatures = vectors || line == "thava-c-abi 9";
     const bool dataExports = vectorcallSignatures || line == "thava-c-abi 8";
     const bool variadicSignatures = dataExports || line == "thava-c-abi 7";
@@ -211,7 +215,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 10.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 11.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -240,7 +244,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             if (!(record >> layout.name >> layout.totalSize >> layout.cAlignment) ||
                 !cAttachIdentifier(layout.name) || !declaredRecords.insert(layout.name).second ||
                 layout.totalSize <= 0 || layout.totalSize > cAttachMaxRecordSize || layout.cAlignment <= 0 ||
-                layout.cAlignment > 16 || (layout.cAlignment & (layout.cAlignment - 1)) ||
+                layout.cAlignment > (wideVectors ? 32 : 16) || (layout.cAlignment & (layout.cAlignment - 1)) ||
                 layout.totalSize % layout.cAlignment)
                 error("invalid C record layout.");
             std::string field, typeName;
@@ -327,7 +331,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             (!vectorcall || suffix == std::string::npos || !cAttachIdentifier(symbol.substr(0, suffix))))
             error("invalid C function export name.");
         CAttachFunction signature{dll, symbol,
-            vectorcall ? parseCAttachVectorcallType(result, true, input.span, declaredRecords, vectors) :
+            vectorcall ? parseCAttachVectorcallType(result, true, input.span, declaredRecords, vectors, wideVectors) :
                          parseCAttachType(result, true, input.span, colors, &declaredRecords), {}};
         signature.vectorcall = vectorcall;
         std::string param;
@@ -340,7 +344,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             }
             if (signature.params.size() == cAttachMaxCallArgs)
                 error("at most " + std::to_string(cAttachMaxCallArgs) + " parameters are supported.");
-            signature.params.push_back(vectorcall ? parseCAttachVectorcallType(param, false, input.span, declaredRecords, vectors) :
+            signature.params.push_back(vectorcall ? parseCAttachVectorcallType(param, false, input.span, declaredRecords, vectors, wideVectors) :
                 parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences));
         }
         const auto key = cAttachImportKey(input.path, name);

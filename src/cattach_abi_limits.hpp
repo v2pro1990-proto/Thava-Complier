@@ -6,8 +6,10 @@ inline constexpr int cAttachMaxCallArgs = 32;
 inline constexpr int cAttachMaxRecordSize = 512;
 inline constexpr int cAttachMaxArrayElements = 64;
 
-inline bool cAttachVector128Name(std::string_view name) {
-    return name == "__m128" || name == "__m128d" || name == "__m128i";
+inline constexpr int cAttachVectorBytes(std::string_view name) {
+    if (name == "__m128" || name == "__m128d" || name == "__m128i") return 16;
+    if (name == "__m256" || name == "__m256d" || name == "__m256i") return 32;
+    return 0;
 }
 
 // Returns the position of the @@ suffix in a decorated __vectorcall export.

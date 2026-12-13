@@ -74,6 +74,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/cattach_vectorcall_verify.py ./thavac.exe tests/cattach_vectorcall_fixture.thdmeta ./vectorcall_fixture.dll ./vectorcall-reference.exe
 
+      - name: Verify Windows x64 AVX __vectorcall with MSVC
+        run: |
+          Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class AvxHost { [DllImport("kernel32")] public static extern bool IsProcessorFeaturePresent(uint feature); }'
+          if (-not [AvxHost]::IsProcessorFeaturePresent(39)) { throw 'The runner must expose AVX to Windows.' }
+          cl.exe /nologo /O2 /arch:AVX /std:c17 /MT /W4 /WX /LD tests\cattach_avx_fixture.c /Fe:avx_fixture.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl.exe /nologo /O2 /arch:AVX /std:c17 /MT /W4 /WX /DTHAVA_AVX_REFERENCE tests\cattach_avx_fixture.c avx_fixture.lib /Fe:avx-reference.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cattach_avx_verify.py ./thavac.exe tests/cattach_avx_fixture.thdmeta ./avx_fixture.dll ./avx-reference.exe
+
       - name: Set up MSVC for i686
         uses: ilammy/msvc-dev-cmd@v1
         with:

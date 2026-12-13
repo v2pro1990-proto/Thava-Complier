@@ -930,9 +930,16 @@ public:
         emit8(makeModRm(3, dst & 7, src & 7));
     }
 
-    void movups_mem(Xmm xmm, Reg base, int32_t disp, bool store) {
-        if (xmm >= 8 || base >= 8) emit8(makeRex(false, xmm >= 8, false, base >= 8));
-        emit8(0x0F);
+    void movups_mem(Xmm xmm, Reg base, int32_t disp, bool store, bool wide) {
+        if (wide) {
+            emit8(0xC4);
+            // VEX map 0F, with inverted R/X/B, unused vvvv and L=1.
+            emit8(0x41 | (xmm < 8 ? 0x80 : 0) | (base < 8 ? 0x20 : 0));
+            emit8(0x7C);
+        } else {
+            if (xmm >= 8 || base >= 8) emit8(makeRex(false, xmm >= 8, false, base >= 8));
+            emit8(0x0F);
+        }
         emit8(store ? 0x11 : 0x10);
         const auto rm = base & 7;
         const uint8_t mode = disp == 0 && rm != 5 ? 0 : (disp >= -128 && disp <= 127 ? 1 : 2);
@@ -942,8 +949,12 @@ public:
         else if (mode == 2) emit32(disp);
     }
 
-    void movups_rm(Xmm dst, Reg base, int32_t disp) { movups_mem(dst, base, disp, false); }
-    void movups_mr(Reg base, int32_t disp, Xmm src) { movups_mem(src, base, disp, true); }
+    void movups_rm(Xmm dst, Reg base, int32_t disp, bool wide) { movups_mem(dst, base, disp, false, wide); }
+    void movups_mr(Reg base, int32_t disp, Xmm src, bool wide) { movups_mem(src, base, disp, true, wide); }
+
+    void vzeroupper() { emit8(0xC5); emit8(0xF8); emit8(0x77); }
+    void cpuid() { emit8(0x0F); emit8(0xA2); }
+    void xgetbv() { emit8(0x0F); emit8(0x01); emit8(0xD0); }
 
     // movss [base + disp], xmm_src (store 32-bit float)
     void movss_mr(Reg base, int32_t disp, Xmm src) {

@@ -172,6 +172,7 @@ public:
     int32_t programFrameBase = -32;
 
     std::optional<uint32_t> randomState;
+    std::optional<uint32_t> avxAvailable;
     size_t randomIntEntry = 0;
     size_t randomRealEntry = 0;
     size_t randomSecureEntry = 0;
@@ -6574,6 +6575,42 @@ public:
         return args;
     }
 
+    void emitRequireCAttachAvx() {
+        using namespace x86;
+        if (!avxAvailable) avxAvailable = pe.addDataSlot(8);
+        const auto ready = enc.createLabel();
+        const auto unavailable = enc.createLabel();
+        enc.lea_rip_rdata(R10, *avxAvailable);
+        enc.mov_rm(RAX, R10, 0);
+        enc.test_rr(RAX, RAX);
+        enc.jne(ready);
+        enc.push(RBX);
+        enc.mov_ri64(RAX, 1);
+        enc.cpuid();
+        enc.pop(RBX);
+        constexpr int avxAndOsxsave = (1 << 28) | (1 << 27);
+        enc.and_ri(RCX, avxAndOsxsave);
+        enc.cmp_ri32(RCX, avxAndOsxsave);
+        enc.jne(unavailable);
+        enc.xor_r32(RCX, RCX);
+        enc.xgetbv();
+        constexpr int sseAndAvxState = (1 << 1) | (1 << 2);
+        enc.and_ri(RAX, sseAndAvxState);
+        enc.cmp_ri32(RAX, sseAndAvxState);
+        enc.jne(unavailable);
+        enc.mov_ri64(RAX, 1);
+        enc.mov_mr(R10, 0, RAX);
+        enc.jmp(ready);
+
+        enc.bindLabel(unavailable);
+        enc.lea_rip_rdata(RDX, pe.addStringLiteralOffset(
+            "[Thava Native] This __vectorcall call requires AVX support from the CPU and operating system."));
+        emitCallPrintf(offFmtStrNL, RDX, true);
+        enc.mov_ri64(RCX, 1);
+        enc.call_iat_func("exit");
+        enc.bindLabel(ready);
+    }
+
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
         using namespace x86;
         const auto saved = currentFrameOffset;
@@ -6581,6 +6618,11 @@ public:
         std::vector<ArgumentSlot> slots;
         const auto fp = [](ThavaType t) { return t == ThavaType::FLOAT || t == ThavaType::DOUBLE; };
         const auto& result = info.result;
+        const bool usesAvx = result.vectorBytes == 32 ||
+            std::any_of(info.params.begin(), info.params.end(), [](const CAttachType& param) {
+                return param.vectorBytes == 32;
+            });
+        if (usesAvx) emitRequireCAttachAvx();
         const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
         const bool indirectResult = resultSize && !result.vectorCount && !cRecordInRegister(resultSize);
         int32_t resultSlot = 0;
@@ -6616,8 +6658,11 @@ public:
             if (bytes && !directRecord && cRecordInRegister(bytes))
                 readCWord(RAX, RAX, 0, bytes);
             if (bytes && !cRecordInRegister(bytes)) {
-                const auto area = allocateCRecordTemp(bytes, call.span);
-                enc.lea_rm_rbp(R11, area);
+                const bool align32 = param.vectorBytes == 32;
+                // RBP and the temporary are 16-byte aligned. Leave room to round up to 32.
+                const auto area = allocateCRecordTemp(bytes + (align32 ? 16 : 0), call.span);
+                enc.lea_rm_rbp(R11, area + (align32 ? 16 : 0));
+                if (align32) enc.and_ri(R11, -32);
                 copyCRecord(bytes);
             }
             const auto slot = allocateFrameSlot();
@@ -6646,8 +6691,9 @@ public:
         for (size_t i = 0; i < slots.size(); ++i) {
             if (i < vectorArgs.size() && !vectorArgs[i].empty()) {
                 enc.mov_rm_rbp(RAX, slots[i].offset);
+                const int width = info.params[i].vectorBytes;
                 for (size_t lane = 0; lane < vectorArgs[i].size(); ++lane)
-                    enc.movups_rm(vectorArgs[i][lane], RAX, static_cast<int32_t>(lane * 16));
+                    enc.movups_rm(vectorArgs[i][lane], RAX, static_cast<int32_t>(lane * width), width == 32);
             } else if (slots[i].floating && i < simdLimit) {
                 enc.movsd_rm_rbp(simd[i], slots[i].offset);
                 // Ordinary C variadic calls also pass floating register arguments in GP registers.
@@ -6667,7 +6713,8 @@ public:
         if (result.vectorCount) {
             enc.mov_rm_rbp(RAX, resultSlot);
             for (unsigned lane = 0; lane < result.vectorCount; ++lane)
-                enc.movups_mr(RAX, static_cast<int32_t>(lane * 16), static_cast<Xmm>(lane));
+                enc.movups_mr(RAX, static_cast<int32_t>(lane) * result.vectorBytes,
+                              static_cast<Xmm>(lane), result.vectorBytes == 32);
         } else if (resultSize && !indirectResult && materialize) {
             const auto slot = allocateFrameSlot();
             enc.mov_mr_rbp(slot, RAX);
@@ -6677,6 +6724,7 @@ public:
             writeCWord(RAX, 0, R10, resultSize);
             currentFrameOffset = saved;
         }
+        if (usesAvx) enc.vzeroupper();
         if (result.bits > 0 && result.bits < 64) {
             const auto shift = static_cast<uint8_t>(64 - result.bits);
             enc.shl_ri(RAX, shift);
