@@ -1025,8 +1025,22 @@ when the call is reached. The ABI uses AVX instructions for register transfers.
 The DLL determines any additional instruction set requirements for its code.
 SIMD arithmetic is handled by the imported functions.
 
-Variadic callbacks, multidimensional array fields, and flexible array members remain unsupported. With `--skip-unsupported`, the converter
-reports the function name, reason, and declaration location when available.
+Windows x64 metadata version 12 adds fixed multidimensional array fields
+and C callbacks that take or return named structs and unions by value.
+
+Index a multidimensional array with one zero-based index for each dimension,
+for example `grid.cells[row][column].value`. Thava checks each dimension
+against its own bounds. Fixed array fields are read-only in Thava, and the
+DLL can fill or update the fields through a mutable record pointer.
+
+Declare a callback's record parameters and return value with the matching
+imported type name. Thava copies by-value inputs into its own records.
+Changes inside a callback therefore apply to its copy. Returning a record
+passes its bytes back according to the Windows x64 C ABI.
+
+With `--skip-unsupported`, the converter reports the function name, reason,
+and declaration location when available. Flexible array members, variadic
+callbacks and `__vectorcall` callbacks are outside this support.
 
 For Raylib, call `ray.GetMousePosition()` to receive a `<Vector2>`, use
 `Vector2(3, 4)` to construct one, and pass the value to `math.Vector2Length()`.

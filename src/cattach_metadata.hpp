@@ -77,7 +77,7 @@ inline void addCAttachRecord(StructInfo layout, SourceSpan span) {
     const auto sameField = [](const StructFieldInfo& a, const StructFieldInfo& b) {
         return a.name == b.name && a.type == b.type && a.customType == b.customType && a.offset == b.offset &&
                a.cBytes == b.cBytes && a.cSigned == b.cSigned && a.arrayCount == b.arrayCount &&
-               a.bitWidth == b.bitWidth && a.bitOffset == b.bitOffset;
+               a.bitWidth == b.bitWidth && a.bitOffset == b.bitOffset && a.arrayShape == b.arrayShape;
     };
     if (previous.totalSize != layout.totalSize || previous.cAlignment != layout.cAlignment ||
         previous.cUnion != layout.cUnion ||
@@ -133,7 +133,7 @@ inline CAttachType parseCAttachType(const std::string& name, bool result, Source
 }
 
 inline CAttachType parseCAttachParameter(const std::string& name, SourceSpan span, bool colors,
-                                             const std::set<std::string>& records, bool foreignReferences) {
+                                             const std::set<std::string>& records, bool foreignReferences, bool recordCallbacks) {
     if (foreignReferences && (name.rfind("ref:", 0) == 0 || name.rfind("cref:", 0) == 0)) {
         const bool readOnly = name.front() == 'c';
         const auto record = name.substr(readOnly ? 5 : 4);
@@ -148,10 +148,13 @@ inline CAttachType parseCAttachParameter(const std::string& name, SourceSpan spa
         size_t start = 3;
         for (;;) {
             const auto end = name.find(',', start);
-            const auto scalar = parseCAttachType(name.substr(start, end - start), type.callback.empty(), span, false);
-            if (scalar.type == ThavaType::STRING || type.callback.size() == 33)
+            const auto part = parseCAttachType(name.substr(start, end - start), type.callback.empty(), span,
+                                              false, recordCallbacks ? &records : nullptr);
+            if (part.type == ThavaType::STRING || type.callback.size() > cAttachMaxCallArgs ||
+                (!part.recordName.empty() && (cAttachVectorBytes(part.recordName) ||
+                                             g_cRecordLayouts.at(part.recordName).cAlignment > 16)))
                 diag::fail("Unsupported C callback signature in metadata.", span);
-            type.callback.push_back(scalar);
+            type.callback.push_back(part);
             if (end == std::string::npos) break;
             start = end + 1;
         }
@@ -205,7 +208,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool wideVectors = line == "thava-c-abi 11";
+    const bool extendedRecords = line == "thava-c-abi 12";
+    const bool wideVectors = extendedRecords || line == "thava-c-abi 11";
     const bool vectors = wideVectors || line == "thava-c-abi 10";
     const bool vectorcallSignatures = vectors || line == "thava-c-abi 9";
     const bool dataExports = vectorcallSignatures || line == "thava-c-abi 8";
@@ -215,7 +219,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 11.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 12.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -254,18 +258,31 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 if (!(record >> typeName >> offset) || !cAttachIdentifier(field) ||
                     !layout.fieldIndex.emplace(field, layout.fields.size()).second)
                     error("invalid field in C record " + layout.name + ".");
-                const bool array = extended && typeName.rfind("array:", 0) == 0;
+                const bool shaped = extendedRecords && typeName.rfind("arrayN:", 0) == 0;
+                const bool array = shaped || (extended && typeName.rfind("array:", 0) == 0);
                 const bool bits = extended && typeName.rfind("bits:", 0) == 0;
                 int extent = 1;
+                std::vector<int> shape;
                 if (array || bits) {
-                    const auto prefix = array ? 6u : 5u;
+                    const auto prefix = shaped ? 7u : array ? 6u : 5u;
                     const auto separator = typeName.rfind(':');
-                    if (separator < prefix) error("invalid C record field extent.");
-                    const auto* end = typeName.data() + typeName.size();
-                    const auto parsed = std::from_chars(typeName.data() + separator + 1, end, extent);
-                    if (parsed.ec != std::errc{} || parsed.ptr != end || extent <= 0 ||
-                        extent > cAttachMaxArrayElements)
+                    if (separator == std::string::npos || separator < prefix)
                         error("invalid C record field extent.");
+                    size_t begin = separator + 1;
+                    for (;;) {
+                        const auto next = shaped ? typeName.find('x', begin) : std::string::npos;
+                        const auto* end = typeName.data() + (next == std::string::npos ? typeName.size() : next);
+                        int axis = 0;
+                        const auto parsed = std::from_chars(typeName.data() + begin, end, axis);
+                        if (parsed.ec != std::errc{} || parsed.ptr != end || axis <= 0 ||
+                            axis > cAttachMaxArrayElements / extent)
+                            error("invalid C record field extent.");
+                        extent *= axis;
+                        if (shaped) shape.push_back(axis);
+                        if (next == std::string::npos) break;
+                        begin = next + 1;
+                    }
+                    if (shaped && shape.size() < 2) error("invalid multidimensional C array shape.");
                     typeName = typeName.substr(prefix, separator - prefix);
                 }
                 auto dependencies = &declaredRecords;
@@ -285,7 +302,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                     error("invalid field offset in C record " + layout.name + ".");
                 layout.fields.push_back({field, fieldType.type, fieldType.unsigned64 ? "uint64" : fieldType.recordName,
                                          firstBit / 8, bytes,
-                                         fieldType.signedInteger, array ? extent : 0, bits ? extent : 0, firstBit % 8});
+                                         fieldType.signedInteger, array ? extent : 0, bits ? extent : 0, firstBit % 8, std::move(shape)});
                 endBit = lastBit;
             }
             if (layout.fields.empty()) error("empty C record " + layout.name + ".");
@@ -345,7 +362,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             if (signature.params.size() == cAttachMaxCallArgs)
                 error("at most " + std::to_string(cAttachMaxCallArgs) + " parameters are supported.");
             signature.params.push_back(vectorcall ? parseCAttachVectorcallType(param, false, input.span, declaredRecords, vectors, wideVectors) :
-                parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences));
+                parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences, extendedRecords));
         }
         const auto key = cAttachImportKey(input.path, name);
         if (cAttachImportExists(key)) error("duplicate C function " + name + ".");

@@ -1,0 +1,10 @@
+thava-c-abi 12
+target win-x64
+library abi12_fixture.dll
+record AbiCell 4 2 value i16 0 flags u16 2
+record AbiGrid 88 8 ids arrayN:u16:2x3x2 0 cells arrayN:record:AbiCell:2x3 24 wide arrayN:u64:2x2 48 marker i32 80
+union AbiOverlay 8 8 matrix arrayN:u16:2x2 0 word u64 0
+fn abi_fill_grid abi_fill_grid void ref:AbiGrid
+fn abi_run_cell abi_run_cell record:AbiCell cb:record:AbiCell,record:AbiCell,i32
+fn abi_run_grid abi_run_grid record:AbiGrid cb:record:AbiGrid,i32,f64,record:AbiCell,record:AbiGrid,f32,i32 cref:AbiGrid
+fn abi_run_overlay abi_run_overlay record:AbiOverlay cb:record:AbiOverlay,record:AbiOverlay

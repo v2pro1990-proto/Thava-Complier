@@ -214,6 +214,10 @@ struct StructFieldInfo {
     int arrayCount = 0;
     int bitWidth = 0;
     int bitOffset = 0;
+    std::vector<int> arrayShape{};
+
+    size_t arrayRank() const { return arrayShape.empty() ? 1 : arrayShape.size(); }
+    int arrayExtent(size_t axis) const { return arrayShape.empty() ? arrayCount : arrayShape[axis]; }
 };
 
 struct StructInfo {
@@ -318,6 +322,7 @@ using UnionTypes = std::set<ThavaType>;
 static std::map<std::string, UnionTypes> g_unionReturns;
 
 inline std::map<std::string, ThavaType> g_funcReturnTypes;
+inline std::map<std::string, std::string> g_funcReturnCustomTypes;
 // Declared integer width of each function's return type: "" = <int> (32-bit),
 // "int64" = <int64>, "int16" = <int16>. Used by the native backends to narrow
 // returned integer values to the declared width.
@@ -2991,6 +2996,8 @@ public:
 };
 
 // AST node for list/tuple indexing, supports negative indices (a[-1] = last element)
+class MemberAccessNode;
+
 class IndexNode : public ASTNode {
 public:
     ASTPtr base;
@@ -2999,6 +3006,7 @@ public:
     bool bytesIndex = false;
     ThavaType singletonType = ThavaType::UNKNOWN;
     const StructFieldInfo* cArrayField = nullptr;
+    const MemberAccessNode* cArrayAccess(std::vector<const IndexNode*>& indices) const;
     const StructFieldInfo* resolveCArrayField(const std::shared_ptr<Environment>& env,
                                               const std::string& currentClassName = "",
                                               const std::string& currentBaseClassName = "") const;
@@ -4561,9 +4569,16 @@ inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environme
     }
     if (auto structure = dynamic_cast<StructInstantiateNode*>(target)) return structure->structName;
     if (auto call = dynamic_cast<CCallNode*>(target)) return call->recordResult();
+    if (auto branch = dynamic_cast<ConditionalExprNode*>(target)) {
+        const auto left = resolveTargetClass(branch->trueExpr.get(), env, currentClassName, currentBaseClassName);
+        const auto right = resolveTargetClass(branch->falseExpr.get(), env, currentClassName, currentBaseClassName);
+        return left == right ? left : "";
+    }
     if (auto call = dynamic_cast<CallNode*>(target); call && call->returnType == ThavaType::CUSTOM) {
         const auto imported = g_dlFunctions.find(call->name);
         if (imported != g_dlFunctions.end()) return imported->second.returnWidth;
+        const auto defined = g_funcReturnCustomTypes.find(call->name);
+        if (defined != g_funcReturnCustomTypes.end()) return defined->second;
     }
     if (auto* index = dynamic_cast<IndexNode*>(target)) {
         if (const auto* field = index->resolveCArrayField(env, currentClassName, currentBaseClassName);
@@ -4625,10 +4640,21 @@ inline const StructFieldInfo* cRecordField(const std::string& type, const std::s
     return index == layout->second.fieldIndex.end() ? nullptr : &layout->second.fields[index->second];
 }
 
+const MemberAccessNode* IndexNode::cArrayAccess(std::vector<const IndexNode*>& indices) const {
+    const ASTNode* root = this;
+    while (const auto* index = dynamic_cast<const IndexNode*>(root)) {
+        indices.push_back(index);
+        root = index->base.get();
+    }
+    std::reverse(indices.begin(), indices.end());
+    return dynamic_cast<const MemberAccessNode*>(root);
+}
+
 const StructFieldInfo* IndexNode::resolveCArrayField(const std::shared_ptr<Environment>& env,
                                                      const std::string& currentClassName,
                                                      const std::string& currentBaseClassName) const {
-    const auto* member = dynamic_cast<const MemberAccessNode*>(base.get());
+    std::vector<const IndexNode*> indices;
+    const auto* member = cArrayAccess(indices);
     if (!member) return nullptr;
     const auto owner = resolveTargetClass(member->target.get(), env, currentClassName, currentBaseClassName);
     const auto* field = cRecordField(owner, member->memberName);
@@ -4908,11 +4934,16 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     }
     else if (auto idx = dynamic_cast<IndexNode*>(expr)) {
         if (const auto* field = idx->resolveCArrayField(env, currentClassName, currentBaseClassName)) {
-            const auto* member = static_cast<const MemberAccessNode*>(idx->base.get());
+            std::vector<const IndexNode*> indices;
+            const auto* member = idx->cArrayAccess(indices);
+            if (indices.size() != field->arrayRank())
+                diag::fail("C array field requires " + std::to_string(field->arrayRank()) + " indices.", idx->span);
             checkExpr(member->target.get(), env, currentClassName, currentBaseClassName);
-            checkExpr(idx->indexExpr.get(), env, currentClassName, currentBaseClassName);
-            if (idx->indexExpr->getType(env) != ThavaType::INT)
-                diag::fail("C array index must be an integer.", idx->indexExpr->span);
+            for (const auto* axis : indices) {
+                checkExpr(axis->indexExpr.get(), env, currentClassName, currentBaseClassName);
+                if (axis->indexExpr->getType(env) != ThavaType::INT)
+                    diag::fail("C array index must be an integer.", axis->indexExpr->span);
+            }
             idx->cArrayField = field;
             idx->getType(env);
             return;
@@ -7178,6 +7209,7 @@ class Parser {
         }
         g_funcReturnTypes[name] = returnType;
         if (returnType == ThavaType::INT) g_funcReturnWidths[name] = customReturnType;
+        if (returnType == ThavaType::CUSTOM) g_funcReturnCustomTypes[name] = customReturnType;
         g_funcParamTypes[name] = pTypes;
         g_funcMinArgs[name] = minArgs;
         g_funcDefaultArgTokens[name] = defaultArgTokens;
@@ -7286,6 +7318,7 @@ class Parser {
 
         g_funcReturnTypes[name] = returnType;
         if (returnType == ThavaType::INT) g_funcReturnWidths[name] = customReturnType;
+        if (returnType == ThavaType::CUSTOM) g_funcReturnCustomTypes[name] = customReturnType;
         g_funcParamTypes[name] = pTypes;
         g_funcMinArgs[name] = minArgs;
         g_funcDefaultArgTokens[name] = defaultArgTokens;
@@ -7476,26 +7509,26 @@ static void noteMethodListParamElemType(const std::string& key, size_t idx, Thav
     slot[idx] = mergeListElemType(slot[idx], et);
 }
 
-static bool unionReturnTerminates(const ASTNode* node);
+static bool returnTerminates(const ASTNode* node);
 
-static bool unionReturnTerminates(const std::vector<ASTPtr>& body) {
+static bool returnTerminates(const std::vector<ASTPtr>& body) {
     for (const auto& statement : body)
-        if (unionReturnTerminates(statement.get())) return true;
+        if (returnTerminates(statement.get())) return true;
     return false;
 }
 
-static bool unionReturnTerminates(const ASTNode* node) {
+static bool returnTerminates(const ASTNode* node) {
     if (dynamic_cast<const ReturnNode*>(node) || dynamic_cast<const ThrowNode*>(node) ||
         dynamic_cast<const ExitNode*>(node)) return true;
     if (auto* branch = dynamic_cast<const IfNode*>(node))
-        return unionReturnTerminates(branch->thenBranch.get()) &&
-               unionReturnTerminates(branch->elseBranch.get());
+        return returnTerminates(branch->thenBranch.get()) &&
+               returnTerminates(branch->elseBranch.get());
     if (auto* block = dynamic_cast<const BlockNode*>(node))
-        return unionReturnTerminates(block->statements);
+        return returnTerminates(block->statements);
     if (auto* handler = dynamic_cast<const TryExceptNode*>(node)) {
-        if (!unionReturnTerminates(handler->tryBody)) return false;
+        if (!returnTerminates(handler->tryBody)) return false;
         for (const auto& clause : handler->exceptClauses)
-            if (!unionReturnTerminates(clause.body)) return false;
+            if (!returnTerminates(clause.body)) return false;
         return true;
     }
     return false;
@@ -7745,8 +7778,11 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         checkTypes(whileNode->body.get(), env, currentFuncRetType, currentFuncName, currentClassName, currentBaseClassName);
     }
     else if (auto funcDecl = dynamic_cast<FunctionDeclNode*>(node)) {
-        if (g_unionReturns.count(funcDecl->name) && !unionReturnTerminates(funcDecl->body))
+        if (g_unionReturns.count(funcDecl->name) && !returnTerminates(funcDecl->body))
             diag::fail("Every reachable end of a union-returning function needs a return value.", node->span);
+        if (funcDecl->returnType == ThavaType::CUSTOM && g_cRecordLayouts.count(funcDecl->customReturnType) &&
+            !returnTerminates(funcDecl->body))
+            diag::fail("Every reachable end of a C record-returning function needs a return value.", node->span);
         // A function sees its own parameters/locals plus the program's globals.
         auto funcEnv = std::make_shared<Environment>(g_programEnv);
         funcEnv->functionName = funcDecl->name;
@@ -7800,6 +7836,12 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         if (ret->expr) {
             if (currentFuncRetType == ThavaType::DECIMAL) coerceDecimal(ret->expr, env);
             ThavaType retType = checkValueContext(ret->expr, currentFuncRetType, env);
+            if (currentClassName.empty() && currentFuncRetType == ThavaType::CUSTOM) {
+                const auto declared = g_funcReturnCustomTypes.find(currentFuncName);
+                if (declared != g_funcReturnCustomTypes.end() && g_cRecordLayouts.count(declared->second) &&
+                    resolveTargetClass(ret->expr.get(), env, "", "") != declared->second)
+                    diag::fail("Expected C record <" + declared->second + "> as the return value.", ret->expr->span);
+            }
             if (currentFuncRetType == ThavaType::VOID) {
                 std::cerr << "[Static Type Error]: Function '" << currentFuncName
                           << "' is a void function and cannot return a value!\n";
@@ -8385,6 +8427,7 @@ int main(int argc, char* argv[]) {
     g_enums.clear();
     g_structs.clear();
     g_funcReturnTypes.clear();
+    g_funcReturnCustomTypes.clear();
     g_funcParamTypes.clear();
     g_funcMinArgs.clear();
     g_funcDefaultArgTokens.clear();

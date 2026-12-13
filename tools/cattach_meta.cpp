@@ -136,13 +136,21 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts) 
                 (encoding[0] != 'i' && encoding[0] != 'u' && encoding != "bool")) return CXChildVisit_Break;
             encoding = "bits:" + encoding + ":" + std::to_string(width);
         } else if (type.kind == CXType_ConstantArray) {
-            const auto count = clang_getArraySize(type);
-            if (count <= 0 || count > cAttachMaxArrayElements) return CXChildVisit_Break;
-            const auto elementType = clang_getArrayElementType(type);
+            auto elementType = type;
+            int elements = 1;
+            std::string shape;
+            while (elementType.kind == CXType_ConstantArray) {
+                const auto count = clang_getArraySize(elementType);
+                if (count <= 0 || count > cAttachMaxArrayElements / elements) return CXChildVisit_Break;
+                elements *= static_cast<int>(count);
+                if (!shape.empty()) shape += 'x';
+                shape += std::to_string(count);
+                elementType = clang_getArrayElementType(elementType);
+            }
             auto element = abiType(elementType, true);
             if (element.empty()) element = abiRecord(elementType, result.layouts);
             if (element.empty()) return CXChildVisit_Break;
-            encoding = "array:" + element + ":" + std::to_string(count);
+            encoding = (shape.find('x') == std::string::npos ? "array:" : "arrayN:") + element + ":" + shape;
         } else if (encoding.empty()) {
             encoding = abiRecord(type, result.layouts);
         }
@@ -244,19 +252,21 @@ bool rgbaColor(CXType type) {
     return !invalid && fields == 4;
 }
 
-// Callback pointers are passed directly, with plain scalar C ABI parameters.
-std::string callbackType(CXType type) {
+std::string callbackType(CXType type, std::map<std::string, std::string>& layouts) {
     if (type.kind != CXType_FunctionProto || clang_isFunctionTypeVariadic(type)) return "";
     const auto convention = clang_getFunctionTypeCallingConv(type);
     if (convention != CXCallingConv_C && convention != CXCallingConv_Win64) return "";
     const int count = clang_getNumArgTypes(type);
-    if (count < 0 || count > 32) return "";
-    auto result = abiType(clang_getResultType(type), true);
+    if (count < 0 || count > cAttachMaxCallArgs) return "";
+    const auto classify = [&](CXType value) {
+        auto scalar = abiType(value, true); // Character pointers stay handles inside callbacks.
+        return scalar.empty() ? abiRecord(value, layouts) : scalar;
+    };
+    const auto result = classify(clang_getResultType(type));
     if (result.empty()) return "";
     std::string encoding = "cb:" + result;
     for (int i = 0; i < count; ++i) {
-        // Treat character pointers as handles inside a callback, too.
-        auto param = abiType(clang_getArgType(type, i), true);
+        const auto param = classify(clang_getArgType(type, i));
         if (param.empty() || param == "void") return "";
         encoding += "," + param;
     }
@@ -267,7 +277,7 @@ std::string win64ParameterType(CXType type, std::map<std::string, std::string>& 
     type = clang_getCanonicalType(type);
     if (type.kind == CXType_Pointer) {
         const auto pointee = clang_getCanonicalType(clang_getPointeeType(type));
-        if (pointee.kind == CXType_FunctionProto) return callbackType(pointee);
+        if (pointee.kind == CXType_FunctionProto) return callbackType(pointee, layouts);
         if (pointee.kind == CXType_Record && !clang_isVolatileQualifiedType(pointee)) {
             auto candidateLayouts = layouts;
             const auto record = abiRecord(pointee, candidateLayouts);
@@ -744,7 +754,17 @@ void generate(int argc, char** argv) {
     const bool wideVectors = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& entry) {
         return cAttachVectorBytes(entry.first) == 32;
     });
-    const int version = wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool shapedArrays = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& entry) {
+        return entry.second.find(" arrayN:") != std::string::npos;
+    });
+    const bool recordCallbacks = std::any_of(result.functions.begin(), result.functions.end(), [](const auto& entry) {
+        std::istringstream signature(entry.second.record);
+        std::string token;
+        while (signature >> token)
+            if (token.rfind("cb:", 0) == 0 && token.find("record:", 3) != std::string::npos) return true;
+        return false;
+    });
+    const int version = shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
@@ -756,8 +776,8 @@ void generate(int argc, char** argv) {
         while (fields >> token)
             if (token.rfind("record:", 0) == 0) {
                 emit(emit, token.substr(7));
-            } else if (token.rfind("array:record:", 0) == 0) {
-                constexpr size_t prefix = sizeof("array:record:") - 1;
+            } else if (token.rfind("array:record:", 0) == 0 || token.rfind("arrayN:record:", 0) == 0) {
+                const size_t prefix = token.find("record:") + sizeof("record:") - 1;
                 emit(emit, token.substr(prefix, token.rfind(':') - prefix));
             }
         file << layout << '\n';

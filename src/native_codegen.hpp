@@ -4859,25 +4859,35 @@ public:
 
         if (auto idxNode = dynamic_cast<IndexNode*>(node)) {
             if (const auto* field = idxNode->cArrayField) {
-                const auto* member = static_cast<MemberAccessNode*>(idxNode->base.get());
+                using namespace x86;
+                std::vector<const IndexNode*> indices;
+                const auto* member = idxNode->cArrayAccess(indices);
                 const auto saved = currentFrameOffset;
                 emitExpr(member->target.get());
                 const auto slot = allocateFrameSlot();
-                enc.mov_mr_rbp(slot, x86::RAX);
-                emitExpr(idxNode->indexExpr.get(), ThavaType::INT);
-                auto bad = enc.createLabel();
-                auto inside = enc.createLabel();
-                enc.cmp_ri(x86::RAX, 0);
-                enc.jl(bad);
-                enc.cmp_ri(x86::RAX, field->arrayCount);
-                enc.jl(inside);
+                enc.mov_mr_rbp(slot, RAX);
+                const auto bad = enc.createLabel();
+                const auto inside = enc.createLabel();
+                int stride = field->cBytes * field->arrayCount;
+                for (size_t axis = 0; axis < indices.size(); ++axis) {
+                    const int extent = field->arrayExtent(axis);
+                    stride /= extent;
+                    emitExpr(indices[axis]->indexExpr.get(), ThavaType::INT);
+                    enc.cmp_ri(RAX, 0);
+                    enc.jl(bad);
+                    enc.cmp_ri(RAX, extent);
+                    enc.jge(bad);
+                    enc.mov_ri64(R10, stride);
+                    enc.imul_rr(RAX, R10);
+                    enc.mov_rm_rbp(R10, slot);
+                    enc.add_rr(RAX, R10);
+                    enc.mov_mr_rbp(slot, RAX);
+                }
+                enc.jmp(inside);
                 enc.bindLabel(bad);
                 emitThrowCall(nullptr, nullptr, "C array index out of bounds.");
                 enc.bindLabel(inside);
-                enc.mov_ri64(x86::R10, field->cBytes);
-                enc.imul_rr(x86::RAX, x86::R10);
-                enc.mov_rm_rbp(x86::R10, slot);
-                enc.add_rr(x86::RAX, x86::R10);
+                enc.mov_rm_rbp(RAX, slot);
                 currentFrameOffset = saved;
                 return readCField(*field);
             }
@@ -6463,6 +6473,7 @@ public:
 
     static bool cCallbackTypeMatches(const CAttachType& type, ThavaType actual, const std::string& width) {
         if (type.type != actual) return false;
+        if (actual == ThavaType::CUSTOM) return type.recordName == width;
         if (actual != ThavaType::INT) return true;
         if (type.unsigned64 || (!type.signedInteger && type.bits < 64))
             return unsignedWidth(width) == static_cast<unsigned>(type.bits);
@@ -6491,7 +6502,7 @@ public:
         std::string abiKey;
         for (const auto& type : signature) {
             abiKey += std::to_string(static_cast<int>(type.type)) + ":" + std::to_string(type.bits) +
-                      (type.signedInteger ? "s;" : type.unsigned64 ? "u;" : ";");
+                      (type.signedInteger ? "s:" : type.unsigned64 ? "u:" : ":") + type.recordName + ";";
         }
         const auto key = std::make_pair(decl.name, abiKey);
         if (const auto found = cAttachCallbackLabels.find(key); found != cAttachCallbackLabels.end()) {
@@ -6510,22 +6521,67 @@ public:
         enc.mov_rr(RBP, RSP);
         constexpr Reg saved[] = {RBX, RSI, RDI, R12, R13, R14, R15};
         for (auto reg : saved) enc.push(reg);
-        const int frame = static_cast<int>((std::max<size_t>(4, count) * 8 + 15) & ~size_t(15)) + 8;
+        const auto& result = signature.front();
+        const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
+        const bool indirectResult = resultSize && !cRecordInRegister(resultSize);
+        const int outgoingBytes = static_cast<int>(std::max<size_t>(4, count) * 8);
+        const int stagedBytes = static_cast<int>((count + 1) * 8);
+        const int frame = ((outgoingBytes + stagedBytes + 15) & ~15) + 8;
         enc.sub_ri32(RSP, frame);
+        constexpr int savedBytes = static_cast<int>(sizeof(saved) / sizeof(*saved) * 8);
+        constexpr int resultSlot = -savedBytes - 8;
+        const auto paramSlot = [](size_t index) { return resultSlot - 8 - static_cast<int32_t>(index * 8); };
+        if (indirectResult) enc.mov_mr_rbp(resultSlot, RCX);
 
         constexpr Reg gp[] = {RCX, RDX, R8, R9};
         constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3};
+        // Capture the incoming ABI slots before malloc or memmove can clobber them.
         for (size_t i = 0; i < count; ++i) {
             const auto& param = signature[i + 1];
-            if (i < 4 && param.type == ThavaType::FLOAT) {
-                enc.cvtss2sd(simd[i], simd[i]);  // Thava uses doubles internally.
-            } else if (i >= 4 && param.type == ThavaType::FLOAT) {
-                enc.movss_rm(XMM4, RBP, static_cast<int32_t>(16 + i * 8));
-                enc.cvtss2sd(XMM4, XMM4);
-                enc.movsd_mr_rsp(static_cast<int32_t>(i * 8), XMM4);
+            const size_t incoming = i + (indirectResult ? 1 : 0);
+            const auto slot = paramSlot(i);
+            if (incoming >= 4) {
+                enc.mov_rm_rbp(RAX, static_cast<int32_t>(16 + incoming * 8));
+                enc.mov_mr_rbp(slot, RAX);
+            } else if (param.type == ThavaType::FLOAT || param.type == ThavaType::DOUBLE) {
+                enc.movsd_mr_rbp(slot, simd[incoming]);
+            } else {
+                enc.mov_mr_rbp(slot, gp[incoming]);
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto& param = signature[i + 1];
+            if (param.recordName.empty()) continue;
+            const auto slot = paramSlot(i);
+            const int bytes = g_cRecordLayouts.at(param.recordName).totalSize;
+            // Thava records are heap values and may escape the callback.
+            enc.mov_ri64(RCX, bytes);
+            enc.call_iat_func("malloc");
+            enc.mov_rr(R11, RAX);
+            enc.mov_rm_rbp(RAX, slot);
+            if (cRecordInRegister(bytes)) {
+                writeCWord(R11, 0, RAX, bytes);
+                enc.mov_rr(RAX, R11);
+            } else {
+                copyCRecord(bytes);
+            }
+            enc.mov_mr_rbp(slot, RAX);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto& param = signature[i + 1];
+            const auto slot = paramSlot(i);
+            if (param.type == ThavaType::FLOAT || param.type == ThavaType::DOUBLE) {
+                const auto reg = i < 4 ? simd[i] : XMM4;
+                if (param.type == ThavaType::FLOAT) {
+                    enc.movss_rm(reg, RBP, slot);
+                    enc.cvtss2sd(reg, reg);
+                } else {
+                    enc.movsd_rm_rbp(reg, slot);
+                }
+                if (i >= 4) enc.movsd_mr_rsp(static_cast<int32_t>(i * 8), reg);
             } else {
                 const auto reg = i < 4 ? gp[i] : R10;
-                if (i >= 4) enc.mov_rm_rbp(reg, static_cast<int32_t>(16 + i * 8));
+                enc.mov_rm_rbp(reg, slot);
                 if (param.bits > 0 && param.bits < 64) {
                     const auto shift = static_cast<uint8_t>(64 - param.bits);
                     enc.shl_ri(reg, shift);
@@ -6539,7 +6595,14 @@ public:
         // An exception may be caught inside the callback. It cannot unwind C frames.
         enc.xor_r32(R15, R15);
         enc.call_label(fn->second.labelId);
-        if (signature.front().type == ThavaType::FLOAT) enc.cvtsd2ss(XMM0, XMM0);
+        if (indirectResult) {
+            enc.mov_rm_rbp(R11, resultSlot);
+            copyCRecord(resultSize);
+        } else if (resultSize) {
+            readCWord(RAX, RAX, 0, resultSize);
+        } else if (result.type == ThavaType::FLOAT) {
+            enc.cvtsd2ss(XMM0, XMM0);
+        }
         enc.add_ri32(RSP, frame);
         for (size_t i = sizeof(saved) / sizeof(*saved); i > 0; --i) enc.pop(saved[i - 1]);
         enc.pop(RBP);
