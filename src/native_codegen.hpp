@@ -6530,7 +6530,7 @@ public:
         enc.sub_ri32(RSP, frame);
         constexpr int savedBytes = static_cast<int>(sizeof(saved) / sizeof(*saved) * 8);
         constexpr int resultSlot = -savedBytes - 8;
-        const auto paramSlot = [](size_t index) { return resultSlot - 8 - static_cast<int32_t>(index * 8); };
+        const auto paramSlot = [first = resultSlot - 8](size_t index) { return first - static_cast<int32_t>(index * 8); };
         if (indirectResult) enc.mov_mr_rbp(resultSlot, RCX);
 
         constexpr Reg gp[] = {RCX, RDX, R8, R9};
