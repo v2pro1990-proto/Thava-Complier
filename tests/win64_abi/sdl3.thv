@@ -1,0 +1,36 @@
+@cattach "sdl3.thdmeta" as "sdl"
+
+func on_property(<int64> userdata, <uint32> props, <int64> name) {
+    if name != 0 {
+        clib.poke32(userdata, 0, clib.peek32(userdata, 0) + 1)
+    }
+}
+
+<SDL_Rect> a = SDL_Rect(2, 3, 7, 9)
+<SDL_Rect> b = SDL_Rect(5, 7, 9, 8)
+<SDL_Rect> integer = SDL_Rect()
+<SDL_FRect> fa = SDL_FRect(0.5, 1.25, 4.0, 5.5)
+<SDL_FRect> fb = SDL_FRect(2.25, 5.25, 5.0, 4.0)
+<SDL_FRect> real = SDL_FRect()
+if sdl.SDL_GetRectIntersection(a, b, integer) == false { exit(1) }
+if sdl.SDL_GetRectIntersectionFloat(fa, fb, real) == false { exit(1) }
+cons.out("version @{sdl.SDL_GetVersion()}")
+cons.out("rect @{integer.x} @{integer.y} @{integer.w} @{integer.h}")
+cons.out("frect @{real.x} @{real.y} @{real.w} @{real.h}")
+<fl> sine = sdl.SDL_sinf(0.5)
+<int> sine_ok = 0
+if sine > 0.47 {
+    if sine < 0.49 { sine_ok = 1 }
+}
+cons.out("sinf @{sine_ok}")
+
+<uint32> props = sdl.SDL_CreateProperties()
+if props == 0 { exit(1) }
+if sdl.SDL_SetNumberProperty(props, "first", 4294967310) == false { exit(1) }
+if sdl.SDL_SetNumberProperty(props, "second", -7) == false { exit(1) }
+<int64> counter = clib.alloc(4)
+clib.poke32(counter, 0, 0)
+if sdl.SDL_EnumerateProperties(props, on_property, counter) == false { exit(1) }
+cons.out("properties @{sdl.SDL_GetNumberProperty(props, \"first\", -1)} @{sdl.SDL_GetNumberProperty(props, \"second\", -1)} @{clib.peek32(counter, 0)}")
+clib.free_mem(counter)
+sdl.SDL_DestroyProperties(props)

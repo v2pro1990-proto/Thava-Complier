@@ -50,58 +50,14 @@ jobs:
       - name: Verify triple-quoted strings on Windows x64
         run: python tests/triple_quoted_string_verify.py ./thavac.exe win-x64
 
-      - name: Verify Windows x64 C scalar ABI
-        shell: bash
-        run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -shared tests/cattach_fixture.cpp -o fixture.dll
-          python tests/cattach_verify.py ./thavac.exe tests/cattach_fixture.thdmeta ./fixture.dll win-x64
-
-      - name: Verify Win64 C struct ABI
-        shell: bash
-        run: |
-          gcc -std=c17 -Wall -Wextra -Werror -shared tests/cattach_record_fixture.c -o record_fixture.dll
-          python tests/cattach_record_verify.py ./thavac.exe tests/cattach_record_fixture.thdmeta ./record_fixture.dll
-          gcc -std=c17 -Wall -Wextra -Werror -shared tests/cattach_layout_fixture.c -o layout_fixture.dll
-          python tests/cattach_layout_verify.py ./thavac.exe tests/cattach_layout_fixture.thdmeta ./layout_fixture.dll
-
-      - name: Set up MSVC for Windows x64 __vectorcall
+      - name: Set up MSVC for the Windows x64 C ABI
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Verify C array layouts and record callbacks with MSVC
-        run: |
-          cl.exe /nologo /O2 /std:c17 /MT /W4 /WX /LD tests\cattach_abi12_fixture.c /Fe:abi12_fixture.dll
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cl.exe /nologo /O2 /std:c17 /MT /W4 /WX /DTHAVA_ABI12_REFERENCE tests\cattach_abi12_fixture.c abi12_fixture.lib /Fe:abi12-reference.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/cattach_abi12_verify.py ./thavac.exe tests/cattach_abi12_fixture.thdmeta ./abi12_fixture.dll ./abi12-reference.exe
-
-      - name: Verify flexible C array layouts and bounds with MSVC
-        run: |
-          cl.exe /nologo /O2 /std:c17 /MT /W4 /WX /LD tests\cattach_flex_fixture.c /Fe:flex_fixture.dll
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cl.exe /nologo /O2 /std:c17 /MT /W4 /WX /DTHAVA_FLEX_REFERENCE tests\cattach_flex_fixture.c flex_fixture.lib /Fe:flex-reference.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/cattach_flex_verify.py ./thavac.exe tests/cattach_flex_fixture.thdmeta ./flex_fixture.dll ./flex-reference.exe
-
-      - name: Verify Windows x64 __vectorcall with MSVC
-        run: |
-          cl.exe /nologo /O2 /std:c17 /MT /LD tests\cattach_vectorcall_fixture.c /Fe:vectorcall_fixture.dll
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cl.exe /nologo /O2 /std:c17 /MT /DTHAVA_VECTORCALL_REFERENCE tests\cattach_vectorcall_fixture.c vectorcall_fixture.lib /Fe:vectorcall-reference.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/cattach_vectorcall_verify.py ./thavac.exe tests/cattach_vectorcall_fixture.thdmeta ./vectorcall_fixture.dll ./vectorcall-reference.exe
-
-      - name: Verify Windows x64 AVX __vectorcall with MSVC
-        run: |
-          Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class AvxHost { [DllImport("kernel32")] public static extern bool IsProcessorFeaturePresent(uint feature); }'
-          if (-not [AvxHost]::IsProcessorFeaturePresent(39)) { throw 'The runner must expose AVX to Windows.' }
-          cl.exe /nologo /O2 /arch:AVX /std:c17 /MT /W4 /WX /LD tests\cattach_avx_fixture.c /Fe:avx_fixture.dll
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cl.exe /nologo /O2 /arch:AVX /std:c17 /MT /W4 /WX /DTHAVA_AVX_REFERENCE tests\cattach_avx_fixture.c avx_fixture.lib /Fe:avx-reference.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/cattach_avx_verify.py ./thavac.exe tests/cattach_avx_fixture.thdmeta ./avx_fixture.dll ./avx-reference.exe
+      - name: Verify Windows x64 ABI matrix
+        shell: bash
+        run: python tests/cattach_win64_matrix.py ./thavac.exe --require-avx
 
       - name: Set up MSVC for i686
         uses: ilammy/msvc-dev-cmd@v1

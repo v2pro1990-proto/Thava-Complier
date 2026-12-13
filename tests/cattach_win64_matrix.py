@@ -1,0 +1,197 @@
+"""Run the Windows x64 ABI fixtures and, optionally, audit installed DLLs."""
+import argparse
+import ctypes
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from cattach_verify import run
+
+
+TESTS = Path(__file__).resolve().parent
+REAL = TESTS / "win64_abi"
+MSVC = ["cl.exe", "/nologo", "/O2", "/std:c17", "/MT", "/W4", "/WX"]
+
+GCC_FIXTURES = [
+    ("g++", "c++17", "cattach_fixture.cpp", "fixture", "cattach_fixture", "cattach_verify.py", ["win-x64"]),
+    ("gcc", "c17", "cattach_record_fixture.c", "record_fixture", "cattach_record_fixture", "cattach_record_verify.py", []),
+    ("gcc", "c17", "cattach_layout_fixture.c", "layout_fixture", "cattach_layout_fixture", "cattach_layout_verify.py", []),
+]
+
+MSVC_FIXTURES = [
+    ("abi12", "abi12_fixture", "THAVA_ABI12_REFERENCE"),
+    ("flex", "flex_fixture", "THAVA_FLEX_REFERENCE"),
+    ("vectorcall", "vectorcall_fixture", "THAVA_VECTORCALL_REFERENCE"),
+    ("avx", "avx_fixture", "THAVA_AVX_REFERENCE"),
+]
+
+SDL_SIGNATURES = {
+    "SDL_GetVersion": "i32",
+    "SDL_GetRectIntersection": "bool cref:SDL_Rect cref:SDL_Rect ref:SDL_Rect",
+    "SDL_GetRectIntersectionFloat": "bool cref:SDL_FRect cref:SDL_FRect ref:SDL_FRect",
+    "SDL_sinf": "f32 f32",
+    "SDL_CreateProperties": "u32",
+    "SDL_SetNumberProperty": "bool u32 str i64",
+    "SDL_GetNumberProperty": "i64 u32 str i64",
+    "SDL_EnumerateProperties": "bool u32 cb:void,ptr,u32,ptr ptr",
+    "SDL_DestroyProperties": "void u32",
+}
+
+SDK_SIGNATURES = {
+    "GetACP": "u32",
+    "lstrlenA": "i32 str",
+    "GetCurrentProcessId": "u32",
+    "GetCurrentThreadId": "u32",
+    "GetSystemInfo": "void ref:_SYSTEM_INFO",
+    "SystemTimeToFileTime": "i32 cref:_SYSTEMTIME ref:_FILETIME",
+    "FileTimeToSystemTime": "i32 cref:_FILETIME ref:_SYSTEMTIME",
+    "CompareFileTime": "i32 cref:_FILETIME cref:_FILETIME",
+    "GetCurrentProcess": "ptr",
+    "GetProcessTimes": "i32 ptr ref:_FILETIME ref:_FILETIME ref:_FILETIME ref:_FILETIME",
+}
+
+
+def verify_fixtures(compiler, converter, require_avx, work):
+    kernel32 = ctypes.windll.kernel32
+    avx = bool(kernel32.IsProcessorFeaturePresent(39))  # PF_AVX_INSTRUCTIONS_AVAILABLE
+    if require_avx and not avx:
+        raise RuntimeError("The runner must expose AVX to Windows.")
+
+    for cc, standard, source, basename, metadata, verifier, extra in GCC_FIXTURES:
+        dll = work / f"{basename}.dll"
+        subprocess.run([cc, f"-std={standard}", "-Wall", "-Wextra", "-Werror", "-shared",
+                        TESTS / source, "-o", dll], cwd=work, check=True)
+        subprocess.run([sys.executable, TESTS / verifier, compiler, TESTS / f"{metadata}.thdmeta",
+                        dll, *extra], cwd=work, check=True)
+
+    for family, basename, reference_define in MSVC_FIXTURES:
+        stem = f"cattach_{family}_fixture"
+        dll = work / f"{basename}.dll"
+        source = TESTS / f"{stem}.c"
+        metadata = TESTS / f"{stem}.thdmeta"
+        flags = [*MSVC, "/arch:AVX"] if family == "avx" else MSVC
+        subprocess.run([*flags, "/LD", source, f"/Fe:{dll.name}"], cwd=work, check=True)
+        if converter:
+            generated = work / f"{stem}.thdmeta"
+            run([converter, "win-x64", TESTS / f"{stem}.h", dll, generated,
+                 "--all-exports", "--", "-x", "c", "-std=c17"], work)
+            if generated.read_text(encoding="utf-8") != metadata.read_text(encoding="utf-8"):
+                raise RuntimeError(f"{stem} generated metadata differs from the checked-in sidecar.")
+            metadata = generated
+
+        reference = work / f"{basename}-reference.exe"
+        args = [sys.executable, TESTS / f"cattach_{family}_verify.py", compiler, metadata, dll]
+        if family != "avx" or avx:
+            subprocess.run([*flags, f"/D{reference_define}", source, f"{basename}.lib",
+                            f"/Fe:{reference.name}"], cwd=work, check=True)
+            args.append(reference)
+        subprocess.run(args, cwd=work, check=True)
+
+
+def audit_dll(compiler, converter, name, header, dll, includes, link_lib, signatures, work, report):
+    local_dll = work / dll.name
+    if name == "sdl3":
+        shutil.copyfile(dll, local_dll)
+    metadata = work / f"{name}.thdmeta"
+    clang_args = [f"-I{path}" for path in includes]
+    conversion = run([converter, "win-x64", header, dll, metadata, "--all-exports", "--skip-unsupported",
+                      "--", "-x", "c", "-std=c17", *clang_args], work)
+    log = conversion.stdout + conversion.stderr
+    if report:
+        (report / f"{name}.log").write_text(log, encoding="utf-8")
+        shutil.copyfile(metadata, report / metadata.name)
+    counts = re.search(r"imported (\d+) function\(s\), skipped (\d+) unsupported function\(s\)", log)
+    if not counts:
+        raise RuntimeError(f"{name} converter did not report coverage.")
+    imported, skipped = map(int, counts.groups())
+    entries = {}
+    for line in metadata.read_text(encoding="utf-8").splitlines():
+        parts = line.split(maxsplit=3)
+        if parts and parts[0] in {"fn", "vcfn"}:
+            entries[parts[1]] = parts[3]
+    skip_prefix = "cattach-meta: skipped "
+    skipped_calls = [line[len(skip_prefix):] for line in log.splitlines() if line.startswith(skip_prefix)]
+    if len(entries) != imported or len(skipped_calls) != skipped:
+        raise RuntimeError(f"{name} converter summary disagrees with its output.")
+    for function, expected in signatures.items():
+        if entries.get(function) != expected:
+            raise RuntimeError(f"{name} {function}: expected {expected}, got {entries.get(function)}")
+
+    reference = work / f"{name}-reference.exe"
+    subprocess.run([*MSVC, *(f"/I{path}" for path in includes), REAL / f"{name}.c",
+                    link_lib, f"/Fe:{reference.name}"], cwd=work, check=True)
+    expected = run([reference], work).stdout.splitlines()
+    source = work / f"{name}.thv"
+    shutil.copyfile(REAL / source.name, source)
+    levels = ["-O0", "-O3"]
+    for level in levels:
+        executable = work / f"{name}{level}.exe"
+        run([compiler, source, "--target", "win-x64", "--native", level,
+             "-o", executable], work)
+        result = run([executable], work)
+        actual = [line for line in result.stdout.splitlines()
+                  if line and line != "[Thava Native] Build and run successful!"]
+        if actual != expected:
+            raise AssertionError((name, level, expected, actual))
+
+    return {
+        "library": name,
+        "functions_converted": imported,
+        "functions_matched": imported + skipped,
+        "skipped": skipped_calls,
+        "functions_executed": sorted(signatures),
+        "optimization_levels": levels,
+        "msvc_reference_output": expected,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("--converter", type=Path, help="Regenerate MSVC sidecars and audit the Windows SDK")
+    parser.add_argument("--sdl3", type=Path, help="SDL3 VC development package root")
+    parser.add_argument("--report-dir", type=Path, help="Save generated real-library metadata, logs and JSON")
+    parser.add_argument("--real-only", action="store_true", help="Run only real-library checks")
+    parser.add_argument("--require-avx", action="store_true", help="Fail if the Windows host lacks AVX")
+    args = parser.parse_args()
+    if (args.sdl3 or args.report_dir or args.real_only) and not args.converter:
+        parser.error("--sdl3, --real-only and --report-dir require --converter")
+    compiler = args.compiler.resolve(strict=True)
+    converter = args.converter.resolve(strict=True) if args.converter else None
+    report = args.report_dir.resolve() if args.report_dir else None
+    if report:
+        report.mkdir(parents=True, exist_ok=True)
+
+    with TemporaryDirectory(prefix="thava-win64-abi-") as temp:
+        work = Path(temp)
+        if not args.real_only:
+            verify_fixtures(compiler, converter, args.require_avx, work)
+
+        summaries = []
+        if converter:
+            sdk = work / "windows_sdk.h"
+            sdk.write_text("#define WIN32_LEAN_AND_MEAN\n#include <windows.h>\n", encoding="utf-8")
+            dll = Path(os.environ["SystemRoot"]) / "System32" / "kernel32.dll"
+            summaries.append(audit_dll(compiler, converter, "windows_sdk", sdk, dll, (),
+                                       "kernel32.lib", SDK_SIGNATURES, work, report))
+        if args.sdl3:
+            sdl3 = args.sdl3.resolve(strict=True)
+            include = sdl3 / "include"
+            lib = sdl3 / "lib" / "x64"
+            summaries.append(audit_dll(compiler, converter, "sdl3", include / "SDL3" / "SDL.h",
+                                       lib / "SDL3.dll", (include,), lib / "SDL3.lib",
+                                       SDL_SIGNATURES, work, report))
+        for item in summaries:
+            print(f"{item['library']}: converted {item['functions_converted']}/{item['functions_matched']}, "
+                  f"executed {len(item['functions_executed'])} against MSVC at -O0 and -O3.")
+        if report:
+            (report / "coverage.json").write_text(json.dumps(summaries, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

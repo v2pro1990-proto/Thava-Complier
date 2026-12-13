@@ -1065,6 +1065,33 @@ With `--skip-unsupported`, the converter reports the function name, reason,
 and declaration location when available. Variadic callbacks and
 `__vectorcall` callbacks are outside this support.
 
+#### Windows x64 ABI verification
+
+Run the fixture matrix in an x64 Visual Studio developer shell with Python and
+MinGW-w64 on the path. CI runs the same command with `--require-avx`.
+
+```powershell
+python tests/cattach_win64_matrix.py .\thavac.exe
+```
+
+For a real-library audit, supply a built converter and the SDL3 VC development
+package for x64. The audit resolves `windows.h` from the installed SDK, scans the
+current `kernel32.dll` and SDL3 exports, and compiles the probes using the generated
+sidecars. MSVC calls the same DLLs for the reference output. Supplying the
+converter also regenerates the MSVC fixture sidecars and compares them with the
+committed versions.
+
+```powershell
+python tests/cattach_win64_matrix.py .\thavac.exe --converter .\cattach-meta.exe --sdl3 C:\SDL3 --report-dir abi-report
+```
+
+The report counts functions matched between the headers and DLL exports, records
+the reason for each skipped signature, and lists the APIs actually executed at
+`-O0` and `-O3`. The probes cover SDL3 rectangles, floats, properties and a callback.
+The Windows SDK probe covers text, process handles, system info and time
+conversion. The conversion counts and the runtime probe counts measure different
+stages of verification. Use `--real-only` to rerun just the installed DLL probes.
+
 For Raylib, call `ray.GetMousePosition()` to receive a `<Vector2>`, use
 `Vector2(3, 4)` to construct one, and pass the value to `math.Vector2Length()`.
 The converter uses the C struct tag as the Thava type name, so `Texture2D`
