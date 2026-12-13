@@ -61,6 +61,19 @@ jobs:
           gcc -std=c17 -Wall -Wextra -Werror -shared tests/cattach_layout_fixture.c -o layout_fixture.dll
           python tests/cattach_layout_verify.py ./thavac.exe tests/cattach_layout_fixture.thdmeta ./layout_fixture.dll
 
+      - name: Set up MSVC for Windows x64 __vectorcall
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Verify Windows x64 __vectorcall with MSVC
+        run: |
+          cl.exe /nologo /O2 /std:c17 /MT /LD tests\cattach_vectorcall_fixture.c /Fe:vectorcall_fixture.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cl.exe /nologo /O2 /std:c17 /MT /DTHAVA_VECTORCALL_REFERENCE tests\cattach_vectorcall_fixture.c vectorcall_fixture.lib /Fe:vectorcall-reference.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cattach_vectorcall_verify.py ./thavac.exe tests/cattach_vectorcall_fixture.thdmeta ./vectorcall_fixture.dll ./vectorcall-reference.exe
+
       - name: Set up MSVC for i686
         uses: ilammy/msvc-dev-cmd@v1
         with:

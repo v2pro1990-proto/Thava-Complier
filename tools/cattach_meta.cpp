@@ -195,6 +195,7 @@ struct FunctionImport {
     std::string record;
     bool explicitlySelected = false;
     std::map<std::string, std::string> layouts{};
+    bool explicitlyAliased = false;
 };
 
 struct VariableImport {
@@ -272,13 +273,19 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     }
     if (kind != CXCursor_FunctionDecl) return CXChildVisit_Continue;
     const auto name = text(clang_getCursorSpelling(cursor));
-    auto found = output.functions.find(name);
-    if (found == output.functions.end() &&
-        (!output.discoverExports || !identifier(name) || !output.discoverExports->count(name)))
-        return CXChildVisit_Continue;
+    const auto type = clang_getCursorType(cursor);
+    const auto convention = clang_getFunctionTypeCallingConv(type);
+    const bool vectorcall = convention == CXCallingConv_X86VectorCall;
     const auto linkage = clang_getCursorLinkage(cursor);
     const auto symbol = text(clang_Cursor_getMangling(cursor));
-    if (symbol != name || linkage != CXLinkage_External) return CXChildVisit_Continue;
+    const bool cVectorcall = vectorcall && cAttachVectorcallSuffix(symbol) == name.size() &&
+                            symbol.compare(0, name.size(), name) == 0;
+    if (linkage != CXLinkage_External || (symbol != name && !cVectorcall)) return CXChildVisit_Continue;
+    auto found = output.functions.find(name);
+    if (found == output.functions.end() &&
+        (!output.discoverExports || !identifier(name) ||
+         (!output.discoverExports->count(name) && !output.discoverExports->count(symbol))))
+        return CXChildVisit_Continue;
     if (found == output.functions.end()) {
         if (output.constants.count(name) || output.variables.count(name)) {
             output.error = name + ": conflicts with a selected import";
@@ -298,26 +305,34 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         return CXChildVisit_Break;
     };
 
-    const auto type = clang_getCursorType(cursor);
-    const auto convention = clang_getFunctionTypeCallingConv(type);
     const auto count = clang_Cursor_getNumArguments(cursor);
     const auto returnType = clang_getCursorResultType(cursor);
     auto returned = abiType(returnType, true);
     std::map<std::string, std::string> layouts;
-    if (returned.empty() && output.allowColor) returned = abiRecord(returnType, layouts);
-    if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
+    if (returned.empty() && output.allowColor && !vectorcall) returned = abiRecord(returnType, layouts);
+    if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64 && !cVectorcall) ||
         type.kind != CXType_FunctionProto || count < 0 || count > cAttachMaxCallArgs)
-        return reject("expected an external C-ABI function with a supported fixed signature");
+        return reject("expected an external C-ABI function with a supported prototype");
     const bool variadic = clang_Cursor_isVariadic(cursor);
+    if (vectorcall && (!output.allowColor || variadic))
+        return reject("__vectorcall requires a fixed Windows x64 signature");
     if (variadic && (!output.allowColor || count == 0))
         return reject("variadic C functions require win-x64 and at least one fixed parameter");
     if (returned.empty())
         return reject("unsupported return type " + text(clang_getTypeSpelling(returnType)));
-    std::string record = "fn " + name + " " + selected.symbol + " " + returned;
+    if (vectorcall && !selected.explicitlyAliased) {
+        const bool namedAlias = output.discoverExports && !output.discoverExports->count(symbol) &&
+                                output.discoverExports->count(name);
+        selected.symbol = namedAlias ? name : symbol;
+    }
+    if (!vectorcall && !identifier(selected.symbol))
+        return reject("decorated exports require a __vectorcall declaration");
+    std::string record = std::string(vectorcall ? "vcfn " : "fn ") + name + " " + selected.symbol + " " + returned;
     for (int i = 0; i < count; ++i) {
         // libclang can preserve the array spelling here; abiType also handles its decay.
         const auto arg = clang_getArgType(type, i);
-        const auto encoding = output.allowColor ? win64ParameterType(arg, layouts) : abiType(arg, false);
+        const auto encoding = output.allowColor && !vectorcall ?
+            win64ParameterType(arg, layouts) : abiType(arg, false);
         if (encoding.empty()) {
             return reject("unsupported parameter " + std::to_string(i + 1) +
                           " of type " + text(clang_getTypeSpelling(arg)));
@@ -544,9 +559,12 @@ void generate(int argc, char** argv) {
         if (color) colors.emplace(name, 0);
         else if (constant) result.constants.emplace(name, "");
         else {
-            if (!identifier(symbol)) throw std::runtime_error("invalid export name for " + name + ": " + symbol);
+            const auto suffix = cAttachVectorcallSuffix(symbol);
+            const bool decorated = suffix != std::string::npos && identifier(symbol.substr(0, suffix));
+            if (!identifier(symbol) && (variable || !decorated))
+                throw std::runtime_error("invalid export name for " + name + ": " + symbol);
             if (variable) result.variables.emplace(name, VariableImport{symbol, ""});
-            else result.functions.emplace(name, FunctionImport{symbol, "", true});
+            else result.functions.emplace(name, FunctionImport{symbol, "", true, {}, separator != std::string::npos});
         }
     }
     if (result.skipUnsupported && !allExports)
@@ -625,7 +643,10 @@ void generate(int argc, char** argv) {
         const auto& record = item.second.record;
         return record.size() >= 4 && record.compare(record.size() - 4, 4, " ...") == 0;
     });
-    const int version = !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool vectorcall = std::any_of(result.functions.begin(), result.functions.end(), [](const auto& item) {
+        return item.second.record.rfind("vcfn ", 0) == 0;
+    });
+    const int version = vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

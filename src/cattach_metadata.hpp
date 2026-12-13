@@ -24,6 +24,7 @@ struct CAttachFunction {
     CAttachType result;
     std::vector<CAttachType> params;
     bool variadic = false;
+    bool vectorcall = false;
 
     bool acceptsArgumentCount(size_t count) const {
         return count <= cAttachMaxCallArgs && (variadic ? count >= params.size() : count == params.size());
@@ -165,14 +166,15 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool dataExports = line == "thava-c-abi 8";
+    const bool vectorcallSignatures = line == "thava-c-abi 9";
+    const bool dataExports = vectorcallSignatures || line == "thava-c-abi 8";
     const bool variadicSignatures = dataExports || line == "thava-c-abi 7";
     const bool foreignReferences = variadicSignatures || line == "thava-c-abi 6";
     const bool extended = foreignReferences || line == "thava-c-abi 5";
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 8.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 9.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -280,13 +282,19 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             ++count;
             continue;
         }
-        if (keyword != "fn" || !(record >> name >> symbol >> result) ||
-            !cAttachIdentifier(name) || !cAttachIdentifier(symbol))
+        const bool vectorcall = keyword == "vcfn" && vectorcallSignatures;
+        if ((keyword != "fn" && !vectorcall) || !(record >> name >> symbol >> result) || !cAttachIdentifier(name))
             error("invalid function record.");
-        CAttachFunction signature{dll, symbol, parseCAttachType(result, true, input.span, colors, &declaredRecords), {}};
+        const auto suffix = cAttachVectorcallSuffix(symbol);
+        if (!cAttachIdentifier(symbol) &&
+            (!vectorcall || suffix == std::string::npos || !cAttachIdentifier(symbol.substr(0, suffix))))
+            error("invalid C function export name.");
+        CAttachFunction signature{dll, symbol,
+            parseCAttachType(result, true, input.span, colors && !vectorcall, vectorcall ? nullptr : &declaredRecords), {}};
+        signature.vectorcall = vectorcall;
         std::string param;
         while (record >> param) {
-            if (variadicSignatures && param == "...") {
+            if (variadicSignatures && !vectorcall && param == "...") {
                 if (signature.params.empty() || (record >> param))
                     error("expected ... after the fixed C parameters.");
                 signature.variadic = true;
@@ -294,7 +302,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             }
             if (signature.params.size() == cAttachMaxCallArgs)
                 error("at most " + std::to_string(cAttachMaxCallArgs) + " parameters are supported.");
-            signature.params.push_back(parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences));
+            signature.params.push_back(vectorcall ? parseCAttachType(param, false, input.span, false) :
+                parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences));
         }
         const auto key = cAttachImportKey(input.path, name);
         if (cAttachImportExists(key)) error("duplicate C function " + name + ".");

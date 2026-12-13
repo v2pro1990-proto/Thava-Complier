@@ -6611,17 +6611,20 @@ public:
             }
         }
         constexpr Reg gp[] = {RCX, RDX, R8, R9};
-        constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3};
+        constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
+        const size_t simdLimit = info.vectorcall ? 6 : 4;
         const auto frame = static_cast<int32_t>((std::max<size_t>(4, slots.size()) * 8 + 15) & ~size_t(15));
         enc.sub_ri32(RSP, frame);
         for (size_t i = 0; i < slots.size(); ++i) {
-            if (i >= 4) {
+            if (slots[i].floating && i < simdLimit) {
+                enc.movsd_rm_rbp(simd[i], slots[i].offset);
+                // Ordinary C variadic calls also pass floating register arguments in GP registers.
+                if (info.variadic) enc.mov_rm_rbp(gp[i], slots[i].offset);
+            } else if (!slots[i].floating && i < 4) {
+                enc.mov_rm_rbp(gp[i], slots[i].offset);
+            } else {
                 enc.mov_rm_rbp(R10, slots[i].offset);
                 enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
-            } else {
-                if (slots[i].floating) enc.movsd_rm_rbp(simd[i], slots[i].offset);
-                // C variadic callees can read floating arguments from the integer register bank.
-                if (info.variadic || !slots[i].floating) enc.mov_rm_rbp(gp[i], slots[i].offset);
             }
         }
         pe.addImport(info.dll, info.symbol);

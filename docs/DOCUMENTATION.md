@@ -913,7 +913,7 @@ directly, assign it to a `<Color>` variable, or use `Color(24, 28, 38, 255)`.
 Previous sidecars with `rgba8` parameters also support these forms.
 
 Windows x64 supports passing and returning named C structs by value through
-version 4 through 8 metadata. The converter records the size, alignment, field types
+version 4 or newer metadata. The converter records the size, alignment, field types
 and field offsets. Version 5 adds named unions, embedded records, fixed arrays
 of scalar, pointer, or named record elements, and integer bit fields up to
 32 bits. Unsigned 64-bit members, including `uint64_t` and 64-bit `size_t`, retain
@@ -984,6 +984,13 @@ cons.out(vendor.vendor_counter)
 
 Each access reads the current value from the DLL. Use a DLL-provided function
 to change that value. Imported variables cannot be assigned in Thava.
+
+Windows x64 metadata version 9 supports C `__vectorcall` exports with
+fixed scalar and pointer signatures. The converter reads the actual
+decorated DLL export, and Thava calls it through the declaration name as usual.
+Use `DECLARATION=EXPORT` when the DLL exposes an alias. SIMD vector values,
+homogeneous vector aggregates and record-by-value `__vectorcall` signatures
+remain unsupported.
 
 Variadic callbacks, multidimensional array fields, and flexible array members remain unsupported. With `--skip-unsupported`, the converter
 reports the function name, reason, and declaration location when available.
