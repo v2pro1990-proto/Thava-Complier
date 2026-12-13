@@ -862,6 +862,10 @@ inline void collectSourceExports(std::vector<Token>& tokens) {
     }
 }
 
+static std::string_view stringDelimiter(const std::string& text, size_t offset) {
+    return text.compare(offset, 3, "\"\"\"") == 0 ? "\"\"\"" : "\"";
+}
+
 class Lexer {
     std::string source;
     std::string currentFilePath;
@@ -1060,9 +1064,11 @@ public:
             }
             else if (c == '"') {
                 const int stringLine = line;
+                const auto delimiter = stringDelimiter(source, start);
+                current += delimiter.size() - 1;
                 std::string strVal;
                 std::vector<size_t> offsets;
-                while (!isAtEnd() && peek() != '"') {
+                while (!isAtEnd() && source.compare(current, delimiter.size(), delimiter) != 0) {
                     const size_t before = strVal.size();
                     const size_t rawStart = current;
                     if (peek() == '\n') line++;
@@ -1077,15 +1083,20 @@ public:
                         else if (esc == '"') strVal += '"';
                         else if (esc == '\\') strVal += '\\';
                         else { strVal += '\\'; strVal += esc; }
+                    } else if (delimiter.size() == 3 && peek() == '\r' && peekNext() == '\n') {
+                        current += 2;
+                        strVal += '\n';
+                        ++line;
                     } else {
                         strVal += advance();
                     }
                     for (size_t i = before; i < strVal.size(); ++i)
                         offsets.push_back(sourceOffset(rawStart + i - before));
                 }
-                if (isAtEnd()) diag::fail("Unterminated string literal", span(start, start + 1));
+                if (isAtEnd())
+                    diag::fail("Unterminated string literal", span(start, start + delimiter.size()));
                 offsets.push_back(sourceOffset(current));
-                advance(); // Skip closing '"'
+                current += delimiter.size();
                 auto& token = tokens.emplace_back(Token{TokenType::STR_LIT, std::move(strVal), stringLine});
                 if (token.lexeme.find("@{") != std::string::npos)
                     token.decodedOffsets = std::make_shared<std::vector<size_t>>(std::move(offsets));
@@ -5198,17 +5209,24 @@ class Parser {
             const int exprLine = line;
             pos = begin;
             size_t depth = 1;
-            bool quoted = false;
+            std::string_view delimiter;
             for (; pos < text.size(); ++pos) {
                 const char ch = text[pos];
                 if (ch == '\n') ++line;
-                if (quoted && ch == '\\' && pos + 1 < text.size()) {
-                    ++pos;
+                if (!delimiter.empty()) {
+                    if (ch == '\\' && pos + 1 < text.size()) {
+                        if (text[pos + 1] == '\n') ++line;
+                        ++pos;
+                    } else if (ch == '"' && text.compare(pos, delimiter.size(), delimiter) == 0) {
+                        pos += delimiter.size() - 1;
+                        delimiter = {};
+                    }
                 } else if (ch == '"') {
-                    quoted = !quoted;
-                } else if (!quoted && ch == '{') {
+                    delimiter = stringDelimiter(text, pos);
+                    pos += delimiter.size() - 1;
+                } else if (ch == '{') {
                     ++depth;
-                } else if (!quoted && ch == '}' && --depth == 0) {
+                } else if (ch == '}' && --depth == 0) {
                     break;
                 }
             }

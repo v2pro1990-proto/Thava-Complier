@@ -296,6 +296,19 @@ Thava supports Pythonic inline conditional expressions:
 ```
 
 ### String Manipulation & Interpolation
+Use three double quotes to write a multiline `<str>`. The value keeps
+indentation and leading and trailing newlines. A line ending written as CRLF
+in the source becomes a single newline in the string. Escapes and
+`@{expression}` work as in ordinary strings. One or two consecutive double
+quotes can appear directly. Write `\"""` for three literal double quotes.
+
+```thava
+<str> title = "Thava"
+<str> message = """Hello from "@{title}".
+  This line starts with two spaces."""
+cons.out(message)
+```
+
 Use `@{expression}` in a string literal to insert a value when the string is evaluated. Interpolated strings can initialize variables, be passed as arguments, be returned by functions, and appear in collections or input prompts. The expressions are evaluated once each, from left to right.
 
 ```thava
