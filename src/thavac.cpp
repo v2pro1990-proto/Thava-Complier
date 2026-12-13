@@ -1,9 +1,7 @@
-#include "linux_message_box_data.hpp"
-#include "windows_controls_manifest.hpp"
-#include "windows_message_box_data.hpp"
+#include "runtime_data.hpp"
+#include "windows_message_box_codegen.hpp"
 #include <iostream>
 #include "multype_mutation.h"
-#include "multype_mutation_data.hpp"
 #include <algorithm>
 #include <charconv>
 #include <limits>
@@ -17,12 +15,9 @@
 #include <set>
 #include <sstream>
 #include "decimal_spec.h"
-#include "decimal_runtime_data.hpp"
 #include "key_press.h"
-#include "key_press_data.hpp"
 #include <fstream>
 #include "bytes_cpp_runtime.hpp"
-#include "bytes_runtime_data.hpp"
 #include <cstdlib>
 #include <cctype>
 #include <filesystem>
@@ -8149,7 +8144,6 @@ static bool hasMultypeExports(const std::vector<ASTPtr>& ast) {
 #include "native_codegen.hpp"
 #include "ast_optimizer.hpp"
 #include "arm64_encoder.hpp"
-#include "elf_arm64_emitter.hpp"
 #include "arm64_runtime.hpp"
 #include "arm64_codegen.hpp" 
 

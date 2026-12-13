@@ -28,6 +28,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check compiler source file count
+        shell: bash
+        run: |
+          count=$(git ls-files -- src/ | wc -l)
+          if (( count > 30 )); then
+            echo "Found $count compiler source files in src/. The limit is 30."
+            exit 1
+          fi
+
       - name: Compile thavac for Windows x64
         shell: bash
         run: |

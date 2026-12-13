@@ -1,4 +1,5 @@
 from pathlib import Path
+from runtime_data_header import update_runtime_data
 import subprocess
 import tempfile
 
@@ -44,4 +45,4 @@ with tempfile.TemporaryDirectory() as tmp:
             lines.append("    " + ", ".join(f"0x{x:02x}" for x in data[pos:pos + 16]) + ",")
         lines.append("};")
 lines.extend(["}", ""])
-(src / "multype_mutation_data.hpp").write_text("\n".join(lines), encoding="ascii")
+update_runtime_data(src, "multype_mutation", "\n".join(lines))

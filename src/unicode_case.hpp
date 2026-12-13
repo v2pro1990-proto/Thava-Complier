@@ -1,6 +1,6 @@
 #pragma once
 
-#include "unicode_case_data.hpp"
+#include "runtime_data.hpp"
 #include <ostream>
 
 namespace thava_unicode {

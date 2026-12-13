@@ -1,6 +1,7 @@
 """Generate Thava's freestanding native decimal routines and C++ source."""
 
 from pathlib import Path
+from runtime_data_header import update_runtime_data
 import subprocess
 import tempfile
 
@@ -60,4 +61,4 @@ with tempfile.TemporaryDirectory() as temporary:
 spec = (src / "decimal_spec.h").read_text(encoding="utf-8").removeprefix("#pragma once\n")
 body = source.read_text(encoding="utf-8").removeprefix('#include "decimal_spec.h"\n')
 header.extend(['inline constexpr char cppSource[] = R"decimal(', spec, body, ')decimal";', "}"])
-(src / "decimal_runtime_data.hpp").write_text("\n".join(header) + "\n", encoding="utf-8")
+update_runtime_data(src, "decimal_runtime", "\n".join(header) + "\n")

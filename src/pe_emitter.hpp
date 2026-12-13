@@ -9,7 +9,7 @@
 #include <iostream>
 #include <algorithm>
 #include <filesystem>
-#include "windows_controls_manifest.hpp"
+#include "windows_message_box_codegen.hpp"
 
 class PeEmitter {
 public:

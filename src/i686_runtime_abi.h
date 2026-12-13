@@ -1,5 +1,19 @@
 #pragma once
 
+
+// OS operations exchanged by code generation and the i686 runtime.
+enum OsOperation {
+    OS_PID, OS_CPU, OS_CWD, OS_CHDIR, OS_MKDIR, OS_RMDIR, OS_REMOVE, OS_RENAME,
+    OS_EXISTS, OS_IS_FILE, OS_IS_DIR, OS_SIZE, OS_LIST, OS_ENV, OS_SETENV, OS_SYSTEM,
+    OS_SLEEP, OS_MESSAGE, TIME_STAMP, TIME_FORMAT, TIME_FIELD
+};
+
+enum OsMessageOperandFlag {
+    OS_MESSAGE_NUMERIC_ICON = 1 << 8,
+    OS_MESSAGE_NUMERIC_BUTTONS = 1 << 9
+};
+
+// Value kinds and operations used by the i686 runtime.
 enum I686ValueKind {
     VALUE_NONE, VALUE_INT, VALUE_REAL, VALUE_BOOL, VALUE_STRING,
     VALUE_LIST, VALUE_TUPLE, VALUE_DICT, VALUE_OBJECT, VALUE_FUNCTION, VALUE_DECIMAL

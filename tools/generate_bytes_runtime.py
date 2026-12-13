@@ -1,5 +1,6 @@
 """Build the embedded native byte-buffer runtime."""
 from pathlib import Path
+from runtime_data_header import update_runtime_data
 import subprocess
 import tempfile
 
@@ -48,4 +49,4 @@ with tempfile.TemporaryDirectory() as temporary:
         header.append("};")
 
 header.extend(["}", ""])
-(root / "bytes_runtime_data.hpp").write_text("\n".join(header), encoding="ascii")
+update_runtime_data(root, "bytes_runtime", "\n".join(header))

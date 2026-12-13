@@ -1,5 +1,6 @@
 """Generate standalone Windows MessageBox helpers using Linux GCC and binutils."""
 from pathlib import Path
+from runtime_data_header import update_runtime_data
 import subprocess
 import tempfile
 
@@ -49,4 +50,4 @@ with tempfile.TemporaryDirectory() as directory:
 generated.append('inline constexpr char cppSource[] = R"THAVA_DIALOG(' + header.read_text().replace("#pragma once\n", "", 1)
                  + ')THAVA_DIALOG";')
 generated.append("} // namespace windows_message_box\n")
-(src / "windows_message_box_data.hpp").write_text("\n".join(generated), encoding="utf-8")
+update_runtime_data(src, "windows_message_box", "\n".join(generated))
