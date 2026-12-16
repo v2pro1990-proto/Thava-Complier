@@ -503,6 +503,8 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
     const auto type = clang_getCursorType(cursor);
     const auto count = clang_Cursor_getNumArguments(cursor);
     const auto convention = clang_getFunctionTypeCallingConv(type);
+    const bool vectorcall = convention == CXCallingConv_X86VectorCall;
+    const bool variadic = clang_Cursor_isVariadic(cursor);
     for (auto entry = begin; entry != end; ++entry) {
         const auto& name = entry->second;
         auto& selected = output.functions.at(name);
@@ -511,9 +513,11 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
             return CXChildVisit_Break;
         };
         if (clang_getCursorLinkage(cursor) != CXLinkage_External || type.kind != CXType_FunctionProto ||
-            (convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
-            clang_Cursor_isVariadic(cursor) || count < 0 || count + member > cAttachMaxCallArgs)
-            return reject("expected a fixed external C++ signature using the default MSVC x64 convention");
+            (!vectorcall && convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
+            count < 0 || count + member > cAttachMaxCallArgs)
+            return reject("expected an external C++ signature using the MSVC x64 convention");
+        if (variadic && (vectorcall || count == 0))
+            return reject("variadic C++ functions need a fixed parameter and the default convention");
         if ((method || constructor || destructor) && clang_getCXXAccessSpecifier(cursor) != CX_CXXPublic)
             return reject("expected a public C++ member");
         if (selected.virtualSlot != -1 && (!method || !clang_CXXMethod_isVirtual(cursor)))
@@ -547,20 +551,28 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         }
         std::map<std::string, std::string> layouts;
         const auto resultType = clang_getCursorResultType(cursor);
-        const auto result = constructor || destructor ? "void" : cppValueType(resultType, true, layouts, output);
+        const auto encode = [&](CXType value, bool result) {
+            if (vectorcall) {
+                if (auto simd = vectorcallType(value, result, layouts); !simd.empty()) return simd;
+                if (clang_getCanonicalType(value).kind == CXType_Record) return std::string{};
+            }
+            return cppValueType(value, result, layouts, output);
+        };
+        const auto result = constructor || destructor ? "void" : encode(resultType, true);
         if (result.empty()) return reject("unsupported C++ result " + text(clang_getTypeSpelling(resultType)));
-        const auto tag = selected.virtualSlot >= 0 ? "cppvirtual " : member ? "cppmethod " : "cppfn ";
-        auto record = std::string(tag) + name + " " + symbol;
+        const auto tag = selected.virtualSlot >= 0 ? "virtual " : member ? "method " : "fn ";
+        auto record = std::string(vectorcall ? "cppvc" : "cpp") + tag + name + " " + selected.symbol;
         if (selected.virtualSlot >= 0) record += " " + std::to_string(selected.virtualSlot);
         record += " " + result;
         if (member) record += " ptr";
         for (int i = 0; i < count; ++i) {
             const auto arg = clang_getArgType(type, i);
-            const auto encoded = cppValueType(arg, false, layouts, output);
+            const auto encoded = encode(arg, false);
             if (encoded.empty()) return reject("unsupported C++ parameter " + std::to_string(i + 1) +
                                                 " of type " + text(clang_getTypeSpelling(arg)));
             record += " " + encoded;
         }
+        if (variadic) record += " ...";
         if (!selected.record.empty() && selected.record != record) return reject("conflicting C++ declarations");
         selected.record = std::move(record);
         selected.layouts = std::move(layouts);
@@ -694,7 +706,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
                                 output.discoverExports->count(name);
         selected.symbol = namedAlias ? name : symbol;
     }
-    if (!vectorcall && !identifier(selected.symbol))
+    if (!vectorcall && !identifier(selected.symbol) && !cAttachImportOrdinal(selected.symbol))
         return reject("decorated exports require a __vectorcall declaration");
     std::string record = std::string(vectorcall ? "vcfn " : "fn ") + name + " " + selected.symbol + " " + returned;
     for (int i = 0; i < count; ++i) {
@@ -940,6 +952,17 @@ void generate(int argc, char** argv) {
                 symbol.erase(0, colon + 1);
             }
         }
+        const auto ordinalMark = symbol.find('#');
+        std::string ordinalKey;
+        if (ordinalMark != std::string::npos) {
+            ordinalKey = symbol.substr(ordinalMark);
+            if (!cAttachImportOrdinal(ordinalKey) || !result.allowColor || !verifyDll ||
+                variable || constant || color || functionType || virtualMethod || separator == std::string::npos)
+                throw std::runtime_error("ordinal imports require a local Windows x64 DLL and #1 through #65535");
+            symbol.erase(ordinalMark);
+            if (!symbol.empty() && !cAttachMicrosoftSymbol(symbol))
+                throw std::runtime_error("use DECLARATION=#ORDINAL for C or ALIAS=DECORATED#ORDINAL for C++");
+        }
         const bool cpp = cAttachMicrosoftSymbol(symbol);
         if ((cpp || virtualMethod) && (!cpp || !result.allowColor || !verifyDll || variable ||
                                       separator == std::string::npos))
@@ -953,11 +976,11 @@ void generate(int argc, char** argv) {
         else {
             const auto suffix = cAttachVectorcallSuffix(symbol);
             const bool decorated = suffix != std::string::npos && identifier(symbol.substr(0, suffix));
-            if (!identifier(symbol) && !cpp && (variable || !decorated))
+            if (ordinalKey.empty() && !identifier(symbol) && !cpp && (variable || !decorated))
                 throw std::runtime_error("invalid export name for " + name + ": " + symbol);
             if (variable) result.variables.emplace(name, VariableImport{symbol, ""});
             else {
-                result.functions.emplace(name, FunctionImport{symbol, "", true, {},
+                result.functions.emplace(name, FunctionImport{ordinalKey.empty() ? symbol : ordinalKey, "", true, {},
                     separator != std::string::npos, cpp, virtualSlot});
                 if (cpp) result.cppAliases.emplace(symbol, name);
             }
@@ -1027,9 +1050,13 @@ void generate(int argc, char** argv) {
                 }
             }
         }
-        if (verifyDll && entry.virtualSlot < 0 && !exports.names.count(entry.symbol))
+        if (const auto ordinal = cAttachImportOrdinal(entry.symbol)) {
+            if (!exports.functionOrdinals.count(ordinal))
+                throw std::runtime_error(dllPath.string() + ": missing callable export ordinal " + entry.symbol + " for " + name);
+        } else if (verifyDll && entry.virtualSlot < 0 && !exports.names.count(entry.symbol)) {
             throw std::runtime_error(dllPath.string() + ": missing named export " + entry.symbol +
                                      (entry.symbol == name ? "" : " for " + name));
+        }
         for (const auto& [typeName, layout] : entry.layouts) {
             const auto [previous, fresh] = recordLayouts.emplace(typeName, layout);
             if (!fresh && previous->second != layout)
@@ -1097,7 +1124,12 @@ void generate(int argc, char** argv) {
         return line.rfind("vcfn ", 0) == 0 &&
             (line.find(" fnref:") != std::string::npos || line.find(" cbref:") != std::string::npos);
     });
-    const int version = !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool specialCpp = std::any_of(result.functions.begin(), result.functions.end(), [](const auto& item) {
+        const auto& entry = item.second;
+        return cAttachImportOrdinal(entry.symbol) || entry.record.rfind("cppvc", 0) == 0 ||
+            (entry.cpp && entry.record.size() >= 4 && entry.record.compare(entry.record.size() - 4, 4, " ...") == 0);
+    });
+    const int version = specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

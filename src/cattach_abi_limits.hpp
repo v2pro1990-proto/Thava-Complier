@@ -7,6 +7,17 @@ inline constexpr int cAttachMaxRecordSize = 512;
 inline constexpr int cAttachMaxArrayElements = 64;
 inline constexpr int cAttachMaxVirtualSlot = 511;
 
+// A canonical "#N" import key uses the 16-bit PE ordinal instead of a name.
+inline unsigned cAttachImportOrdinal(std::string_view name) {
+    if (name.size() < 2 || name.size() > 6 || name.front() != '#' || name[1] == '0') return 0;
+    unsigned value = 0;
+    for (const char digit : name.substr(1)) {
+        if (digit < '0' || digit > '9') return 0;
+        value = value * 10 + static_cast<unsigned>(digit - '0');
+    }
+    return value <= 0xffff ? value : 0;
+}
+
 inline bool cAttachMicrosoftSymbol(std::string_view name) {
     return name.size() > 2 && name.front() == '?' &&
         name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_?@$") ==

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <filesystem>
 #include "windows_message_box_codegen.hpp"
+#include "cattach_abi_limits.hpp"
 
 class PeEmitter {
 public:
@@ -266,8 +267,15 @@ public:
         appendVal<uint32_t>(rdataBytes, rva);
     }
 
-    void appendImportThunk(uint32_t rva) {
-        if (rva) appendRdataRva(rva);
+    void appendImportThunk(uint64_t value) {
+        if (value >> 63) {
+            // Ordinals are immediate ILT/IAT values. Unlike name RVAs they
+            // must survive the import section's RVA fixups unchanged.
+            if (isI686) appendVal<uint32_t>(rdataBytes, (uint32_t{1} << 31) | (value & 0xffff));
+            else appendVal<uint64_t>(rdataBytes, value);
+            return;
+        }
+        if (value) appendRdataRva(static_cast<uint32_t>(value));
         else appendVal<uint32_t>(rdataBytes, 0);
         if (!isI686) appendVal<uint32_t>(rdataBytes, 0);
     }
@@ -284,7 +292,7 @@ public:
         struct FuncEntry {
             std::string dll;
             std::string name;
-            uint32_t hintNameRva = 0;
+            uint64_t thunk = 0;
             uint32_t iatRva = 0;
         };
 
@@ -295,16 +303,18 @@ public:
             if (it == importFuncs.end()) continue;
 
             for (const auto& fn : it->second) {
-                // 2-byte align for Hint/Name table
-                while (rdataBytes.size() % 2 != 0) rdataBytes.push_back(0);
-                uint32_t hnOffset = (uint32_t)rdataBytes.size();
-                appendVal<uint16_t>(rdataBytes, 0); // Hint = 0
-                appendBytes(rdataBytes, fn.c_str(), fn.size() + 1);
-
                 FuncEntry fe;
                 fe.dll = dll;
                 fe.name = fn;
-                fe.hintNameRva = rdataRva + hnOffset;
+                if (const auto ordinal = cAttachImportOrdinal(fn)) {
+                    fe.thunk = (uint64_t{1} << 63) | ordinal;
+                } else {
+                    // 2-byte align for Hint/Name table
+                    while (rdataBytes.size() % 2 != 0) rdataBytes.push_back(0);
+                    fe.thunk = rdataRva + static_cast<uint32_t>(rdataBytes.size());
+                    appendVal<uint16_t>(rdataBytes, 0); // Hint = 0
+                    appendBytes(rdataBytes, fn.c_str(), fn.size() + 1);
+                }
                 dllEntries[dll].push_back(fe);
             }
         }
@@ -318,7 +328,7 @@ public:
 
         for (const auto& pair : dllEntries) {
             iltRvas[pair.first] = rdataRva + static_cast<uint32_t>(rdataBytes.size());
-            for (const auto& entry : pair.second) appendImportThunk(entry.hintNameRva);
+            for (const auto& entry : pair.second) appendImportThunk(entry.thunk);
             appendImportThunk(0);
         }
 
@@ -334,7 +344,7 @@ public:
                 else
                     funcToIatRva.emplace(entry.name, slot);
                 qualifiedIatRvas[{pair.first, entry.name}] = slot;
-                appendImportThunk(entry.hintNameRva);
+                appendImportThunk(entry.thunk);
             }
             appendImportThunk(0);
         }

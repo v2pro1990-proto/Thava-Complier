@@ -1,0 +1,4 @@
+LIBRARY cpp_fixture
+EXPORTS
+    ord_c @37 NONAME
+    ?ord_cpp@demo@@YAHH@Z @42 NONAME

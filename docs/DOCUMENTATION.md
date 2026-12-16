@@ -1164,9 +1164,26 @@ the slot against the declaring class's exported MSVC vtable. Otherwise use
 DLL's layout. Pass the address of the correct class subobject. The converter
 rejects an explicit slot when it contradicts a slot it can verify.
 
-This path supports the default MSVC x64 convention. Nontrivial C++ values can
-be handled through pointers or references. Constructors and destructors with
-virtual bases are rejected, and C++ exceptions must be handled inside the DLL.
+Version 18 also supports MSVC C++ `__vectorcall` exports and methods with
+scalar, SIMD and homogeneous vector aggregate signatures. C++ variadic functions
+and methods use the default x64 convention with at least one declared parameter
+besides `this`. Extra arguments follow the C default promotions, including
+promotion of `<fl>` values to double.
+
+To import a function by ordinal, pass `DECLARATION=#ORDINAL` for a C
+declaration or `ALIAS=DECORATED#ORDINAL` for a C++ declaration. Supply the
+matching local DLL. The converter checks that the ordinal refers to a function
+or a forwarded export, and the generated PE imports the ordinal directly.
+The declaration determines the signature. Use the ordinal from that DLL's
+export table.
+
+```powershell
+cattach-meta win-x64 cpp_fixture.hpp cpp_fixture.dll numbered.thdmeta 'ord_c=#37' 'ord_cpp=?ord_cpp@demo@@YAHH@Z#42'
+```
+
+Nontrivial C++ values can be handled through pointers or references.
+Constructors and destructors with virtual bases are rejected, and C++
+exceptions must be handled inside the DLL.
 
 #### Windows x64 ABI verification
 

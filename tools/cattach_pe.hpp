@@ -17,6 +17,7 @@
 struct CAttachPEExports {
     std::set<std::string> names;
     std::set<std::string> data;
+    std::set<unsigned> functionOrdinals;
     std::map<std::string, std::uint32_t> functions;
     std::map<std::string, std::vector<std::uint32_t>> virtualTables;
 };
@@ -107,14 +108,26 @@ public:
         const auto directory = table(exportRva, 40, 1);
         const auto addresses = read(directory + 20, 4);
         const auto names = read(directory + 24, 4);
-        if (!names) return {};
+        if (!names && !addresses) return {};
+        if (!addresses) invalid();
         const auto addressTable = table(read(directory + 28, 4), addresses, 4);
-        const auto nameTable = table(read(directory + 32, 4), names, 4);
-        const auto ordinalTable = table(read(directory + 36, 4), names, 2);
+        const auto nameTable = names ? table(read(directory + 32, 4), names, 4) : 0;
+        const auto ordinalTable = names ? table(read(directory + 36, 4), names, 2) : 0;
         CAttachPEExports exports;
         constexpr std::uint32_t readable = 0x40000000;
         constexpr std::uint32_t executable = 0x20000000;
         const auto imageBase = std::uint64_t(read(opt + 24, 4)) | (std::uint64_t(read(opt + 28, 4)) << 32);
+        const auto ordinalBase = read(directory + 16, 4);
+        if (ordinalBase <= 0xffff) {
+            const auto slots = std::min(addresses, 0x10000u - ordinalBase);
+            for (std::size_t i = 0; i < slots; ++i) {
+                const auto address = read(addressTable + 4 * i, 4);
+                const auto ordinal = ordinalBase + static_cast<unsigned>(i);
+                const bool forwarded = address >= exportRva && address - exportRva < exportSize;
+                if (ordinal && address && (forwarded || (sectionFlags(address) & executable)))
+                    exports.functionOrdinals.insert(ordinal);
+            }
+        }
         for (std::size_t i = 0; i < names; ++i) {
             const auto ordinal = read(ordinalTable + 2 * i, 2);
             if (ordinal >= addresses) invalid();

@@ -83,7 +83,8 @@ def verify_fixtures(compiler, converter, require_avx, work):
         flags = [flag for flag in MSVC if flag != "/std:c17"] + ["/std:c++17", "/EHsc"] if cpp else MSVC
         if family == "avx":
             flags = [*flags, "/arch:AVX"]
-        subprocess.run([*flags, "/LD", source, f"/Fe:{dll.name}"], cwd=work, check=True)
+        dll_link = ["/link", f"/DEF:{TESTS / 'cattach_cpp_fixture.def'}"] if cpp else []
+        subprocess.run([*flags, "/LD", source, f"/Fe:{dll.name}", *dll_link], cwd=work, check=True)
         if converter:
             generated = work / f"{stem}.thdmeta"
             types = {
@@ -106,6 +107,10 @@ def verify_fixtures(compiler, converter, require_avx, work):
                                    "--cpp-virtual", "bad=1:?score@Meter@demo@@UEBAHH@Z"], work, check=False)
                 if mismatched.returncode == 0 or "slot differs" not in mismatched.stderr:
                     raise RuntimeError(f"Unexpected C++ vtable verification result: {mismatched}")
+                for spec in ("ord_c=#65535", "ord_c=#65536"):
+                    absent = run([converter, "win-x64", header, dll, work / "bad-ordinal.thdmeta", spec], work, check=False)
+                    if absent.returncode == 0 or "ordinal" not in absent.stderr:
+                        raise RuntimeError(f"Invalid ordinal was accepted: {absent}")
                 flags_for_header = [*cpp_converter_args(metadata), "--", "-x", "c++", "-std=c++17"]
             else:
                 flags_for_header = ["--all-exports", *pointer_flags, "--", "-x", "c", "-std=c17"]
