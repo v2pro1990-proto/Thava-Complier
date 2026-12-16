@@ -1158,7 +1158,7 @@ c.drive(10)
 Thava comes equipped with built-in standard modules that provide essential runtime and operating system capabilities.
 
 ### `cons` (Console I/O)
-* `cons.out(expr)` writes one expression followed by a newline. Use `cons.out(expr, end="")` to stay on the same line, or supply any `<str>` expression as the ending. Use interpolation (`@{expression}`) to combine values. With no expression, `cons.out()` writes a newline and `cons.out(end="...")` writes just the supplied text.
+* `cons.out(value, ...)` prints values separated by a space and ends with a newline. Use `sep=` to choose a separator and `end=` to choose an ending. Both options take a `<str>` expression and follow the values in either order. `cons.out()` writes a newline and `cons.out(end="...")` writes just the supplied text.
 * `cons.clear()`: Clears the terminal screen and moves the cursor to the top-left corner (ANSI `ESC[2J ESC[H`). Takes no arguments and is only valid as a statement.
 
 ```thava
@@ -1166,6 +1166,8 @@ Thava comes equipped with built-in standard modules that provide essential runti
 <int> count = 42
 cons.out("Hello @{name}, count: @{count}")
 cons.out("Interpolated: @{name} has @{count * 2} items")
+cons.out("Chu vi :", 42)
+cons.out("A", "B", sep=" / ", end="!\n")
 cons.out("Progress", end=": ")
 cons.out(count)
 ```

@@ -2754,21 +2754,74 @@ public:
 };
 
 class ConsOutNode : public ASTNode {
-    ASTPtr expr;
-    ASTPtr ending;
 public:
-    ConsOutNode(ASTPtr e, ASTPtr end = {}) : expr(std::move(e)), ending(std::move(end)) {}
+    using Options = std::vector<std::pair<std::string, ASTPtr>>;
+    std::vector<ASTPtr> values;
+    Options options;
 
-    ASTNode* getExpr() const { return expr.get(); }
-    ASTNode* getEnding() const { return ending.get(); }
+    explicit ConsOutNode(ASTPtr value) { values.push_back(std::move(value)); }
+
+    ConsOutNode(std::vector<ASTPtr> args, Options config)
+        : values(std::move(args)), options(std::move(config)) {
+        if (values.empty()) values.push_back(std::make_unique<LiteralNode>("", ThavaType::STRING));
+    }
+
+    ASTNode* getExpr() const { return values.front().get(); }
+
+    ASTNode* getOption(const std::string& name) const {
+        for (const auto& [option, value] : options)
+            if (option == name) return value.get();
+        return nullptr;
+    }
+
+    ASTNode* getEnding() const { return getOption("end"); }
+    bool usePreparedOutput() const { return values.size() > 1 || getOption("sep"); }
+
+    template<class Capture, class Write, class WriteText>
+    void writePrepared(Capture capture, Write write, WriteText writeText) const {
+        using Value = decltype(capture(getExpr()));
+        std::vector<Value> arguments;
+        arguments.reserve(values.size());
+        for (const auto& value : values) arguments.push_back(capture(value.get()));
+
+        std::optional<Value> separator, ending;
+        for (const auto& [option, value] : options) {
+            auto& slot = option == "sep" ? separator : ending;
+            slot.emplace(capture(value.get()));
+        }
+        for (size_t i = 0; i < arguments.size(); ++i) {
+            if (i != 0) {
+                if (separator) write(*separator);
+                else writeText(" ");
+            }
+            write(arguments[i]);
+        }
+        if (ending) write(*ending);
+        else writeText("\n");
+    }
 
     std::string generateCode() override {
-        return "std::cout << _thava_console_value(" + expr->generateCode() + ") << " +
-               (ending ? "(" + ending->generateCode() + ")" : "std::endl") + ";";
+        auto* ending = getEnding();
+        if (!usePreparedOutput())
+            return "std::cout << _thava_console_value(" + getExpr()->generateCode() + ") << " +
+                   (ending ? "(" + ending->generateCode() + ")" : "std::endl") + ";";
+
+        std::string code = "{ ";
+        size_t index = 0;
+        writePrepared([&](ASTNode* expr) {
+            const auto name = "_thava_out_" + std::to_string(index++);
+            code += "auto " + name + " = (" + expr->generateCode() + "); ";
+            return name;
+        }, [&](const std::string& name) {
+            code += "std::cout << _thava_console_value(" + name + "); ";
+        }, [&](const std::string& text) {
+            code += text == "\n" ? "std::cout << std::endl; " : "std::cout << ' '; ";
+        });
+        return code + "}";
     }
 
     ThavaType getType(std::shared_ptr<Environment>) override {
-        return ThavaType::UNKNOWN; 
+        return ThavaType::UNKNOWN;
     }
 };
 
@@ -6430,24 +6483,28 @@ class Parser {
         advance(); 
         if (!match(TokenType::LPAREN)) { std::cerr << "Parser Error: Missing '(' in cons.out at line " << peek().line << "\n"; exit(1); }
 
-        const bool endingOnly = check(TokenType::IDENTIFIER) && peek().lexeme == "end" &&
-                                peekAt(1).type == TokenType::ASSIGN;
-        ASTPtr expr = endingOnly || check(TokenType::RPAREN)
-            ? std::make_unique<LiteralNode>("", ThavaType::STRING) : expression();
-        ASTPtr ending;
-        if (endingOnly || match(TokenType::COMMA)) {
-            if (!check(TokenType::IDENTIFIER) || peek().lexeme != "end")
-                diag::fail("Expected 'end=' in cons.out.", peek().span);
-            advance();
-            if (!match(TokenType::ASSIGN))
-                diag::fail("Expected '=' after 'end' in cons.out.", peek().span);
-            ending = expression();
+        std::vector<ASTPtr> values;
+        ConsOutNode::Options options;
+        while (!check(TokenType::RPAREN)) {
+            if (check(TokenType::IDENTIFIER) && peekAt(1).type == TokenType::ASSIGN) {
+                const auto name = advance();
+                if (name.lexeme != "sep" && name.lexeme != "end")
+                    diag::fail("Unknown cons.out option '" + name.lexeme + "'. Use sep= or end=.", name.span);
+                for (const auto& option : options)
+                    if (option.first == name.lexeme)
+                        diag::fail("Duplicate cons.out option '" + name.lexeme + "'.", name.span);
+                advance(); // '='
+                options.emplace_back(name.lexeme, expression());
+            } else {
+                if (!options.empty())
+                    diag::fail("Put positional cons.out values before sep= and end=.", peek().span);
+                values.push_back(expression());
+            }
+            if (!match(TokenType::COMMA)) break;
         }
-
         if (!match(TokenType::RPAREN))
-            diag::fail("Missing closing ')' in cons.out", previous().span.end());
-
-        return std::make_unique<ConsOutNode>(std::move(expr), std::move(ending));
+            diag::fail("Expected ',' or ')' in cons.out.", peek().span);
+        return std::make_unique<ConsOutNode>(std::move(values), std::move(options));
     }
 
     ASTPtr ifStatement() {
@@ -8068,13 +8125,15 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         }
     }
     else if (auto consOut = dynamic_cast<ConsOutNode*>(node)) {
-        if (consOut->getExpr()->getType(env) == ThavaType::BYTES)
-            diag::fail("Call .to_utf8() to print a byte buffer as text.", consOut->getExpr()->span);
-        checkExpr(consOut->getExpr(), env, currentClassName, currentBaseClassName);
-        if (auto* ending = consOut->getEnding()) {
-            checkExpr(ending, env, currentClassName, currentBaseClassName);
-            if (ending->getType(env) != ThavaType::STRING)
-                diag::fail("cons.out end must be a <str>.", ending->span);
+        for (const auto& value : consOut->values) {
+            if (value->getType(env) == ThavaType::BYTES)
+                diag::fail("Call .to_utf8() to print a byte buffer as text.", value->span);
+            checkExpr(value.get(), env, currentClassName, currentBaseClassName);
+        }
+        for (const auto& [option, value] : consOut->options) {
+            checkExpr(value.get(), env, currentClassName, currentBaseClassName);
+            if (value->getType(env) != ThavaType::STRING)
+                diag::fail("cons.out " + option + " must be a <str>.", value->span);
         }
     }
     else if (auto exprStmt = dynamic_cast<ExpressionStatementNode*>(node)) {

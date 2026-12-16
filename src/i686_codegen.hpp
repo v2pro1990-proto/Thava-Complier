@@ -2627,7 +2627,31 @@ class Codegen {
             }
             printText("\x1b[2J\x1b[H");
         } else if (auto out = dynamic_cast<ConsOutNode*>(node)) {
-            printLine(out->getExpr(), out->getEnding());
+            if (!out->usePreparedOutput()) {
+                printLine(out->getExpr(), out->getEnding());
+            } else {
+                struct Value {
+                    int32_t slot;
+                    ThavaType type;
+                    bool unsignedValue;
+                };
+                const auto bytes = static_cast<int32_t>((out->values.size() + out->options.size()) * 8);
+                enc.alu(Sub, ESP, bytes);
+                int32_t slot = 0;
+                out->writePrepared([&](ASTNode* value) {
+                    const auto type = expression(value);
+                    const Value captured{slot, type, value->unsignedBits != 0};
+                    enc.store(ESP, slot, EAX);
+                    enc.store(ESP, slot + 4, EDX);
+                    slot += 8;
+                    return captured;
+                }, [&](const Value& value) {
+                    enc.load(EAX, ESP, value.slot);
+                    enc.load(EDX, ESP, value.slot + 4);
+                    print(value.type, value.unsignedValue);
+                }, [&](const std::string& text) { printText(text); });
+                enc.alu(Add, ESP, bytes);
+            }
         } else if (auto ret = dynamic_cast<ReturnNode*>(node)) {
             if (inDefer) unsupported("Returning from a deferred action");
             if (!currentFunction) unsupported("Return outside a function");

@@ -56,8 +56,11 @@ jobs:
       - name: Verify attachment namespaces
         run: python tests/attachment_namespace_verify.py ./thavac.exe win-x64
 
-      - name: Verify triple-quoted strings on Windows x64
-        run: python tests/triple_quoted_string_verify.py ./thavac.exe win-x64
+      - name: Verify strings and console output on Windows x64
+        run: |
+          python tests/triple_quoted_string_verify.py ./thavac.exe win-x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cons_end_verify.py ./thavac.exe win-x64
 
       - name: Set up MSVC for the Windows x64 C ABI
         uses: ilammy/msvc-dev-cmd@v1
@@ -80,6 +83,8 @@ jobs:
           python tests/i686_verify.py ./thavac-windows-i686.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/triple_quoted_string_verify.py ./thavac-windows-i686.exe win-i686
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cons_end_verify.py ./thavac-windows-i686.exe win-i686
 
       - name: Upload Windows x64 artifact
         uses: actions/upload-artifact@v4
@@ -112,8 +117,11 @@ jobs:
       - name: Execute global-write fixture on Windows ARM64
         run: python tests/gw_verify.py ./thavac-windows-arm64.exe --run-windows-arm64
 
-      - name: Verify triple-quoted strings on Windows ARM64
-        run: python tests/triple_quoted_string_verify.py ./thavac-windows-arm64.exe win-arm64
+      - name: Verify strings and console output on Windows ARM64
+        run: |
+          python tests/triple_quoted_string_verify.py ./thavac-windows-arm64.exe win-arm64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cons_end_verify.py ./thavac-windows-arm64.exe win-arm64
 
       - name: Verify Windows ARM64 C scalar ABI
         run: |
@@ -170,10 +178,13 @@ jobs:
       - name: Verify attachment namespaces
         run: python3 tests/attachment_namespace_verify.py ./thavac-linux-x64 linux-x64
 
-      - name: Verify triple-quoted strings on Linux x64 and ARM64
+      - name: Verify strings and console output on Linux x64 and ARM64
         run: |
           python3 tests/triple_quoted_string_verify.py ./thavac-linux-x64 linux-x64
+          python3 tests/cons_end_verify.py ./thavac-linux-x64 linux-x64
+          python3 tests/cons_end_verify.py ./thavac-linux-x64 cpp
           python3 tests/triple_quoted_string_verify.py ./thavac-linux-x64 linux-arm64 qemu-aarch64
+          python3 tests/cons_end_verify.py ./thavac-linux-x64 linux-arm64 qemu-aarch64
 
       - name: Upload Linux x86-64 artifact
         uses: actions/upload-artifact@v4
@@ -211,6 +222,7 @@ jobs:
           g++ -m32 -march=i686 -O2 -std=c++17 -static -s src/thavac.cpp -o thavac-linux-i686
           python3 tests/i686_verify.py ./thavac-linux-i686 --ish-syscalls
           python3 tests/triple_quoted_string_verify.py ./thavac-linux-i686 linux-i686 qemu-i386 -r 4.20.69-ish
+          python3 tests/cons_end_verify.py ./thavac-linux-i686 linux-i686 qemu-i386 -r 4.20.69-ish
           sh build-ish.sh --tests/i686_ish.thv -o test-ish
           qemu-i386 -r 4.20.69-ish ./test-ish
 
