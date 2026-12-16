@@ -1075,10 +1075,31 @@ declared return type, and raises `RuntimeError` on a null function pointer.
 <dbl> result = vendor.get_transform().call(3, 2.5)
 ```
 
-A returned address can also be stored as `<int64>`. A call needs the signature
+With version 14 metadata, a returned address can also be stored as `<int64>`. A call needs the signature
 on the original import expression. Generic, unprototyped, and unsupported
 function-pointer returns are address handles. This includes the generic
 `void (*)(void)` shape used by SDL3.
+
+On Windows x64, pass `--function-type Name` to `cattach-meta` for each C
+function-pointer typedef you want to use as a Thava type. Version 15 metadata
+preserves the signature for assignments, function parameters and return values,
+and fields of imported C structs. Invoke the pointer with `.call(...)`.
+
+For example, a header that includes `windows.h` can also declare
+`typedef DWORD (WINAPI *ProcessIdFn)(void);`. Convert it with
+`--function-type ProcessIdFn` and include `GetProcAddress` and
+`GetModuleHandleA` among the exports.
+
+```thava
+@cattach "kernel32.thdmeta" as "win"
+<ProcessIdFn> get_id = ProcessIdFn(win.GetProcAddress(
+    win.GetModuleHandleA("kernel32.dll"), "GetCurrentProcessId"))
+cons.out(get_id.call())
+```
+
+The same explicit binding works with addresses from `SDL_LoadFunction`. Choose
+the typedef that matches the actual C function and keep its library loaded while
+the pointer is in use. A call through a null pointer raises `RuntimeError`.
 
 #### Windows x64 ABI verification
 

@@ -3223,6 +3223,8 @@ public:
             if (cast->targetType == ThavaType::MULTYPE)
                 return emitExpr(cast->expr.get(), ThavaType::MULTYPE);
             ThavaType srcType = emitExpr(cast->expr.get());
+            if (cast->targetType == ThavaType::CUSTOM && g_cFunctionPointerTypes.count(cast->customTarget))
+                return ThavaType::CUSTOM;
             if (cast->targetType == ThavaType::STRING && srcType == ThavaType::MULTYPE) {
                 emitMultypeString();
                 return ThavaType::STRING;
@@ -6405,7 +6407,7 @@ public:
 
     ThavaType readCField(const StructFieldInfo& field) {
         using namespace x86;
-        if (field.type == ThavaType::CUSTOM) {
+        if (field.type == ThavaType::CUSTOM && !g_cFunctionPointerTypes.count(field.customType)) {
             if (field.offset) enc.add_ri(RAX, field.offset);
         } else if (field.type == ThavaType::FLOAT) {
             enc.movss_rm(XMM0, RAX, field.offset);
@@ -6453,7 +6455,7 @@ public:
     // The destination is in RCX and the source value or address is in RAX.
     void writeCField(const StructFieldInfo& field) {
         using namespace x86;
-        if (field.type == ThavaType::CUSTOM) {
+        if (field.type == ThavaType::CUSTOM && !g_cFunctionPointerTypes.count(field.customType)) {
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
                 pe.addImport("msvcrt.dll", "memmove");
                 enc.mov_rr(RDX, RAX);
@@ -6788,7 +6790,9 @@ public:
             const auto* constructor = dynamic_cast<StructInstantiateNode*>(call.args[i].get());
             auto* argument = call.args[i].get();
             const auto* literal = dynamic_cast<const LiteralNode*>(argument);
-            const bool callback = !param.callback.empty() && (!literal || literal->getLitType() != ThavaType::NONE);
+            const bool forwardPointer = i < call.forwardCallbackPointer.size() && call.forwardCallbackPointer[i];
+            const bool callback = !param.callback.empty() && !forwardPointer &&
+                (!literal || literal->getLitType() != ThavaType::NONE);
             const auto actual = callback ? emitCAttachCallback(argument, param.callback) :
                 directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
                 bytes && constructor ? emitExprRaw(argument, expected, true) :
@@ -6880,6 +6884,10 @@ public:
 
     ThavaType emitCLibMethod(CLibMethodNode* clibNode) {
         if (!clibNode) return ThavaType::UNKNOWN;
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            if (clibNode->typedCall)
+                return emitCAttachCall(*clibNode->typedCall, *clibNode->typedCall->metadata());
+        }
 
         if (clibNode->method == "load") {
             if (clibNode->args.empty()) {
@@ -7325,6 +7333,8 @@ public:
             return globalEnv->getCustomType(v->getName());
         }
         if (const auto* call = dynamic_cast<CCallNode*>(n)) return call->recordResult();
+        if (const auto* method = dynamic_cast<CLibMethodNode*>(n); method && method->typedCall)
+            return method->typedCall->recordResult();
         if (const auto* constructor = dynamic_cast<StructInstantiateNode*>(n)) return constructor->structName;
         if (const auto* index = dynamic_cast<IndexNode*>(n); index && index->cArrayField)
             return index->cArrayField->customType;

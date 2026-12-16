@@ -334,6 +334,7 @@ inline unsigned unsignedWidth(const std::string& width) {
 
 inline std::map<std::string, std::string> g_funcReturnWidths;
 inline std::map<std::string, std::vector<ThavaType>> g_funcParamTypes;
+inline std::map<std::string, std::vector<std::string>> g_funcParamCustomTypes;
 // Element type of each list/tuple parameter, inferred from the call sites that
 // pass a list whose element type is known (see noteListParamElemType). The native
 // backends read this so `param[i]` inside a function is boxed exactly like `arg[i]`
@@ -2650,6 +2651,7 @@ public:
     std::vector<ASTPtr> args;
     ASTPtr pointerSource;
     std::shared_ptr<const CAttachFunction> pointee;
+    std::vector<bool> forwardCallbackPointer;
     CCallNode(std::string name, std::vector<ASTPtr> a, std::string display = "")
         : funcName(std::move(name)), displayName(display.empty() ? "c." + funcName : std::move(display)),
           args(std::move(a)) {
@@ -3595,12 +3597,18 @@ public:
 };
 
 // AST node for clib library (Foreign Function Interface / Dynamic Library Interop)
+inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environment> env,
+                                      const std::string& currentClassName,
+                                      const std::string& currentBaseClassName);
+
 class CLibMethodNode : public ASTNode {
 public:
     std::string method; // "load", "call", "call_str", "call_dbl", "free", "has"
     ASTPtr target;      // Handle instance if called as lib.call(...). Nullptr if called directly as clib.call(...)
     std::vector<ASTPtr> args;
     int line = 0;
+
+    std::unique_ptr<CCallNode> typedCall;
 
     CLibMethodNode(std::string m, ASTPtr t, std::vector<ASTPtr> a, int l = 0)
         : method(std::move(m)), target(std::move(t)), args(std::move(a)), line(l) {}
@@ -3696,7 +3704,20 @@ public:
         exit(1);
     }
 
-    ThavaType getType(std::shared_ptr<Environment>) override {
+    ThavaType getType(std::shared_ptr<Environment> env) override {
+        if (method == "call" && target && !g_cFunctionPointerTypes.empty()) {
+            const auto name = resolveTargetClass(target.get(), env, "", "");
+            const auto found = g_cFunctionPointerTypes.find(name);
+            if (found != g_cFunctionPointerTypes.end()) {
+                typedCall = std::make_unique<CCallNode>(std::move(target), found->second.signature,
+                                                        std::move(args), "<" + name + ">.call");
+                typedCall->span = span;
+            }
+        }
+        if (typedCall) {
+            unsignedBits = typedCall->unsignedBits;
+            return typedCall->getType(env);
+        }
         if (method == "call_str") return ThavaType::STRING;
         if (method == "call_dbl" || method == "peek_f") return ThavaType::DOUBLE;
         if (method == "has") return ThavaType::BOOL;
@@ -3927,6 +3948,12 @@ public:
 
     ThavaType getType(std::shared_ptr<Environment> env) override {
         diag::Scope location(span);
+        if (targetType == ThavaType::CUSTOM && g_cFunctionPointerTypes.count(customTarget)) {
+            const auto type = expr->getType(env);
+            if (type != ThavaType::INT && type != ThavaType::NONE)
+                diag::fail("Binding a C function pointer requires an address or none.", expr->span);
+            return targetType;
+        }
         unsignedBits = unsignedWidth(customTarget);
         if (unsignedBits && expr->getType(env) != ThavaType::INT)
             diag::fail("Unsigned casts require an integer operand.", span);
@@ -4576,7 +4603,19 @@ inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environme
         return cls->className;
     }
     if (auto structure = dynamic_cast<StructInstantiateNode*>(target)) return structure->structName;
-    if (auto call = dynamic_cast<CCallNode*>(target)) return call->recordResult();
+    if (auto call = dynamic_cast<CCallNode*>(target)) {
+        const auto* signature = call->metadata();
+        if (signature && !signature->result.pointerName.empty()) return signature->result.pointerName;
+        return call->recordResult();
+    }
+    if (auto cast = dynamic_cast<CastNode*>(target);
+        cast && cast->targetType == ThavaType::CUSTOM && g_cFunctionPointerTypes.count(cast->customTarget))
+        return cast->customTarget;
+    if (auto method = dynamic_cast<CLibMethodNode*>(target)) {
+        method->getType(env);
+        if (method->typedCall)
+            return resolveTargetClass(method->typedCall.get(), env, currentClassName, currentBaseClassName);
+    }
     if (auto branch = dynamic_cast<ConditionalExprNode*>(target)) {
         const auto left = resolveTargetClass(branch->trueExpr.get(), env, currentClassName, currentBaseClassName);
         const auto right = resolveTargetClass(branch->falseExpr.get(), env, currentClassName, currentBaseClassName);
@@ -4746,6 +4785,7 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
             if (!info) diag::fail("No C metadata declaration for " + call->displayName + ".", expr->span);
             if (!info->acceptsArgumentCount(call->args.size()))
                 diag::fail("Wrong argument count for " + call->displayName + ".", expr->span);
+            call->forwardCallbackPointer.assign(call->args.size(), false);
             for (size_t i = 0; i < call->args.size(); ++i) {
                 auto* arg = call->args[i].get();
                 checkExpr(arg, env, currentClassName, currentBaseClassName);
@@ -4761,6 +4801,11 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                 const auto& param = info->params[i];
                 if (!param.callback.empty()) {
                     if (actual == ThavaType::NONE) continue;
+                    if (actual == ThavaType::CUSTOM && !param.pointerName.empty() &&
+                        resolveTargetClass(arg, env, currentClassName, currentBaseClassName) == param.pointerName) {
+                        call->forwardCallbackPointer[i] = true;
+                        continue;
+                    }
                     const auto* fn = dynamic_cast<VarNode*>(arg);
                     if (!fn || actual != ThavaType::FUNC || env->count(fn->getName()) ||
                         !g_funcReturnTypes.count(fn->getName()))
@@ -5005,6 +5050,14 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
             diag::fail(message, call->span);
         }
         for (auto& a : call->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
+        if (const auto params = g_funcParamCustomTypes.find(call->name); params != g_funcParamCustomTypes.end()) {
+            for (size_t i = 0; i < std::min(params->second.size(), call->args.size()); ++i) {
+                const auto& expected = params->second[i];
+                if (g_cFunctionPointerTypes.count(expected) &&
+                    resolveTargetClass(call->args[i].get(), env, currentClassName, currentBaseClassName) != expected)
+                    diag::fail("Expected C function pointer <" + expected + ">.", call->args[i]->span);
+            }
+        }
         // Remember the element type of every list argument, so the callee's
         // `param[i]` is unboxed as int/double/string and not as raw bits.
         for (size_t i = 0; i < call->args.size(); ++i)
@@ -5020,6 +5073,11 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         for (auto& a : timeM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
     }
     else if (auto clibM = dynamic_cast<CLibMethodNode*>(expr)) {
+        clibM->getType(env);
+        if (clibM->typedCall) {
+            checkExpr(clibM->typedCall.get(), env, currentClassName, currentBaseClassName);
+            return;
+        }
         if (clibM->target) checkExpr(clibM->target.get(), env, currentClassName, currentBaseClassName);
         for (auto& a : clibM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
     }
@@ -5582,6 +5640,15 @@ class Parser {
                     diag::fail("Missing ')' after " + name, previous().span.end());
                 }
                 return std::make_unique<InputCaseNode>(std::move(prompt), mode);
+            }
+
+            if (g_cFunctionPointerTypes.count(name) && peekAt(1).type == TokenType::LPAREN) {
+                advance();
+                advance();
+                auto address = expression();
+                if (!match(TokenType::RPAREN))
+                    diag::fail("A C function pointer binding needs one address.", previous().span.end());
+                return std::make_unique<CastNode>(ThavaType::CUSTOM, std::move(address), name);
             }
 
             // Struct instantiation: StructName(args...)
@@ -7241,6 +7308,7 @@ class Parser {
         if (returnType == ThavaType::INT) g_funcReturnWidths[name] = customReturnType;
         if (returnType == ThavaType::CUSTOM) g_funcReturnCustomTypes[name] = customReturnType;
         g_funcParamTypes[name] = pTypes;
+        g_funcParamCustomTypes[name] = paramCustomTypes;
         g_funcMinArgs[name] = minArgs;
         g_funcDefaultArgTokens[name] = defaultArgTokens;
 
@@ -7350,6 +7418,7 @@ class Parser {
         if (returnType == ThavaType::INT) g_funcReturnWidths[name] = customReturnType;
         if (returnType == ThavaType::CUSTOM) g_funcReturnCustomTypes[name] = customReturnType;
         g_funcParamTypes[name] = pTypes;
+        g_funcParamCustomTypes[name] = paramCustomTypes;
         g_funcMinArgs[name] = minArgs;
         g_funcDefaultArgTokens[name] = defaultArgTokens;
 
@@ -7609,10 +7678,13 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
                       << "' has already been declared in the same scope!\n";
             exit(1);
         }
+        if (g_cFunctionPointerTypes.count(varDecl->customTypeName) && !varDecl->initExpr)
+            diag::fail("Initialize the C function pointer with a matching value or explicit binding.", varDecl->span);
         if (varDecl->initExpr) {
             const auto actualRecord = resolveTargetClass(varDecl->initExpr.get(), env, currentClassName, currentBaseClassName);
-            if (varDecl->varType == ThavaType::CUSTOM && !actualRecord.empty() &&
-                (g_cRecordLayouts.count(actualRecord) || g_cRecordLayouts.count(varDecl->customTypeName)) &&
+            if (varDecl->varType == ThavaType::CUSTOM &&
+                (g_cFunctionPointerTypes.count(varDecl->customTypeName) ||
+                 (!actualRecord.empty() && (isCAttachNominal(actualRecord) || isCAttachNominal(varDecl->customTypeName)))) &&
                 actualRecord != varDecl->customTypeName)
                 diag::fail("Cannot initialize <" + varDecl->customTypeName + "> with <" + actualRecord + ">.",
                            varDecl->initExpr->span);
@@ -7683,7 +7755,10 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         if (varType == ThavaType::CUSTOM) {
             const auto expected = env->getCustomType(assign->name);
             const auto actual = resolveTargetClass(assign->expr.get(), env, currentClassName, currentBaseClassName);
-            if (!actual.empty() && (g_cRecordLayouts.count(expected) || g_cRecordLayouts.count(actual)) &&
+            const bool namedPointer = g_cFunctionPointerTypes.count(expected);
+            if (namedPointer && assign->op != "=")
+                diag::fail("Use '=' to assign a C function pointer.", assign->span);
+            if ((namedPointer || (!actual.empty() && (isCAttachNominal(expected) || isCAttachNominal(actual)))) &&
                 expected != actual)
                 diag::fail("Cannot assign <" + actual + "> to <" + expected + ">.", assign->expr->span);
         }
@@ -7810,9 +7885,9 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
     else if (auto funcDecl = dynamic_cast<FunctionDeclNode*>(node)) {
         if (g_unionReturns.count(funcDecl->name) && !returnTerminates(funcDecl->body))
             diag::fail("Every reachable end of a union-returning function needs a return value.", node->span);
-        if (funcDecl->returnType == ThavaType::CUSTOM && g_cRecordLayouts.count(funcDecl->customReturnType) &&
+        if (funcDecl->returnType == ThavaType::CUSTOM && isCAttachNominal(funcDecl->customReturnType) &&
             !returnTerminates(funcDecl->body))
-            diag::fail("Every reachable end of a C record-returning function needs a return value.", node->span);
+            diag::fail("Every reachable end of this function needs a return value for its C ABI type.", node->span);
         // A function sees its own parameters/locals plus the program's globals.
         auto funcEnv = std::make_shared<Environment>(g_programEnv);
         funcEnv->functionName = funcDecl->name;
@@ -7868,9 +7943,10 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
             ThavaType retType = checkValueContext(ret->expr, currentFuncRetType, env);
             if (currentClassName.empty() && currentFuncRetType == ThavaType::CUSTOM) {
                 const auto declared = g_funcReturnCustomTypes.find(currentFuncName);
-                if (declared != g_funcReturnCustomTypes.end() && g_cRecordLayouts.count(declared->second) &&
+                if (declared != g_funcReturnCustomTypes.end() && isCAttachNominal(declared->second) &&
                     resolveTargetClass(ret->expr.get(), env, "", "") != declared->second)
-                    diag::fail("Expected C record <" + declared->second + "> as the return value.", ret->expr->span);
+                    diag::fail(std::string(g_cFunctionPointerTypes.count(declared->second) ? "Expected C function pointer <" : "Expected C record <") +
+                               declared->second + "> as the return value.", ret->expr->span);
             }
             if (currentFuncRetType == ThavaType::VOID) {
                 std::cerr << "[Static Type Error]: Function '" << currentFuncName
@@ -8046,9 +8122,7 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         for (auto& a : timeM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
     }
     else if (auto clibM = dynamic_cast<CLibMethodNode*>(node)) {
-        clibM->getType(env);
-        if (clibM->target) checkExpr(clibM->target.get(), env, currentClassName, currentBaseClassName);
-        for (auto& a : clibM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
+        checkExpr(clibM, env, currentClassName, currentBaseClassName);
     }
     else if (auto tryExcept = dynamic_cast<TryExceptNode*>(node)) {
         env->narrowed.clear();
@@ -8451,6 +8525,7 @@ int main(int argc, char* argv[]) {
     g_cMetadataVariables.clear();
     g_cMetadataColors.clear();
     g_cRecordLayouts.clear();
+    g_cFunctionPointerTypes.clear();
     g_isCFunc.clear();
     g_classNames.clear();
     g_enums.clear();
@@ -8458,6 +8533,7 @@ int main(int argc, char* argv[]) {
     g_funcReturnTypes.clear();
     g_funcReturnCustomTypes.clear();
     g_funcParamTypes.clear();
+    g_funcParamCustomTypes.clear();
     g_funcMinArgs.clear();
     g_funcDefaultArgTokens.clear();
     g_dlFunctions.clear();

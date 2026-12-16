@@ -19,6 +19,7 @@ struct CAttachType {
     bool homogeneousVectors = false;
     std::shared_ptr<const CAttachFunction> pointee{};
     bool opaqueFunctionPointer = false;
+    std::string pointerName{};
 
     bool isPointerHandle() const {
         return type == ThavaType::INT && bits == 64 && !signedInteger && !unsigned64;
@@ -55,6 +56,15 @@ inline std::map<std::string, CAttachVariable> g_cMetadataVariables;
 inline std::map<std::string, std::string> g_cMetadataConstants;
 inline std::map<std::string, std::string> g_cMetadataColors;
 inline std::map<std::string, StructInfo> g_cRecordLayouts;
+struct CAttachNamedPointer {
+    std::string encoding;
+    std::shared_ptr<const CAttachFunction> signature;
+};
+inline std::map<std::string, CAttachNamedPointer> g_cFunctionPointerTypes;
+
+inline bool isCAttachNominal(const std::string& name) {
+    return g_cRecordLayouts.count(name) || g_cFunctionPointerTypes.count(name);
+}
 
 inline std::string cAttachImportKey(const std::filesystem::path& file, const std::string& name) {
     return file.generic_string() + '\n' + name;
@@ -72,6 +82,8 @@ inline bool cAttachIdentifier(const std::string& value) {
 }
 
 inline void addCAttachRecord(StructInfo layout, SourceSpan span) {
+    if (g_cFunctionPointerTypes.count(layout.name))
+        diag::fail("C record name conflicts with function pointer '" + layout.name + "'.", span);
     const auto found = g_cRecordLayouts.find(layout.name);
     if (found == g_cRecordLayouts.end()) {
         g_cRecordLayouts.emplace(layout.name, layout);
@@ -105,7 +117,14 @@ inline void addCAttachColorRecord(SourceSpan span) {
 }
 
 inline CAttachType parseCAttachType(const std::string& name, bool result, SourceSpan span, bool colors,
-                                  const std::set<std::string>* records = nullptr) {
+                                  const std::set<std::string>* records = nullptr,
+                                  const std::set<std::string>* pointers = nullptr) {
+    if (pointers && name.rfind("fnref:", 0) == 0 && pointers->count(name.substr(6))) {
+        CAttachType value{ThavaType::CUSTOM, 64};
+        value.pointerName = name.substr(6);
+        value.pointee = g_cFunctionPointerTypes.at(value.pointerName).signature;
+        return value;
+    }
     if (name == "rgba8" && !result && colors) {
         addCAttachColorRecord(span);
         return {ThavaType::CUSTOM, 0, false, "Color"};
@@ -141,7 +160,19 @@ inline CAttachType parseCAttachType(const std::string& name, bool result, Source
 }
 
 inline CAttachType parseCAttachParameter(const std::string& name, SourceSpan span, bool colors,
-                                             const std::set<std::string>& records, bool foreignReferences, bool recordCallbacks) {
+                                             const std::set<std::string>& records, bool foreignReferences, bool recordCallbacks,
+                                             const std::set<std::string>& pointers) {
+    if (name.rfind("cbref:", 0) == 0 && pointers.count(name.substr(6))) {
+        CAttachType value{ThavaType::FUNC};
+        value.pointerName = name.substr(6);
+        const auto& signature = *g_cFunctionPointerTypes.at(value.pointerName).signature;
+        value.callback.push_back(signature.result);
+        for (auto param : signature.params) {
+            if (param.type == ThavaType::STRING) param = {ThavaType::INT, 64};
+            value.callback.push_back(std::move(param));
+        }
+        return value;
+    }
     if (foreignReferences && (name.rfind("ref:", 0) == 0 || name.rfind("cref:", 0) == 0)) {
         const bool readOnly = name.front() == 'c';
         const auto record = name.substr(readOnly ? 5 : 4);
@@ -168,19 +199,13 @@ inline CAttachType parseCAttachParameter(const std::string& name, SourceSpan spa
         }
         return type;
     }
-    return parseCAttachType(name, false, span, colors, &records);
+    return parseCAttachType(name, false, span, colors, &records, &pointers);
 }
 
-inline CAttachType parseCAttachResult(const std::string& name, SourceSpan span, bool colors,
-                                     const std::set<std::string>& records, bool functionPointers) {
-    if (functionPointers && name == "fnaddr") {
-        CAttachType type{ThavaType::INT, 64};
-        type.opaqueFunctionPointer = true;
-        return type;
-    }
-    if (!functionPointers || name.rfind("fnptr:", 0) != 0)
-        return parseCAttachType(name, true, span, colors, &records);
-
+inline std::shared_ptr<const CAttachFunction> parseCAttachPointerSignature(
+    const std::string& name, SourceSpan span, const std::set<std::string>& records,
+    bool explicitlyNamed = false) {
+    if (name.rfind("fnptr:", 0) != 0) diag::fail("Invalid C function pointer signature.", span);
     auto signature = std::make_shared<CAttachFunction>();
     size_t start = 6;
     auto end = name.find(',', start);
@@ -192,11 +217,21 @@ inline CAttachType parseCAttachResult(const std::string& name, SourceSpan span, 
         end = name.find(',', start);
         signature->params.push_back(parseCAttachType(name.substr(start, end - start), false, span, false, &records));
     }
-    if (signature->params.empty() && signature->result.type == ThavaType::VOID)
+    if (!explicitlyNamed && signature->params.empty() && signature->result.type == ThavaType::VOID)
         diag::fail("Use ptr for a C function pointer without a callable signature.", span);
-    CAttachType type{ThavaType::INT, 64};
-    type.pointee = std::move(signature);
-    return type;
+    return signature;
+}
+
+inline CAttachType parseCAttachResult(const std::string& name, SourceSpan span, bool colors,
+                                     const std::set<std::string>& records, bool functionPointers,
+                                     const std::set<std::string>& pointers) {
+    if (functionPointers && (name == "fnaddr" || name.rfind("fnptr:", 0) == 0)) {
+        CAttachType type{ThavaType::INT, 64};
+        type.opaqueFunctionPointer = name == "fnaddr";
+        if (!type.opaqueFunctionPointer) type.pointee = parseCAttachPointerSignature(name, span, records);
+        return type;
+    }
+    return parseCAttachType(name, true, span, colors, &records, &pointers);
 }
 
 inline CAttachType parseCAttachVectorcallType(const std::string& name, bool result, SourceSpan span,
@@ -244,7 +279,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool functionPointers = line == "thava-c-abi 14";
+    const bool namedPointers = line == "thava-c-abi 15";
+    const bool functionPointers = namedPointers || line == "thava-c-abi 14";
     const bool flexibleArrays = functionPointers || line == "thava-c-abi 13";
     const bool extendedRecords = flexibleArrays || line == "thava-c-abi 12";
     const bool wideVectors = extendedRecords || line == "thava-c-abi 11";
@@ -257,7 +293,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 14.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 15.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -276,10 +312,23 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
 
     size_t count = 0;
     std::set<std::string> declaredRecords;
+    std::set<std::string> declaredPointers;
     while (std::getline(file, line)) {
         std::istringstream record(line);
         std::string keyword, name, symbol, result;
         if (!(record >> keyword)) continue;
+        if (keyword == "fntype" && namedPointers) {
+            std::string encoding, extra;
+            if (!(record >> name >> encoding) || (record >> extra) || !cAttachIdentifier(name) ||
+                !declaredPointers.insert(name).second || g_cRecordLayouts.count(name))
+                error("invalid C function pointer type.");
+            const auto type = parseCAttachPointerSignature(encoding, input.span, declaredRecords, true);
+            auto [entry, inserted] = g_cFunctionPointerTypes.emplace(name, CAttachNamedPointer{encoding, type});
+            if (!inserted && entry->second.encoding != encoding)
+                error("conflicting C function pointer types for " + name + ".");
+            ++count;
+            continue;
+        }
         if ((keyword == "record" && records) || (keyword == "union" && extended)) {
             StructInfo layout;
             layout.cUnion = keyword == "union";
@@ -335,7 +384,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 auto dependencies = &declaredRecords;
                 if (!extended || bits) dependencies = nullptr;
                 if (typeName == "record:" + layout.name) error("recursive C record layout.");
-                const auto fieldType = parseCAttachType(typeName, true, input.span, false, dependencies);
+                const auto fieldType = parseCAttachType(typeName, true, input.span, false, dependencies, &declaredPointers);
                 const int bytes = !fieldType.recordName.empty() ? g_cRecordLayouts.at(fieldType.recordName).totalSize :
                                   fieldType.type == ThavaType::FLOAT ? 4 :
                                   fieldType.type == ThavaType::DOUBLE ? 8 : fieldType.bits / 8;
@@ -347,7 +396,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 const int lastBit = flexible ? firstBit : firstBit + (bits ? extent : bytes * 8 * extent);
                 if ((!layout.cUnion && firstBit < endBit) || lastBit > layout.totalSize * 8)
                     error("invalid field offset in C record " + layout.name + ".");
-                layout.fields.push_back({field, fieldType.type, fieldType.unsigned64 ? "uint64" : fieldType.recordName,
+                layout.fields.push_back({field, fieldType.type, fieldType.unsigned64 ? "uint64" :
+                                         !fieldType.pointerName.empty() ? fieldType.pointerName : fieldType.recordName,
                                          firstBit / 8, bytes,
                                          fieldType.signedInteger, array ? extent : 0, bits ? extent : 0, firstBit % 8, std::move(shape)});
                 endBit = lastBit;
@@ -396,7 +446,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             error("invalid C function export name.");
         CAttachFunction signature{dll, symbol,
             vectorcall ? parseCAttachVectorcallType(result, true, input.span, declaredRecords, vectors, wideVectors) :
-                         parseCAttachResult(result, input.span, colors, declaredRecords, functionPointers), {}};
+                         parseCAttachResult(result, input.span, colors, declaredRecords, functionPointers, declaredPointers), {}};
         signature.vectorcall = vectorcall;
         std::string param;
         while (record >> param) {
@@ -409,7 +459,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             if (signature.params.size() == cAttachMaxCallArgs)
                 error("at most " + std::to_string(cAttachMaxCallArgs) + " parameters are supported.");
             signature.params.push_back(vectorcall ? parseCAttachVectorcallType(param, false, input.span, declaredRecords, vectors, wideVectors) :
-                parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences, extendedRecords));
+                parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences, extendedRecords,
+                                      declaredPointers));
         }
         const auto key = cAttachImportKey(input.path, name);
         if (cAttachImportExists(key)) error("duplicate C function " + name + ".");

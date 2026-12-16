@@ -105,7 +105,11 @@ std::string vectorName(CXType type) {
     return "";
 }
 
-std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts, bool allowFlexible = false) {
+std::string namedPointerType(CXType type, std::map<std::string, std::string>& layouts,
+                             const std::set<std::string>* pointerTypes);
+
+std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts, bool allowFlexible = false,
+                      const std::set<std::string>* pointerTypes = nullptr) {
     if (!vectorName(type).empty()) return "";
     type = clang_getCanonicalType(type);
     if (type.kind != CXType_Record || !clang_isPODType(type)) return "";
@@ -120,14 +124,16 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts, 
         std::string text;
         std::map<std::string, std::string>& layouts;
         bool allowFlexible;
+        const std::set<std::string>* pointerTypes;
         bool hasFlexible = false;
-    } fields{"", layouts, allowFlexible && kind == CXCursor_StructDecl};
+    } fields{"", layouts, allowFlexible && kind == CXCursor_StructDecl, pointerTypes};
     const auto invalid = clang_visitChildren(record, [](CXCursor field, CXCursor, CXClientData data) {
         if (clang_getCursorKind(field) != CXCursor_FieldDecl) return CXChildVisit_Continue;
         const auto fieldName = text(clang_getCursorSpelling(field));
         auto& result = *static_cast<Fields*>(data);
         if (result.hasFlexible) return CXChildVisit_Break;
-        const auto type = clang_getCanonicalType(clang_getCursorType(field));
+        const auto declared = clang_getCursorType(field);
+        const auto type = clang_getCanonicalType(declared);
         auto encoding = abiType(type, true);
         const auto offset = clang_Cursor_getOffsetOfField(field);
         const bool bitField = clang_Cursor_isBitField(field);
@@ -153,13 +159,14 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts, 
                 elementType = clang_getArrayElementType(elementType);
             }
             auto element = abiType(elementType, true);
-            if (element.empty()) element = abiRecord(elementType, result.layouts);
+            if (element.empty()) element = abiRecord(elementType, result.layouts, false, result.pointerTypes);
             if (element.empty()) return CXChildVisit_Break;
             const auto prefix = flexible ? "flex:" : shape.find('x') == std::string::npos ? "array:" : "arrayN:";
             encoding = prefix + element + ":" + shape;
             result.hasFlexible = flexible;
         } else if (encoding.empty()) {
-            encoding = abiRecord(type, result.layouts);
+            encoding = namedPointerType(declared, result.layouts, result.pointerTypes);
+            if (encoding.empty()) encoding = abiRecord(type, result.layouts, false, result.pointerTypes);
         }
         if (encoding.empty()) return CXChildVisit_Break;
         result.text += " " + fieldName + " " + encoding + " " + std::to_string(bitField ? offset : offset / 8);
@@ -259,7 +266,9 @@ bool rgbaColor(CXType type) {
     return !invalid && fields == 4;
 }
 
-std::string functionPointerSignature(CXType type, std::map<std::string, std::string>& layouts, bool callback) {
+std::string functionPointerSignature(CXType type, std::map<std::string, std::string>& layouts, bool callback,
+                                     const std::set<std::string>* pointerTypes = nullptr,
+                                     bool explicitlyNamed = false) {
     if (type.kind != CXType_FunctionProto || clang_isFunctionTypeVariadic(type)) return "";
     const auto convention = clang_getFunctionTypeCallingConv(type);
     if (convention != CXCallingConv_C && convention != CXCallingConv_Win64) return "";
@@ -268,10 +277,10 @@ std::string functionPointerSignature(CXType type, std::map<std::string, std::str
     const auto classify = [&](CXType value, bool result) {
         // C callbacks receive a raw character pointer. Calls into C can pass Thava strings.
         auto scalar = abiType(value, result || callback);
-        return scalar.empty() ? abiRecord(value, layouts) : scalar;
+        return scalar.empty() ? abiRecord(value, layouts, false, pointerTypes) : scalar;
     };
     const auto result = classify(clang_getResultType(type), true);
-    if (result.empty() || (!callback && count == 0 && result == "void")) return "";
+    if (result.empty() || (!callback && !explicitlyNamed && count == 0 && result == "void")) return "";
     std::string encoding = (callback ? "cb:" : "fnptr:") + result;
     for (int i = 0; i < count; ++i) {
         const auto param = classify(clang_getArgType(type, i), false);
@@ -281,31 +290,66 @@ std::string functionPointerSignature(CXType type, std::map<std::string, std::str
     return encoding;
 }
 
-std::string win64ResultType(CXType type, std::map<std::string, std::string>& layouts) {
+std::string namedPointerType(CXType type, std::map<std::string, std::string>& layouts,
+                             const std::set<std::string>* pointerTypes) {
+    if (!pointerTypes || pointerTypes->empty()) return "";
+    for (auto alias = type; alias.kind == CXType_Elaborated || alias.kind == CXType_Typedef;) {
+        if (alias.kind == CXType_Elaborated) {
+            alias = clang_Type_getNamedType(alias);
+            continue;
+        }
+        const auto declaration = clang_getTypeDeclaration(alias);
+        const auto name = text(clang_getCursorSpelling(declaration));
+        if (!pointerTypes->count(name)) {
+            alias = clang_getTypedefDeclUnderlyingType(declaration);
+            continue;
+        }
+        const auto canonical = clang_getCanonicalType(alias);
+        if (canonical.kind != CXType_Pointer) return "";
+        if (const auto known = layouts.find(name); known != layouts.end())
+            return known->second.rfind("fntype ", 0) == 0 ? "fnref:" + name : "";
+        auto candidate = layouts;
+        candidate.emplace(name, ""); // Reserve the name while resolving record dependencies.
+        const auto pointee = clang_getCanonicalType(clang_getPointeeType(canonical));
+        const auto signature = functionPointerSignature(pointee, candidate, false, pointerTypes, true);
+        if (signature.empty()) return "";
+        candidate.at(name) = "fntype " + name + " " + signature;
+        layouts.swap(candidate);
+        return "fnref:" + name;
+    }
+    return "";
+}
+
+std::string win64ResultType(CXType type, std::map<std::string, std::string>& layouts,
+                            const std::set<std::string>& pointerTypes) {
+    if (auto named = namedPointerType(type, layouts, &pointerTypes); !named.empty()) return named;
     const auto canonical = clang_getCanonicalType(type);
     if (canonical.kind == CXType_Pointer) {
         const auto pointee = clang_getCanonicalType(clang_getPointeeType(canonical));
         if (pointee.kind == CXType_FunctionNoProto) return "fnaddr";
         if (pointee.kind == CXType_FunctionProto) {
             auto candidateLayouts = layouts;
-            auto signature = functionPointerSignature(pointee, candidateLayouts, false);
+            auto signature = functionPointerSignature(pointee, candidateLayouts, false, &pointerTypes);
             if (signature.empty()) return "fnaddr";
             layouts.swap(candidateLayouts);
             return signature;
         }
     }
     auto scalar = abiType(type, true);
-    return scalar.empty() ? abiRecord(type, layouts) : scalar;
+    return scalar.empty() ? abiRecord(type, layouts, false, &pointerTypes) : scalar;
 }
 
-std::string win64ParameterType(CXType type, std::map<std::string, std::string>& layouts) {
+std::string win64ParameterType(CXType type, std::map<std::string, std::string>& layouts,
+                               const std::set<std::string>& pointerTypes) {
+    if (const auto named = namedPointerType(type, layouts, &pointerTypes); !named.empty())
+        return "cbref:" + named.substr(6);
     type = clang_getCanonicalType(type);
     if (type.kind == CXType_Pointer) {
         const auto pointee = clang_getCanonicalType(clang_getPointeeType(type));
-        if (pointee.kind == CXType_FunctionProto) return functionPointerSignature(pointee, layouts, true);
+        if (pointee.kind == CXType_FunctionProto) return functionPointerSignature(pointee, layouts, true, &pointerTypes);
         if (pointee.kind == CXType_Record && !clang_isVolatileQualifiedType(pointee)) {
             auto candidateLayouts = layouts;
-            const auto record = abiRecord(pointee, candidateLayouts, true);
+            const auto record = abiRecord(pointee, candidateLayouts, true, &pointerTypes);
             if (!record.empty()) {
                 layouts.swap(candidateLayouts);
                 return std::string(clang_isConstQualifiedType(pointee) ? "cref:" : "ref:") + record.substr(7);
@@ -313,7 +357,7 @@ std::string win64ParameterType(CXType type, std::map<std::string, std::string>& 
         }
     }
     auto encoded = abiType(type, false);
-    return encoded.empty() ? abiRecord(type, layouts) : encoded;
+    return encoded.empty() ? abiRecord(type, layouts, false, &pointerTypes) : encoded;
 }
 
 struct FunctionImport {
@@ -330,6 +374,8 @@ struct VariableImport {
 };
 
 struct ParseResult {
+    std::set<std::string> pointerTypes;
+    std::map<std::string, std::string> pointerLayouts;
     std::map<std::string, FunctionImport> functions;
     std::map<std::string, VariableImport> variables;
     std::map<std::string, std::string> constants;
@@ -347,6 +393,15 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     if (kind == CXCursor_LinkageSpec || kind == CXCursor_UnexposedDecl || kind == CXCursor_Namespace ||
         kind == CXCursor_EnumDecl)
         return CXChildVisit_Recurse;
+    if (kind == CXCursor_TypedefDecl || kind == CXCursor_TypeAliasDecl) {
+        const auto name = text(clang_getCursorSpelling(cursor));
+        if (output.pointerTypes.count(name) &&
+            namedPointerType(clang_getCursorType(cursor), output.pointerLayouts, &output.pointerTypes).empty()) {
+            output.error = "unsupported C function pointer typedef " + name;
+            return CXChildVisit_Break;
+        }
+        return CXChildVisit_Continue;
+    }
     if (kind == CXCursor_EnumConstantDecl) {
         const auto name = text(clang_getCursorSpelling(cursor));
         auto found = output.constants.find(name);
@@ -435,7 +490,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     const auto returnType = clang_getCursorResultType(cursor);
     std::map<std::string, std::string> layouts;
     const auto returned = vectorcall ? vectorcallType(returnType, true, layouts) :
-        output.allowColor ? win64ResultType(returnType, layouts) : abiType(returnType, true);
+        output.allowColor ? win64ResultType(returnType, layouts, output.pointerTypes) : abiType(returnType, true);
     if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64 && !cVectorcall) ||
         type.kind != CXType_FunctionProto || count < 0 || count > cAttachMaxCallArgs)
         return reject("expected an external C-ABI function with a supported prototype");
@@ -458,7 +513,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         // libclang can preserve the array spelling here; abiType also handles its decay.
         const auto arg = clang_getArgType(type, i);
         const auto encoding = vectorcall ? vectorcallType(arg, false, layouts) :
-            output.allowColor ? win64ParameterType(arg, layouts) : abiType(arg, false);
+            output.allowColor ? win64ParameterType(arg, layouts, output.pointerTypes) : abiType(arg, false);
         if (encoding.empty()) {
             return reject("unsupported parameter " + std::to_string(i + 1) +
                           " of type " + text(clang_getTypeSpelling(arg)));
@@ -634,7 +689,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--function-type TYPEDEF]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -668,21 +723,23 @@ void generate(int argc, char** argv) {
         const bool constant = std::string(argv[i]) == "--constant";
         const bool color = std::string(argv[i]) == "--color";
         const bool variable = std::string(argv[i]) == "--variable";
-        if ((color || variable) && !result.allowColor)
+        const bool functionType = std::string(argv[i]) == "--function-type";
+        if ((color || variable || functionType) && !result.allowColor)
             throw std::runtime_error(std::string(argv[i]) + " currently requires win-x64");
-        if (constant || color || variable) {
+        if (constant || color || variable || functionType) {
             const std::string option = argv[i];
             if (++i == argc || std::string(argv[i]).rfind("--", 0) == 0)
                 throw std::runtime_error(option + " requires a name");
         }
         const std::string argument = argv[i];
-        const auto separator = constant || color ? std::string::npos : argument.find('=');
+        const auto separator = constant || color || functionType ? std::string::npos : argument.find('=');
         const auto name = argument.substr(0, separator);
         const auto symbol = separator == std::string::npos ? name : argument.substr(separator + 1);
         if (!identifier(name) || result.functions.count(name) || result.variables.count(name) ||
-            result.constants.count(name) || colors.count(name))
+            result.constants.count(name) || colors.count(name) || result.pointerTypes.count(name))
             throw std::runtime_error("invalid or duplicate import name " + name);
-        if (color) colors.emplace(name, 0);
+        if (functionType) result.pointerTypes.insert(name);
+        else if (color) colors.emplace(name, 0);
         else if (constant) result.constants.emplace(name, "");
         else {
             const auto suffix = cAttachVectorcallSuffix(symbol);
@@ -695,8 +752,9 @@ void generate(int argc, char** argv) {
     }
     if (result.skipUnsupported && !allExports)
         throw std::runtime_error("--skip-unsupported requires --all-exports");
-    if (!allExports && result.functions.empty() && result.variables.empty() && result.constants.empty() && colors.empty())
-        throw std::runtime_error("select at least one function, variable, or constant");
+    if (!allExports && result.functions.empty() && result.variables.empty() && result.constants.empty() &&
+        colors.empty() && result.pointerTypes.empty())
+        throw std::runtime_error("select at least one function, variable, constant, or function-pointer typedef");
     if (allExports && !verifyDll) throw std::runtime_error("--all-exports requires a local DLL");
     if (!result.variables.empty() && !verifyDll) throw std::runtime_error("--variable requires a local DLL");
     CAttachPEExports exports;
@@ -723,15 +781,18 @@ void generate(int argc, char** argv) {
         throw std::runtime_error("Clang target does not match " + target);
     clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visit, &result);
     if (!result.error.empty()) throw std::runtime_error(result.error);
-    if (allExports && result.functions.empty() && result.variables.empty())
+    for (const auto& name : result.pointerTypes)
+        if (!result.pointerLayouts.count(name)) throw std::runtime_error("C function pointer typedef not found: " + name);
+    if (allExports && result.functions.empty() && result.variables.empty() && result.pointerTypes.empty())
         throw std::runtime_error("no DLL exports match external C declarations in the header");
     for (const auto& [name, reason] : result.skippedFunctions) {
         std::cerr << "cattach-meta: skipped " << name << ": " << reason << '\n';
         result.functions.erase(name);
     }
-    if (result.functions.empty() && result.variables.empty() && result.constants.empty() && colors.empty())
+    if (result.functions.empty() && result.variables.empty() && result.constants.empty() &&
+        colors.empty() && result.pointerTypes.empty())
         throw std::runtime_error("no supported functions remain");
-    std::map<std::string, std::string> recordLayouts;
+    auto recordLayouts = std::move(result.pointerLayouts);
     for (const auto& [name, entry] : result.functions) {
         if (colors.count(name)) throw std::runtime_error(name + ": conflicts with a selected color");
         if (entry.record.empty())
@@ -796,7 +857,7 @@ void generate(int argc, char** argv) {
         const auto& record = entry.second.record;
         return record.find(" fnptr:") != std::string::npos || record.find(" fnaddr") != std::string::npos;
     });
-    const int version = functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
@@ -804,15 +865,24 @@ void generate(int argc, char** argv) {
         if (!written.insert(name).second) return;
         const auto& layout = recordLayouts.at(name);
         std::istringstream fields(layout);
+        const auto dependency = [&](const std::string& type) {
+            if (type.rfind("record:", 0) == 0) emit(emit, type.substr(7));
+            else if (type.rfind("fnref:", 0) == 0) emit(emit, type.substr(6));
+        };
         std::string token;
-        while (fields >> token)
-            if (token.rfind("record:", 0) == 0) {
-                emit(emit, token.substr(7));
-            } else if (token.rfind("array:record:", 0) == 0 || token.rfind("arrayN:record:", 0) == 0 ||
-                       token.rfind("flex:record:", 0) == 0) {
-                const size_t prefix = token.find("record:") + sizeof("record:") - 1;
-                emit(emit, token.substr(prefix, token.rfind(':') - prefix));
+        while (fields >> token) {
+            if (token.rfind("fnptr:", 0) == 0) {
+                std::istringstream signature(token.substr(6));
+                std::string part;
+                while (std::getline(signature, part, ',')) dependency(part);
+            } else if (token.rfind("array:", 0) == 0 || token.rfind("arrayN:", 0) == 0 ||
+                       token.rfind("flex:", 0) == 0) {
+                const size_t first = token.find(':') + 1;
+                dependency(token.substr(first, token.rfind(':') - first));
+            } else {
+                dependency(token);
             }
+        }
         file << layout << '\n';
     };
     for (const auto& [name, layout] : recordLayouts) writeLayout(writeLayout, name);
