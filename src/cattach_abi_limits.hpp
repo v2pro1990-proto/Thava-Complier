@@ -5,6 +5,13 @@
 inline constexpr int cAttachMaxCallArgs = 32;
 inline constexpr int cAttachMaxRecordSize = 512;
 inline constexpr int cAttachMaxArrayElements = 64;
+inline constexpr int cAttachMaxVirtualSlot = 511;
+
+inline bool cAttachMicrosoftSymbol(std::string_view name) {
+    return name.size() > 2 && name.front() == '?' &&
+        name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_?@$") ==
+            std::string_view::npos;
+}
 
 inline constexpr int cAttachVectorBytes(std::string_view name) {
     if (name == "__m128" || name == "__m128d" || name == "__m128i") return 16;

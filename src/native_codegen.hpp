@@ -6806,7 +6806,8 @@ public:
             });
         if (usesAvx) emitRequireCAttachAvx();
         const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
-        const bool indirectResult = resultSize && !result.vectorCount && !cRecordInRegister(resultSize);
+        const bool indirectResult = resultSize && !result.vectorCount &&
+            (info.cppReceiver || !cRecordInRegister(resultSize));
         int32_t resultSlot = 0;
         if (indirectResult || result.vectorCount) {
             if (materialize) {
@@ -6817,7 +6818,7 @@ public:
                 enc.lea_rm_rbp(RAX, area);
             }
             resultSlot = allocateFrameSlot();
-            if (indirectResult) slots.push_back({resultSlot, false});
+            if (indirectResult && !info.cppReceiver) slots.push_back({resultSlot, false});
             enc.mov_mr_rbp(resultSlot, RAX);
         }
         const CAttachType unspecified;
@@ -6839,7 +6840,7 @@ public:
                 directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
                 bytes && constructor ? emitExprRaw(argument, expected, true) :
                 emitExpr(argument, expected);
-            if (bytes && !directRecord && cRecordInRegister(bytes))
+            if (bytes && cRecordInRegister(bytes) && (!directRecord || inner->metadata()->cppReceiver))
                 readCWord(RAX, RAX, 0, bytes);
             if (bytes && !cRecordInRegister(bytes)) {
                 const bool align32 = param.vectorBytes == 32;
@@ -6854,6 +6855,8 @@ public:
                 diag::fail("C arguments exceed the available native frame space.", call.span);
             const auto abiType = variadicArg && fp(actual) ? ThavaType::DOUBLE : expected;
             slots.push_back({slot, fp(abiType)});
+            // MSVC places the member return buffer immediately after this.
+            if (i == 0 && info.cppReceiver && indirectResult) slots.push_back({resultSlot, false});
             if (fp(abiType)) {
                 if (!fp(actual)) enc.cvtsi2sd(XMM0, RAX);
                 if (abiType == ThavaType::FLOAT) {
@@ -6889,7 +6892,28 @@ public:
                 enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
             }
         }
-        if (pointerSlot) {
+        if (info.cppReceiver) {
+            const auto validReceiver = enc.createLabel();
+            enc.test_rr(RCX, RCX);
+            enc.jne(validReceiver);
+            emitThrowCall(nullptr, nullptr, "Cannot call a C++ member with a null object.");
+            enc.bindLabel(validReceiver);
+        }
+        if (info.cppVirtualSlot >= 0) {
+            enc.mov_rm(R11, RCX, 0);
+            const auto validTable = enc.createLabel();
+            enc.test_rr(R11, R11);
+            enc.jne(validTable);
+            emitThrowCall(nullptr, nullptr, "C++ object has a null virtual table.");
+            enc.bindLabel(validTable);
+            enc.mov_rm(R11, R11, info.cppVirtualSlot * 8);
+            const auto validMethod = enc.createLabel();
+            enc.test_rr(R11, R11);
+            enc.jne(validMethod);
+            emitThrowCall(nullptr, nullptr, "C++ virtual method has a null address.");
+            enc.bindLabel(validMethod);
+            enc.call_r(R11);
+        } else if (pointerSlot) {
             enc.mov_rm_rbp(R11, pointerSlot);
             enc.call_r(R11);
         } else {
@@ -6898,6 +6922,7 @@ public:
             enc.call_iat_func(info.dll + ":" + info.symbol);
         }
         enc.add_ri32(RSP, frame);
+        if (info.cppReceiver && indirectResult) enc.mov_rm_rbp(RAX, resultSlot);
         currentFrameOffset = saved;
         if (result.vectorCount) {
             enc.mov_rm_rbp(RAX, resultSlot);

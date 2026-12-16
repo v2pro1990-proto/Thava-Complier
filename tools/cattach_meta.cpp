@@ -378,6 +378,10 @@ struct FunctionImport {
     bool explicitlySelected = false;
     std::map<std::string, std::string> layouts{};
     bool explicitlyAliased = false;
+    bool cpp = false;
+    int virtualSlot = -1;
+    long long objectSize = 0;
+    long long objectAlignment = 0;
 };
 
 struct VariableImport {
@@ -387,6 +391,10 @@ struct VariableImport {
 
 struct ParseResult {
     std::set<std::string> pointerTypes;
+    std::multimap<std::string, std::string> cppAliases;
+    const std::set<std::string>* listCppExports = nullptr;
+    const CAttachPEExports* cppPE = nullptr;
+    std::map<std::string, std::string> cppDeclarations;
     std::map<std::string, std::string> pointerLayouts;
     std::map<std::string, FunctionImport> functions;
     std::map<std::string, VariableImport> variables;
@@ -399,12 +407,179 @@ struct ParseResult {
     bool skipUnsupported = false;
 };
 
+bool hasVirtualBase(CXCursor record) {
+    bool found = false;
+    clang_visitChildren(record, [](CXCursor child, CXCursor, CXClientData data) {
+        if (clang_getCursorKind(child) != CXCursor_CXXBaseSpecifier) return CXChildVisit_Continue;
+        if (!clang_isVirtualBase(child) &&
+            !hasVirtualBase(clang_getTypeDeclaration(clang_getCursorType(child)))) return CXChildVisit_Continue;
+        *static_cast<bool*>(data) = true;
+        return CXChildVisit_Break;
+    }, &found);
+    return found;
+}
+
+std::string cppValueType(CXType type, bool result,
+                         std::map<std::string, std::string>& layouts, const ParseResult& output) {
+    const auto canonical = clang_getCanonicalType(type);
+    if (canonical.kind == CXType_LValueReference || canonical.kind == CXType_RValueReference) {
+        const auto value = clang_getCanonicalType(clang_getPointeeType(canonical));
+        return value.kind == CXType_FunctionProto || value.kind == CXType_FunctionNoProto ? "" : "ptr";
+    }
+    if (auto scalar = abiType(type, result); !scalar.empty()) return scalar;
+    if (canonical.kind == CXType_Record)
+        return abiRecord(type, layouts, false, &output.pointerTypes);
+    if (canonical.kind == CXType_Pointer) {
+        if (result) return win64ResultType(type, layouts, output.pointerTypes);
+        return win64ParameterType(type, layouts, output.pointerTypes);
+    }
+    return "";
+}
+
+int findCppVirtualSlot(const CAttachPEExports& image, CXCursor owner, const std::string& symbol) {
+    const auto function = image.functions.find(symbol);
+    const auto scope = symbol.find('@');
+    const auto scopeEnd = scope == std::string::npos ? scope : symbol.find("@@", scope);
+    if (function == image.functions.end() || scopeEnd == std::string::npos) return -1;
+    const auto vtable = image.virtualTables.find("??_7" + symbol.substr(scope + 1, scopeEnd + 1 - scope) + "6B@");
+    if (vtable == image.virtualTables.end()) return -1;
+
+    const auto definition = clang_getCursorDefinition(owner);
+    if (clang_Cursor_isNull(definition)) return -1;
+    unsigned count = 0;
+    const auto invalid = clang_visitChildren(definition, [](CXCursor child, CXCursor, CXClientData data) {
+        const auto kind = clang_getCursorKind(child);
+        if (kind == CXCursor_CXXBaseSpecifier) return CXChildVisit_Break;
+        if ((kind == CXCursor_CXXMethod || kind == CXCursor_Destructor || kind == CXCursor_ConversionFunction) &&
+            clang_CXXMethod_isVirtual(child)) ++*static_cast<unsigned*>(data);
+        return CXChildVisit_Continue;
+    }, &count);
+    if (invalid || count > vtable->second.size()) return -1;
+
+    // A base-free class has one table and one slot per declared virtual.
+    // Search only those slots and reject folded methods with ambiguous addresses.
+    const auto end = vtable->second.begin() + count;
+    const auto match = std::find(vtable->second.begin(), end, function->second);
+    if (match == end || std::find(std::next(match), end, function->second) != end) return -1;
+    return static_cast<int>(match - vtable->second.begin());
+}
+
+std::string cppFunctionSymbol(CXCursor cursor, CXCursorKind kind) {
+    auto symbol = text(clang_Cursor_getMangling(cursor));
+    if (kind != CXCursor_Destructor || symbol.rfind("??1", 0) == 0) return symbol;
+    auto* names = clang_Cursor_getCXXManglings(cursor);
+    if (!names) return symbol;
+    for (unsigned i = 0; i < names->Count; ++i) {
+        const char* name = clang_getCString(names->Strings[i]);
+        if (name && std::string_view(name).rfind("??1", 0) == 0) {
+            symbol = name;
+            break;
+        }
+    }
+    clang_disposeStringSet(names);
+    return symbol;
+}
+
+CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseResult& output) {
+    const auto symbol = cppFunctionSymbol(cursor, kind);
+    if (!cAttachMicrosoftSymbol(symbol)) return CXChildVisit_Continue;
+    if (output.listCppExports && output.listCppExports->count(symbol)) {
+        auto name = text(clang_getCursorDisplayName(cursor));
+        for (auto scope = clang_getCursorSemanticParent(cursor);
+             !clang_Cursor_isNull(scope) && clang_getCursorKind(scope) != CXCursor_TranslationUnit;
+             scope = clang_getCursorSemanticParent(scope)) {
+            const auto prefix = text(clang_getCursorSpelling(scope));
+            if (!prefix.empty()) name = prefix + "::" + name;
+        }
+        output.cppDeclarations.emplace(symbol, std::move(name));
+    }
+    const auto [begin, end] = output.cppAliases.equal_range(symbol);
+    if (begin == end) return CXChildVisit_Continue;
+    const bool constructor = kind == CXCursor_Constructor;
+    const bool destructor = kind == CXCursor_Destructor;
+    const bool method = kind == CXCursor_CXXMethod || kind == CXCursor_ConversionFunction;
+    const bool member = constructor || destructor || (method && !clang_CXXMethod_isStatic(cursor));
+    const auto owner = clang_getCursorSemanticParent(cursor);
+    const auto type = clang_getCursorType(cursor);
+    const auto count = clang_Cursor_getNumArguments(cursor);
+    const auto convention = clang_getFunctionTypeCallingConv(type);
+    for (auto entry = begin; entry != end; ++entry) {
+        const auto& name = entry->second;
+        auto& selected = output.functions.at(name);
+        auto reject = [&](const std::string& reason) {
+            output.error = name + ": " + reason + declarationLocation(cursor);
+            return CXChildVisit_Break;
+        };
+        if (clang_getCursorLinkage(cursor) != CXLinkage_External || type.kind != CXType_FunctionProto ||
+            (convention != CXCallingConv_C && convention != CXCallingConv_Win64) ||
+            clang_Cursor_isVariadic(cursor) || count < 0 || count + member > cAttachMaxCallArgs)
+            return reject("expected a fixed external C++ signature using the default MSVC x64 convention");
+        if ((method || constructor || destructor) && clang_getCXXAccessSpecifier(cursor) != CX_CXXPublic)
+            return reject("expected a public C++ member");
+        if (selected.virtualSlot != -1 && (!method || !clang_CXXMethod_isVirtual(cursor)))
+            return reject("--cpp-virtual requires a virtual C++ method declaration");
+        if (selected.virtualSlot != -1) {
+            const auto inferred = output.cppPE ? findCppVirtualSlot(*output.cppPE, owner, symbol) : -1;
+            if (selected.virtualSlot == -2) {
+                if (inferred < 0) return reject("could not verify the vtable slot; use ALIAS=SLOT:EXPORT");
+                selected.virtualSlot = inferred;
+            } else if (inferred >= 0 && inferred != selected.virtualSlot) {
+                return reject("vtable slot differs from the DLL export table");
+            }
+        }
+        if (selected.virtualSlot < 0 && method &&
+            clang_CXXMethod_isVirtual(cursor) && clang_CXXMethod_isPureVirtual(cursor))
+            return reject("a pure virtual method requires --cpp-virtual and its vtable slot");
+        if (constructor || destructor) {
+            const auto definition = clang_getCursorDefinition(owner);
+            if (clang_Cursor_isNull(definition) ||
+                (constructor && clang_CXXRecord_isAbstract(definition)) || hasVirtualBase(definition))
+                return reject("expected a concrete constructor or complete destructor without virtual bases");
+            if ((constructor && symbol.rfind("??0", 0) != 0) || (destructor && symbol.rfind("??1", 0) != 0))
+                return reject("expected a complete constructor or non-deleting destructor");
+            if (constructor) {
+                const auto ownerType = clang_getCursorType(definition);
+                selected.objectSize = clang_Type_getSizeOf(ownerType);
+                selected.objectAlignment = clang_Type_getAlignOf(ownerType);
+                if (selected.objectSize <= 0 || selected.objectAlignment <= 0)
+                    return reject("could not determine the complete C++ object layout");
+            }
+        }
+        std::map<std::string, std::string> layouts;
+        const auto resultType = clang_getCursorResultType(cursor);
+        const auto result = constructor || destructor ? "void" : cppValueType(resultType, true, layouts, output);
+        if (result.empty()) return reject("unsupported C++ result " + text(clang_getTypeSpelling(resultType)));
+        const auto tag = selected.virtualSlot >= 0 ? "cppvirtual " : member ? "cppmethod " : "cppfn ";
+        auto record = std::string(tag) + name + " " + symbol;
+        if (selected.virtualSlot >= 0) record += " " + std::to_string(selected.virtualSlot);
+        record += " " + result;
+        if (member) record += " ptr";
+        for (int i = 0; i < count; ++i) {
+            const auto arg = clang_getArgType(type, i);
+            const auto encoded = cppValueType(arg, false, layouts, output);
+            if (encoded.empty()) return reject("unsupported C++ parameter " + std::to_string(i + 1) +
+                                                " of type " + text(clang_getTypeSpelling(arg)));
+            record += " " + encoded;
+        }
+        if (!selected.record.empty() && selected.record != record) return reject("conflicting C++ declarations");
+        selected.record = std::move(record);
+        selected.layouts = std::move(layouts);
+    }
+    return CXChildVisit_Continue;
+}
+
 CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     auto& output = *static_cast<ParseResult*>(data);
     const auto kind = clang_getCursorKind(cursor);
     if (kind == CXCursor_LinkageSpec || kind == CXCursor_UnexposedDecl || kind == CXCursor_Namespace ||
-        kind == CXCursor_EnumDecl)
+        kind == CXCursor_EnumDecl || ((!output.cppAliases.empty() || output.listCppExports) &&
+        (kind == CXCursor_StructDecl || kind == CXCursor_ClassDecl || kind == CXCursor_UnionDecl)))
         return CXChildVisit_Recurse;
+    if ((!output.cppAliases.empty() || output.listCppExports) &&
+        (kind == CXCursor_FunctionDecl || kind == CXCursor_CXXMethod ||
+         kind == CXCursor_Constructor || kind == CXCursor_Destructor || kind == CXCursor_ConversionFunction)) {
+        if (visitCppFunction(cursor, kind, output) == CXChildVisit_Break) return CXChildVisit_Break;
+    }
     if (kind == CXCursor_TypedefDecl || kind == CXCursor_TypeAliasDecl) {
         const auto name = text(clang_getCursorSpelling(cursor));
         if (output.pointerTypes.count(name) &&
@@ -487,7 +662,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         found = output.functions.emplace(name, FunctionImport{name, ""}).first;
     }
     auto& selected = found->second;
-    if (output.skippedFunctions.count(name)) return CXChildVisit_Continue;
+    if (selected.cpp || output.skippedFunctions.count(name)) return CXChildVisit_Continue;
     auto reject = [&](std::string reason) {
         reason += declarationLocation(cursor);
         if (output.skipUnsupported && !selected.explicitlySelected) {
@@ -704,7 +879,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--function-type TYPEDEF]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -739,9 +914,10 @@ void generate(int argc, char** argv) {
         const bool color = std::string(argv[i]) == "--color";
         const bool variable = std::string(argv[i]) == "--variable";
         const bool functionType = std::string(argv[i]) == "--function-type";
-        if ((color || variable || functionType) && !result.allowColor)
+        const bool virtualMethod = std::string(argv[i]) == "--cpp-virtual";
+        if ((color || variable || functionType || virtualMethod) && !result.allowColor)
             throw std::runtime_error(std::string(argv[i]) + " currently requires win-x64");
-        if (constant || color || variable || functionType) {
+        if (constant || color || variable || functionType || virtualMethod) {
             const std::string option = argv[i];
             if (++i == argc || std::string(argv[i]).rfind("--", 0) == 0)
                 throw std::runtime_error(option + " requires a name");
@@ -749,7 +925,25 @@ void generate(int argc, char** argv) {
         const std::string argument = argv[i];
         const auto separator = constant || color || functionType ? std::string::npos : argument.find('=');
         const auto name = argument.substr(0, separator);
-        const auto symbol = separator == std::string::npos ? name : argument.substr(separator + 1);
+        auto symbol = separator == std::string::npos ? name : argument.substr(separator + 1);
+        int virtualSlot = -1;
+        if (virtualMethod) {
+            const auto colon = symbol.find(':');
+            if (colon == std::string::npos) {
+                virtualSlot = -2;
+            } else {
+                if (!colon || colon > 3 || symbol.find_first_not_of("0123456789") != colon)
+                    throw std::runtime_error("--cpp-virtual expects ALIAS=[SLOT:]DECORATED_EXPORT");
+                virtualSlot = std::stoi(symbol.substr(0, colon));
+                if (virtualSlot > cAttachMaxVirtualSlot)
+                    throw std::runtime_error("C++ virtual slot exceeds the supported range");
+                symbol.erase(0, colon + 1);
+            }
+        }
+        const bool cpp = cAttachMicrosoftSymbol(symbol);
+        if ((cpp || virtualMethod) && (!cpp || !result.allowColor || !verifyDll || variable ||
+                                      separator == std::string::npos))
+            throw std::runtime_error("C++ imports require a Windows x64 DLL and an alias for the MSVC symbol");
         if (!identifier(name) || result.functions.count(name) || result.variables.count(name) ||
             result.constants.count(name) || colors.count(name) || result.pointerTypes.count(name))
             throw std::runtime_error("invalid or duplicate import name " + name);
@@ -759,10 +953,14 @@ void generate(int argc, char** argv) {
         else {
             const auto suffix = cAttachVectorcallSuffix(symbol);
             const bool decorated = suffix != std::string::npos && identifier(symbol.substr(0, suffix));
-            if (!identifier(symbol) && (variable || !decorated))
+            if (!identifier(symbol) && !cpp && (variable || !decorated))
                 throw std::runtime_error("invalid export name for " + name + ": " + symbol);
             if (variable) result.variables.emplace(name, VariableImport{symbol, ""});
-            else result.functions.emplace(name, FunctionImport{symbol, "", true, {}, separator != std::string::npos});
+            else {
+                result.functions.emplace(name, FunctionImport{symbol, "", true, {},
+                    separator != std::string::npos, cpp, virtualSlot});
+                if (cpp) result.cppAliases.emplace(symbol, name);
+            }
         }
     }
     if (result.skipUnsupported && !allExports)
@@ -775,7 +973,10 @@ void generate(int argc, char** argv) {
     CAttachPEExports exports;
     if (verifyDll) {
         try {
-            exports = CAttachPE{}.readExports(dllPath, target == "win-arm64");
+            const bool inspectVirtualTables = std::any_of(result.functions.begin(), result.functions.end(),
+                [](const auto& entry) { return entry.second.virtualSlot != -1; });
+            exports = CAttachPE{}.readExports(dllPath, target == "win-arm64", inspectVirtualTables);
+            if (inspectVirtualTables) result.cppPE = &exports;
         } catch (const std::runtime_error& error) {
             throw std::runtime_error(dllPath.string() + ": " + error.what());
         }
@@ -811,8 +1012,22 @@ void generate(int argc, char** argv) {
     for (const auto& [name, entry] : result.functions) {
         if (colors.count(name)) throw std::runtime_error(name + ": conflicts with a selected color");
         if (entry.record.empty())
-            throw std::runtime_error("function declaration not found: " + name + " (expected external C linkage)");
-        if (verifyDll && !exports.names.count(entry.symbol))
+            throw std::runtime_error(entry.cpp ? "C++ declaration not found for " + name + ": " + entry.symbol :
+                                     "function declaration not found: " + name + " (expected external C linkage)");
+        if (entry.cpp) {
+            if (entry.virtualSlot < 0 && exports.data.count(entry.symbol))
+                throw std::runtime_error("expected a C++ function export for " + name);
+            if (entry.objectSize) {
+                for (const auto& [suffix, value] : {std::pair{"_size", entry.objectSize},
+                                                     std::pair{"_align", entry.objectAlignment}}) {
+                    const auto constant = name + suffix;
+                    if (result.functions.count(constant) || result.variables.count(constant) ||
+                        colors.count(constant) || !result.constants.emplace(constant, std::to_string(value)).second)
+                        throw std::runtime_error("C++ constructor constant conflicts with import " + constant);
+                }
+            }
+        }
+        if (verifyDll && entry.virtualSlot < 0 && !exports.names.count(entry.symbol))
             throw std::runtime_error(dllPath.string() + ": missing named export " + entry.symbol +
                                      (entry.symbol == name ? "" : " for " + name));
         for (const auto& [typeName, layout] : entry.layouts) {
@@ -882,7 +1097,7 @@ void generate(int argc, char** argv) {
         return line.rfind("vcfn ", 0) == 0 &&
             (line.find(" fnref:") != std::string::npos || line.find(" cbref:") != std::string::npos);
     });
-    const int version = extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
@@ -924,11 +1139,28 @@ void generate(int argc, char** argv) {
                   << result.skippedFunctions.size() << " unsupported function(s)\n";
 }
 
+void listCppExports(int argc, char** argv) {
+    if (argc < 4 || (argc > 4 && std::string_view(argv[4]) != "--"))
+        throw std::runtime_error("usage: cattach-meta --list-cpp HEADER DLL [-- CLANG_FLAGS...]");
+    const auto exports = CAttachPE{}.readExports(argv[3], false);
+    std::vector<const char*> options{"-x", "c++", "-std=c++17"};
+    for (int i = 5; i < argc; ++i) options.push_back(argv[i]);
+    options.push_back("--target=x86_64-pc-windows-msvc");
+    TranslationUnit tu;
+    parseHeader(tu, argv[2], options);
+    ParseResult result;
+    result.listCppExports = &exports.names;
+    clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visit, &result);
+    for (const auto& [symbol, declaration] : result.cppDeclarations)
+        std::cout << declaration << '\t' << symbol << '\n';
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
-        generate(argc, argv);
+        if (argc > 1 && std::string_view(argv[1]) == "--list-cpp") listCppExports(argc, argv);
+        else generate(argc, argv);
     } catch (const std::exception& error) {
         std::cerr << "cattach-meta: " << error.what() << '\n';
         return 1;

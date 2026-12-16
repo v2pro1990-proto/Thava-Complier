@@ -1,0 +1,22 @@
+thava-c-abi 17
+target win-x64
+library cpp_fixture.dll
+record Packet 24 8 total i64 0 value f64 8 state i32 16
+record Tiny 4 4 value i32 0
+cppmethod add ?add@Meter@demo@@QEAAHH@Z i32 ptr i32
+cppfn alive ?alive@Meter@demo@@SAHXZ i32
+cppmethod base_score ?score@Meter@demo@@UEBAHH@Z i32 ptr i32
+cppmethod close_meter ??1BoostMeter@demo@@UEAA@XZ void ptr
+cppmethod current ?current@Meter@demo@@QEBAAEBHXZ ptr ptr
+cppfn mix_int ?mix@demo@@YAHHH@Z i32 i32 i32
+cppfn mix_real ?mix@demo@@YANNM@Z f64 f64 f32
+cppmethod open_meter ??0BoostMeter@demo@@QEAA@H@Z void ptr i32
+cppfn read_ref ?read@demo@@YAHAEBH@Z i32 ptr
+cppfn read_tiny ?read_tiny@demo@@YAHUTiny@1@@Z i32 record:Tiny
+cppmethod report ?report@Meter@demo@@QEBA?AUPacket@2@HN@Z record:Packet ptr i32 f64
+cppvirtual score ?score@Meter@demo@@UEBAHH@Z 0 i32 ptr i32
+cppmethod snapshot ?snapshot@Meter@demo@@QEBA?AUTiny@2@H@Z record:Tiny ptr i32
+cppfn update ?update@demo@@YA?AUPacket@1@U21@H@Z record:Packet record:Packet i32
+cppvirtual weight ?weight@Meter@demo@@UEBANNN@Z 1 f64 ptr f64 f64
+const open_meter_align 8
+const open_meter_size 16

@@ -33,6 +33,8 @@ struct CAttachFunction {
     std::vector<CAttachType> params;
     bool variadic = false;
     bool vectorcall = false;
+    bool cppReceiver = false;
+    int cppVirtualSlot = -1;
 
     bool acceptsArgumentCount(size_t count) const {
         return count <= cAttachMaxCallArgs && (variadic ? count >= params.size() : count == params.size());
@@ -300,7 +302,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool extendedPointers = line == "thava-c-abi 16";
+    const bool cppFunctions = line == "thava-c-abi 17";
+    const bool extendedPointers = cppFunctions || line == "thava-c-abi 16";
     const bool namedPointers = extendedPointers || line == "thava-c-abi 15";
     const bool functionPointers = namedPointers || line == "thava-c-abi 14";
     const bool flexibleArrays = functionPointers || line == "thava-c-abi 13";
@@ -315,7 +318,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 16.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 17.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -461,17 +464,32 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             continue;
         }
         const bool vectorcall = keyword == "vcfn" && vectorcallSignatures;
-        if ((keyword != "fn" && !vectorcall) || !(record >> name >> symbol >> result) || !cAttachIdentifier(name))
+        const bool cppVirtual = cppFunctions && keyword == "cppvirtual";
+        const bool cppReceiver = cppVirtual || (cppFunctions && keyword == "cppmethod");
+        const bool cpp = cppReceiver || (cppFunctions && keyword == "cppfn");
+        if ((keyword != "fn" && !vectorcall && !cpp) || !(record >> name >> symbol) || !cAttachIdentifier(name))
             error("invalid function record.");
+        int virtualSlot = -1;
+        if (cppVirtual) {
+            std::string index;
+            if (!(record >> index) || index.size() > 3 || index.find_first_not_of("0123456789") != std::string::npos)
+                error("invalid C++ virtual slot.");
+            virtualSlot = std::stoi(index);
+            if (virtualSlot > cAttachMaxVirtualSlot) error("invalid C++ virtual slot.");
+        }
+        if (!(record >> result)) error("missing function result.");
         const auto suffix = cAttachVectorcallSuffix(symbol);
-        if (!cAttachIdentifier(symbol) &&
-            (!vectorcall || suffix == std::string::npos || !cAttachIdentifier(symbol.substr(0, suffix))))
-            error("invalid C function export name.");
+        if (cpp ? !cAttachMicrosoftSymbol(symbol) :
+            (!cAttachIdentifier(symbol) &&
+             (!vectorcall || suffix == std::string::npos || !cAttachIdentifier(symbol.substr(0, suffix)))))
+            error("invalid function export name.");
         CAttachFunction signature{dll, symbol,
             vectorcall && result.rfind("fnref:", 0) != 0 ?
                          parseCAttachVectorcallType(result, true, input.span, declaredRecords, vectors, wideVectors) :
                          parseCAttachResult(result, input.span, colors, declaredRecords, functionPointers, declaredPointers), {}};
         signature.vectorcall = vectorcall;
+        signature.cppReceiver = cppReceiver;
+        signature.cppVirtualSlot = virtualSlot;
         std::string param;
         while (record >> param) {
             if (variadicSignatures && !vectorcall && param == "...") {
@@ -488,6 +506,9 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                                       declaredPointers));
         }
         const auto key = cAttachImportKey(input.path, name);
+        if (cppReceiver && (signature.params.empty() || !signature.params.front().isPointerHandle() ||
+                            signature.variadic))
+            error("invalid C++ receiver signature.");
         if (cAttachImportExists(key)) error("duplicate C function " + name + ".");
         g_cMetadataFunctions.emplace(key, std::move(signature));
         ++count;

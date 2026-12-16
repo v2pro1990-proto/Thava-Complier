@@ -895,7 +895,7 @@ cons.out(c.vendor_add(20, 22))
 
 Build with `thavac example.thv --target win-x64 --native -o example.exe` and place the matching DLL alongside the executable. Windows resolves the DLL and its named exports when starting the executable. Consumers need only Thava and the DLL with its runtime dependencies. The metadata sidecar and libclang are build inputs for their respective steps.
 
-The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Standalone 64-bit unsigned parameters and results such as `uint64_t` and `size_t` use `u64`, with results exposed as `<uint64>`. Existing `u8`, `u16` and `u32` signatures keep their current Thava types. Mangled C++ functions remain unsupported. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
+The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Standalone 64-bit unsigned parameters and results such as `uint64_t` and `size_t` use `u64`, with results exposed as `<uint64>`. Existing `u8`, `u16` and `u32` signatures keep their current Thava types. Version 17 adds selected decorated MSVC C++ exports on Native Windows x64. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
 
 The original header form of `@cattach` retains its C++ backend behavior. Use one import form per build. C ABI sidecars and Thava module sidecars both use `.thdmeta` and have distinct contents and directives.
 
@@ -1125,6 +1125,48 @@ A selected variadic C typedef can be called through `.call(...)`, with the
 usual C promotions for arguments after the fixed parameters. Provide an
 external C function or an address for a variadic callback. Thava-defined
 callbacks have fixed parameter lists.
+
+#### Direct MSVC C++ imports on Windows x64
+
+Use `cattach-meta --list-cpp HEADER DLL` to list the C++ declarations whose
+decorated symbols match a local MSVC DLL. Select an overload by giving its
+symbol a Thava alias. The converter checks the header and DLL, then writes the
+exact symbol and ABI signature to a version 17 sidecar.
+
+```powershell
+cattach-meta --list-cpp cpp_fixture.hpp cpp_fixture.dll
+cattach-meta win-x64 cpp_fixture.hpp cpp_fixture.dll model.thdmeta 'mix_int=?mix@demo@@YAHHH@Z' 'mix_real=?mix@demo@@YANNM@Z' 'open_meter=??0BoostMeter@demo@@QEAA@H@Z' 'close_meter=??1BoostMeter@demo@@UEAA@XZ' --cpp-virtual 'score=?score@Meter@demo@@UEBAHH@Z'
+```
+
+```thava
+@cattach "model.thdmeta" as "model"
+cons.out(model.mix_int(20, 22), model.mix_real(4.5, 2.5))
+
+<int64> object = clib.alloc(model.open_meter_size)
+model.open_meter(object, 40)
+cons.out(model.score(object, 7))
+model.close_meter(object)
+clib.free_mem(object)
+```
+
+An instance method takes the object address as its first argument. A selected
+constructor exposes `<alias>_size` and `<alias>_align`. Allocate suitably
+aligned storage before construction and call the matching destructor before
+releasing caller-owned storage. Use the DLL's own release API for objects the
+DLL owns. C++ references are passed as address handles. Trivial C-compatible
+records can pass by value, and an instance method returning one uses the MSVC
+return buffer after the object pointer.
+
+An ordinary import calls the named implementation directly. Use
+`--cpp-virtual ALIAS=SYMBOL` for dynamic dispatch when the tool can verify
+the slot against the declaring class's exported MSVC vtable. Otherwise use
+`--cpp-virtual ALIAS=SLOT:SYMBOL` with the zero-based slot from the matching
+DLL's layout. Pass the address of the correct class subobject. The converter
+rejects an explicit slot when it contradicts a slot it can verify.
+
+This path supports the default MSVC x64 convention. Nontrivial C++ values can
+be handled through pointers or references. Constructors and destructors with
+virtual bases are rejected, and C++ exceptions must be handled inside the DLL.
 
 #### Windows x64 ABI verification
 

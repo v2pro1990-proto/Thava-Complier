@@ -1,0 +1,68 @@
+"""Compare native calls into MSVC C++ exports with a C++ reference executable."""
+from pathlib import Path
+import shutil
+import sys
+from tempfile import TemporaryDirectory
+
+from cattach_verify import run
+
+
+ATTACH = '@cattach "cpp.thdmeta" as "demo"\n'
+PROGRAM = """
+cons.out(demo.mix_int(20, 22))
+cons.out(demo.mix_real(4.5, 2.5))
+<Packet> work = Packet(10000000000, 1.5, 7)
+<Packet> result = demo.update(work, 5)
+cons.out(result.total, result.value, result.state)
+<int64> object = clib.alloc(demo.open_meter_size)
+demo.open_meter(object, 40)
+cons.out(demo.alive(), demo.add(object, 2))
+cons.out(demo.read_ref(demo.current(object)))
+cons.out(demo.read_tiny(demo.snapshot(object, 8)))
+<Packet> report = demo.report(object, 5, 0.5)
+cons.out(report.total, report.value, report.state)
+cons.out(demo.score(object, 7), demo.weight(object, 2.0, 0.5), demo.base_score(object, 7))
+demo.close_meter(object)
+clib.free_mem(object)
+cons.out(demo.alive())
+"""
+
+
+def cpp_converter_args(metadata):
+    options = []
+    for line in metadata.read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if fields[0] == "cppvirtual":
+            _, name, symbol, slot, *_ = fields
+            options.extend(["--cpp-virtual", f"{name}={symbol}" if name == "score" else f"{name}={slot}:{symbol}"])
+        elif fields[0] in ("cppfn", "cppmethod"):
+            _, name, symbol, *_ = fields
+            options.append(f"{name}={symbol}")
+    return options
+
+
+def verify(compiler, metadata, dll, reference):
+    expected = run([reference], reference.parent).stdout.splitlines()
+    assert expected == ["42", "11.25", "10000000005 7.5 2", "1 42", "42", "50", "47 21 5", "149 84.75 49", "0"], expected
+    with TemporaryDirectory() as folder:
+        work = Path(folder)
+        shutil.copyfile(metadata, work / "cpp.thdmeta")
+        shutil.copyfile(dll, work / dll.name)
+        source = work / "cpp.thv"
+        output = work / "cpp.exe"
+        command = [compiler, source, "--target", "win-x64", "--native", "-o", output]
+        source.write_text(ATTACH + PROGRAM, encoding="utf-8")
+        for level in ("-O0", "-O3"):
+            run([*command, level], work)
+            actual = run([output], work).stdout.splitlines()
+            assert actual[:len(expected)] == expected, (level, expected, actual)
+        for expression in ("demo.add(none, 1)", "demo.score(none, 1)"):
+            source.write_text(ATTACH + expression + "\n", encoding="utf-8")
+            run(command, work)
+            failure = run([output], work, check=False)
+            assert failure.returncode == 1 and "null object" in failure.stdout + failure.stderr, failure
+
+
+if __name__ == "__main__":
+    verify(*(Path(arg).resolve() for arg in sys.argv[1:]))
+    print("C++ overloads, POD records, references, lifetime and virtual dispatch match MSVC")

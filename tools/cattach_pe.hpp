@@ -1,10 +1,13 @@
 #pragma once
 
+#include "../src/cattach_abi_limits.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -14,6 +17,8 @@
 struct CAttachPEExports {
     std::set<std::string> names;
     std::set<std::string> data;
+    std::map<std::string, std::uint32_t> functions;
+    std::map<std::string, std::vector<std::uint32_t>> virtualTables;
 };
 
 class CAttachPE {
@@ -62,21 +67,19 @@ class CAttachPE {
         return pos;
     }
 
-    bool isDataRva(std::uint32_t rva) const {
+    std::uint32_t sectionFlags(std::uint32_t rva) const {
         for (unsigned i = 0; i < count; ++i) {
             const auto section = sections + i * 40;
             const auto address = read(section + 12, 4);
             const auto size = std::max(read(section + 8, 4), read(section + 16, 4));
             if (rva < address || rva - address >= size) continue;
-            constexpr std::uint32_t readable = 0x40000000;
-            constexpr std::uint32_t executable = 0x20000000;
-            return (read(section + 36, 4) & (readable | executable)) == readable;
+            return read(section + 36, 4);
         }
-        return false;
+        return 0;
     }
 
 public:
-    CAttachPEExports readExports(const std::filesystem::path& dll, bool arm64) {
+    CAttachPEExports readExports(const std::filesystem::path& dll, bool arm64, bool inspectVirtualTables = false) {
         std::ifstream stream(dll, std::ios::binary);
         if (!stream) throw std::runtime_error("cannot open DLL");
         bytes.assign(std::istreambuf_iterator<char>(stream), {});
@@ -109,6 +112,9 @@ public:
         const auto nameTable = table(read(directory + 32, 4), names, 4);
         const auto ordinalTable = table(read(directory + 36, 4), names, 2);
         CAttachPEExports exports;
+        constexpr std::uint32_t readable = 0x40000000;
+        constexpr std::uint32_t executable = 0x20000000;
+        const auto imageBase = std::uint64_t(read(opt + 24, 4)) | (std::uint64_t(read(opt + 28, 4)) << 32);
         for (std::size_t i = 0; i < names; ++i) {
             const auto ordinal = read(ordinalTable + 2 * i, 2);
             if (ordinal >= addresses) invalid();
@@ -121,7 +127,26 @@ public:
             const std::string name(reinterpret_cast<const char*>(bytes.data() + pos), length);
             exports.names.insert(name);
             const bool forwarded = address >= exportRva && address - exportRva < exportSize;
-            if (!forwarded && isDataRva(address)) exports.data.insert(name);
+            if (forwarded) continue;
+            const auto flags = sectionFlags(address);
+            if ((flags & (readable | executable)) == readable) {
+                exports.data.insert(name);
+                if (inspectVirtualTables && name.rfind("??_7", 0) == 0) {
+                    const auto [start, available] = region(address);
+                    const auto slots = std::min(available / 8, static_cast<std::size_t>(cAttachMaxVirtualSlot + 1));
+                    auto& entries = exports.virtualTables[name];
+                    for (std::size_t slot = 0; slot < slots; ++slot) {
+                        const auto offset = start + slot * 8;
+                        const auto va = std::uint64_t(read(offset, 4)) | (std::uint64_t(read(offset + 4, 4)) << 32);
+                        if (va < imageBase || va - imageBase > UINT32_MAX) break;
+                        const auto rva = static_cast<std::uint32_t>(va - imageBase);
+                        if (!(sectionFlags(rva) & executable)) break;
+                        entries.push_back(rva);
+                    }
+                }
+            } else if (inspectVirtualTables && (flags & executable)) {
+                exports.functions.emplace(name, address);
+            }
         }
         return exports;
     }
