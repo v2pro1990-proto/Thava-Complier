@@ -968,9 +968,12 @@ signatures. Pass a locally defined Thava function by name, for example
 callback and signed 64-bit values, or the matching unsigned width for an unsigned
 value. The callback address is stable for a given function and C signature, so it
 can be passed again to an unregister function. Use `none` when the C API accepts
-a null callback. Callbacks can be invoked synchronously or stored and invoked later
-on the same thread. Keep any userdata alive until registration is cleared.
-Callbacks on foreign threads and exceptions crossing DLL frames are unsupported.
+a null callback. A DLL can invoke a callback immediately, store it for later,
+or call it on one of its worker threads after Thava initializes. Keep the
+callback and its userdata alive until registration is cleared and all pending
+calls finish. Coordinate shared mutable state with the DLL. Handle Thava
+exceptions inside the callback. An unhandled exception terminates the process
+with the normal runtime diagnostic.
 
 Windows x64 metadata version 7 supports C variadic exports with at least one fixed
 parameter. Call them with regular Thava syntax. Extra `<fl>` values are promoted to
@@ -1062,8 +1065,7 @@ within the allocated capacity and keep ownership with Thava. DLL-owned pointers
 returned by C functions use numeric handles.
 
 With `--skip-unsupported`, the converter reports the function name, reason,
-and declaration location when available. Variadic callbacks and
-`__vectorcall` callbacks are outside this support.
+and declaration location when available.
 
 Windows x64 C ABI metadata version 14 preserves the fixed signature of a
 function pointer returned by a C export. Use `.call(...)` directly on the
@@ -1100,6 +1102,29 @@ cons.out(get_id.call())
 The same explicit binding works with addresses from `SDL_LoadFunction`. Choose
 the typedef that matches the actual C function and keep its library loaded while
 the pointer is in use. A call through a null pointer raises `RuntimeError`.
+
+Version 16 extends selected typedefs to signatures that take or return other
+selected function pointers, plus `__vectorcall` typedefs for 128-bit and
+256-bit vectors and homogeneous vector aggregates. Pass `--function-type`
+for each typedef used by such a signature. Use the existing binding
+`Type(function)` with a locally defined Thava function to create a callback
+with that signature, then store it, pass it to the DLL or call it with
+`.call(...)`. Passing the function by name to a C parameter with that
+signature uses the same callback entry point.
+
+```thava
+<int64> func double_value(<int64> value) {
+    return value * 2
+}
+
+<TransformFn> transform = TransformFn(double_value)
+cons.out(transform.call(21))
+```
+
+A selected variadic C typedef can be called through `.call(...)`, with the
+usual C promotions for arguments after the fixed parameters. Provide an
+external C function or an address for a variadic callback. Thava-defined
+callbacks have fixed parameter lists.
 
 #### Windows x64 ABI verification
 

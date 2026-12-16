@@ -3976,6 +3976,7 @@ public:
 // AST node for explicit type cast / type annotation
 class CastNode : public ASTNode {
 public:
+    bool cCallbackBinding = false;
     ThavaType targetType;
     std::string customTarget; // "int64" / "int16" for integer widths
     ASTPtr expr;
@@ -4003,8 +4004,12 @@ public:
         diag::Scope location(span);
         if (targetType == ThavaType::CUSTOM && g_cFunctionPointerTypes.count(customTarget)) {
             const auto type = expr->getType(env);
-            if (type != ThavaType::INT && type != ThavaType::NONE)
-                diag::fail("Binding a C function pointer requires an address or none.", expr->span);
+            const auto* fn = dynamic_cast<const VarNode*>(expr.get());
+            cCallbackBinding = type == ThavaType::FUNC && fn && !env->count(fn->getName()) &&
+                g_funcReturnTypes.count(fn->getName());
+            if (type != ThavaType::INT && type != ThavaType::NONE && !cCallbackBinding)
+                diag::fail("Binding a C function pointer requires an address, none, or a locally defined Thava function.",
+                           expr->span);
             return targetType;
         }
         unsignedBits = unsignedWidth(customTarget);
@@ -4880,6 +4885,10 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                     }
                     if (!param.readOnly) rejectConstTargetWrite(*env, arg);
                 }
+                if (!param.pointerName.empty() &&
+                    resolveTargetClass(arg, env, currentClassName, currentBaseClassName) != param.pointerName)
+                    diag::fail("Expected C function pointer <" + param.pointerName + "> in " +
+                               call->displayName + ".", arg->span);
                 const auto& record = param.recordName;
                 if (!record.empty() && resolveTargetClass(arg, env, currentClassName, currentBaseClassName) != record)
                     diag::fail("Invalid argument " + std::to_string(i + 1) + " for " + call->displayName +

@@ -40,6 +40,8 @@ int main(void) {
     printf("%.10g\n%.10g\n", lane(quad.values[3], 5), lane(avx_fold(avx_quad(a)), 7));
     const __m128 cascade = avx_cascade(quad, b, low, pair, pair, 2.0);
     printf("%.10g\n", cascade.m128_f32[0]);
+    printf("%.10g\n", lane(avx_get_add()(a, b), 7));
+    printf("%.10g\n", lane(avx_call_add(avx_add, a, b), 7));
     return 0;
 }
 
@@ -47,6 +49,12 @@ int main(void) {
 
 __m256 __vectorcall avx_add(__m256 a, __m256 b) {
     return _mm256_add_ps(a, b);
+}
+
+WideVecFn avx_get_add(void) { return avx_add; }
+
+__m256 __vectorcall avx_call_add(WideVecFn fn, __m256 a, __m256 b) {
+    return fn(a, b);
 }
 
 __m256d __vectorcall avx_add_d(__m256d a, __m256d b) {

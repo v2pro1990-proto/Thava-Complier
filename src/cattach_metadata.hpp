@@ -159,18 +159,24 @@ inline CAttachType parseCAttachType(const std::string& name, bool result, Source
     diag::fail("Unsupported C ABI type in metadata: " + name, span);
 }
 
+inline std::vector<CAttachType> cAttachCallbackTypes(const CAttachFunction& signature) {
+    std::vector<CAttachType> types{signature.result};
+    for (auto param : signature.params) {
+        // In the reverse direction a C string arrives as an address.
+        if (param.type == ThavaType::STRING) param = {ThavaType::INT, 64};
+        types.push_back(std::move(param));
+    }
+    return types;
+}
+
 inline CAttachType parseCAttachParameter(const std::string& name, SourceSpan span, bool colors,
                                              const std::set<std::string>& records, bool foreignReferences, bool recordCallbacks,
                                              const std::set<std::string>& pointers) {
     if (name.rfind("cbref:", 0) == 0 && pointers.count(name.substr(6))) {
         CAttachType value{ThavaType::FUNC};
         value.pointerName = name.substr(6);
-        const auto& signature = *g_cFunctionPointerTypes.at(value.pointerName).signature;
-        value.callback.push_back(signature.result);
-        for (auto param : signature.params) {
-            if (param.type == ThavaType::STRING) param = {ThavaType::INT, 64};
-            value.callback.push_back(std::move(param));
-        }
+        value.pointee = g_cFunctionPointerTypes.at(value.pointerName).signature;
+        value.callback = cAttachCallbackTypes(*value.pointee);
         return value;
     }
     if (foreignReferences && (name.rfind("ref:", 0) == 0 || name.rfind("cref:", 0) == 0)) {
@@ -202,21 +208,36 @@ inline CAttachType parseCAttachParameter(const std::string& name, SourceSpan spa
     return parseCAttachType(name, false, span, colors, &records, &pointers);
 }
 
+inline CAttachType parseCAttachVectorcallType(const std::string& name, bool result, SourceSpan span,
+                                             const std::set<std::string>& records, bool vectors, bool wideVectors);
+
 inline std::shared_ptr<const CAttachFunction> parseCAttachPointerSignature(
     const std::string& name, SourceSpan span, const std::set<std::string>& records,
-    bool explicitlyNamed = false) {
-    if (name.rfind("fnptr:", 0) != 0) diag::fail("Invalid C function pointer signature.", span);
+    const std::set<std::string>* pointers = nullptr, bool explicitlyNamed = false) {
+    const bool vectorcall = pointers && name.rfind("fnvec:", 0) == 0;
+    const bool variadic = pointers && name.rfind("fnvar:", 0) == 0;
+    if (!vectorcall && !variadic && name.rfind("fnptr:", 0) != 0)
+        diag::fail("Invalid C function pointer signature.", span);
     auto signature = std::make_shared<CAttachFunction>();
+    signature->vectorcall = vectorcall;
+    signature->variadic = variadic;
+    const auto parsePart = [&](const std::string& part, bool result) {
+        if (vectorcall && (part.rfind("vec:", 0) == 0 || part.rfind("hva:", 0) == 0))
+            return parseCAttachVectorcallType(part, result, span, records, true, true);
+        return parseCAttachType(part, result, span, false, &records, pointers);
+    };
     size_t start = 6;
     auto end = name.find(',', start);
-    signature->result = parseCAttachType(name.substr(start, end - start), true, span, false, &records);
+    signature->result = parsePart(name.substr(start, end - start), true);
     while (end != std::string::npos) {
         if (signature->params.size() == cAttachMaxCallArgs)
             diag::fail("Too many C function-pointer parameters in metadata.", span);
         start = end + 1;
         end = name.find(',', start);
-        signature->params.push_back(parseCAttachType(name.substr(start, end - start), false, span, false, &records));
+        signature->params.push_back(parsePart(name.substr(start, end - start), false));
     }
+    if (variadic && signature->params.empty())
+        diag::fail("A variadic C function pointer needs a fixed parameter.", span);
     if (!explicitlyNamed && signature->params.empty() && signature->result.type == ThavaType::VOID)
         diag::fail("Use ptr for a C function pointer without a callable signature.", span);
     return signature;
@@ -279,7 +300,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool namedPointers = line == "thava-c-abi 15";
+    const bool extendedPointers = line == "thava-c-abi 16";
+    const bool namedPointers = extendedPointers || line == "thava-c-abi 15";
     const bool functionPointers = namedPointers || line == "thava-c-abi 14";
     const bool flexibleArrays = functionPointers || line == "thava-c-abi 13";
     const bool extendedRecords = flexibleArrays || line == "thava-c-abi 12";
@@ -293,7 +315,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 15.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 16.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -322,7 +344,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             if (!(record >> name >> encoding) || (record >> extra) || !cAttachIdentifier(name) ||
                 !declaredPointers.insert(name).second || g_cRecordLayouts.count(name))
                 error("invalid C function pointer type.");
-            const auto type = parseCAttachPointerSignature(encoding, input.span, declaredRecords, true);
+            const auto type = parseCAttachPointerSignature(encoding, input.span, declaredRecords,
+                                                         extendedPointers ? &declaredPointers : nullptr, true);
             auto [entry, inserted] = g_cFunctionPointerTypes.emplace(name, CAttachNamedPointer{encoding, type});
             if (!inserted && entry->second.encoding != encoding)
                 error("conflicting C function pointer types for " + name + ".");
@@ -445,7 +468,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             (!vectorcall || suffix == std::string::npos || !cAttachIdentifier(symbol.substr(0, suffix))))
             error("invalid C function export name.");
         CAttachFunction signature{dll, symbol,
-            vectorcall ? parseCAttachVectorcallType(result, true, input.span, declaredRecords, vectors, wideVectors) :
+            vectorcall && result.rfind("fnref:", 0) != 0 ?
+                         parseCAttachVectorcallType(result, true, input.span, declaredRecords, vectors, wideVectors) :
                          parseCAttachResult(result, input.span, colors, declaredRecords, functionPointers, declaredPointers), {}};
         signature.vectorcall = vectorcall;
         std::string param;
@@ -458,7 +482,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             }
             if (signature.params.size() == cAttachMaxCallArgs)
                 error("at most " + std::to_string(cAttachMaxCallArgs) + " parameters are supported.");
-            signature.params.push_back(vectorcall ? parseCAttachVectorcallType(param, false, input.span, declaredRecords, vectors, wideVectors) :
+            signature.params.push_back(vectorcall && param.rfind("cbref:", 0) != 0 ?
+                parseCAttachVectorcallType(param, false, input.span, declaredRecords, vectors, wideVectors) :
                 parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences, extendedRecords,
                                       declaredPointers));
         }

@@ -269,19 +269,26 @@ bool rgbaColor(CXType type) {
 std::string functionPointerSignature(CXType type, std::map<std::string, std::string>& layouts, bool callback,
                                      const std::set<std::string>* pointerTypes = nullptr,
                                      bool explicitlyNamed = false) {
-    if (type.kind != CXType_FunctionProto || clang_isFunctionTypeVariadic(type)) return "";
+    if (type.kind != CXType_FunctionProto) return "";
+    const bool variadic = clang_isFunctionTypeVariadic(type);
+    if (variadic && !explicitlyNamed) return "";
     const auto convention = clang_getFunctionTypeCallingConv(type);
-    if (convention != CXCallingConv_C && convention != CXCallingConv_Win64) return "";
+    const bool vectorcall = explicitlyNamed && convention == CXCallingConv_X86VectorCall;
+    if (convention != CXCallingConv_C && convention != CXCallingConv_Win64 && !vectorcall) return "";
     const int count = clang_getNumArgTypes(type);
-    if (count < 0 || count > cAttachMaxCallArgs) return "";
+    if (count < (variadic ? 1 : 0) || count > cAttachMaxCallArgs || (vectorcall && variadic)) return "";
     const auto classify = [&](CXType value, bool result) {
+        if (explicitlyNamed) {
+            if (auto named = namedPointerType(value, layouts, pointerTypes); !named.empty()) return named;
+        }
+        if (vectorcall) return vectorcallType(value, result, layouts);
         // C callbacks receive a raw character pointer. Calls into C can pass Thava strings.
         auto scalar = abiType(value, result || callback);
         return scalar.empty() ? abiRecord(value, layouts, false, pointerTypes) : scalar;
     };
     const auto result = classify(clang_getResultType(type), true);
     if (result.empty() || (!callback && !explicitlyNamed && count == 0 && result == "void")) return "";
-    std::string encoding = (callback ? "cb:" : "fnptr:") + result;
+    std::string encoding = (callback ? "cb:" : vectorcall ? "fnvec:" : variadic ? "fnvar:" : "fnptr:") + result;
     for (int i = 0; i < count; ++i) {
         const auto param = classify(clang_getArgType(type, i), false);
         if (param.empty() || param == "void") return "";
@@ -310,7 +317,12 @@ std::string namedPointerType(CXType type, std::map<std::string, std::string>& la
             return known->second.rfind("fntype ", 0) == 0 ? "fnref:" + name : "";
         auto candidate = layouts;
         candidate.emplace(name, ""); // Reserve the name while resolving record dependencies.
-        const auto pointee = clang_getCanonicalType(clang_getPointeeType(canonical));
+        auto underlying = clang_getTypedefDeclUnderlyingType(declaration);
+        while (underlying.kind == CXType_Typedef || underlying.kind == CXType_Elaborated) {
+            underlying = underlying.kind == CXType_Elaborated ? clang_Type_getNamedType(underlying) :
+                clang_getTypedefDeclUnderlyingType(clang_getTypeDeclaration(underlying));
+        }
+        const auto pointee = clang_getPointeeType(underlying.kind == CXType_Pointer ? underlying : canonical);
         const auto signature = functionPointerSignature(pointee, candidate, false, pointerTypes, true);
         if (signature.empty()) return "";
         candidate.at(name) = "fntype " + name + " " + signature;
@@ -489,7 +501,8 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     const auto count = clang_Cursor_getNumArguments(cursor);
     const auto returnType = clang_getCursorResultType(cursor);
     std::map<std::string, std::string> layouts;
-    const auto returned = vectorcall ? vectorcallType(returnType, true, layouts) :
+    auto returned = vectorcall ? namedPointerType(returnType, layouts, &output.pointerTypes) : "";
+    if (returned.empty()) returned = vectorcall ? vectorcallType(returnType, true, layouts) :
         output.allowColor ? win64ResultType(returnType, layouts, output.pointerTypes) : abiType(returnType, true);
     if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64 && !cVectorcall) ||
         type.kind != CXType_FunctionProto || count < 0 || count > cAttachMaxCallArgs)
@@ -512,7 +525,9 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     for (int i = 0; i < count; ++i) {
         // libclang can preserve the array spelling here; abiType also handles its decay.
         const auto arg = clang_getArgType(type, i);
-        const auto encoding = vectorcall ? vectorcallType(arg, false, layouts) :
+        auto encoding = vectorcall ? namedPointerType(arg, layouts, &output.pointerTypes) : "";
+        if (!encoding.empty()) encoding.replace(0, 6, "cbref:");
+        else encoding = vectorcall ? vectorcallType(arg, false, layouts) :
             output.allowColor ? win64ParameterType(arg, layouts, output.pointerTypes) : abiType(arg, false);
         if (encoding.empty()) {
             return reject("unsupported parameter " + std::to_string(i + 1) +
@@ -857,7 +872,17 @@ void generate(int argc, char** argv) {
         const auto& record = entry.second.record;
         return record.find(" fnptr:") != std::string::npos || record.find(" fnaddr") != std::string::npos;
     });
-    const int version = !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool extendedPointers = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& entry) {
+        const auto& line = entry.second;
+        return line.rfind("fntype ", 0) == 0 &&
+            (line.find(" fnvec:") != std::string::npos || line.find(" fnvar:") != std::string::npos ||
+             line.find("fnref:") != std::string::npos);
+    }) || std::any_of(result.functions.begin(), result.functions.end(), [](const auto& entry) {
+        const auto& line = entry.second.record;
+        return line.rfind("vcfn ", 0) == 0 &&
+            (line.find(" fnref:") != std::string::npos || line.find(" cbref:") != std::string::npos);
+    });
+    const int version = extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
@@ -868,10 +893,11 @@ void generate(int argc, char** argv) {
         const auto dependency = [&](const std::string& type) {
             if (type.rfind("record:", 0) == 0) emit(emit, type.substr(7));
             else if (type.rfind("fnref:", 0) == 0) emit(emit, type.substr(6));
+            else if (type.rfind("vec:", 0) == 0 || type.rfind("hva:", 0) == 0) emit(emit, type.substr(4));
         };
         std::string token;
         while (fields >> token) {
-            if (token.rfind("fnptr:", 0) == 0) {
+            if (token.rfind("fnptr:", 0) == 0 || token.rfind("fnvec:", 0) == 0 || token.rfind("fnvar:", 0) == 0) {
                 std::istringstream signature(token.substr(6));
                 std::string part;
                 while (std::getline(signature, part, ',')) dependency(part);

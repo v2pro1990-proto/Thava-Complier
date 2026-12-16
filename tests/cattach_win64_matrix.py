@@ -28,6 +28,7 @@ MSVC_FIXTURES = [
     ("flex", "flex_fixture", "THAVA_FLEX_REFERENCE"),
     ("funcptr", "funcptr_fixture", "THAVA_FUNCPTR_REFERENCE"),
     ("namedptr", "namedptr_fixture", "THAVA_NAMEDPTR_REFERENCE"),
+    ("cb16", "cb16_fixture", "THAVA_CB16_REFERENCE"),
     ("vectorcall", "vectorcall_fixture", "THAVA_VECTORCALL_REFERENCE"),
     ("avx", "avx_fixture", "THAVA_AVX_REFERENCE"),
 ]
@@ -80,7 +81,11 @@ def verify_fixtures(compiler, converter, require_avx, work):
         subprocess.run([*flags, "/LD", source, f"/Fe:{dll.name}"], cwd=work, check=True)
         if converter:
             generated = work / f"{stem}.thdmeta"
-            types = ("ScaleFn", "OtherFn") if family == "namedptr" else ()
+            types = {
+                "namedptr": ("ScaleFn", "OtherFn"),
+                "cb16": ("LeafFn", "FactoryFn", "PairFn", "VariadicFn"),
+                "avx": ("WideVecFn",),
+            }.get(family, ())
             pointer_flags = [arg for name in types for arg in ("--function-type", name)]
             run([converter, "win-x64", TESTS / f"{stem}.h", dll, generated,
                  "--all-exports", *pointer_flags, "--", "-x", "c", "-std=c17"], work)

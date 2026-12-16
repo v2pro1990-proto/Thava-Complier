@@ -3222,6 +3222,13 @@ public:
         if (auto cast = dynamic_cast<CastNode*>(node)) {
             if (cast->targetType == ThavaType::MULTYPE)
                 return emitExpr(cast->expr.get(), ThavaType::MULTYPE);
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                if (cast->cCallbackBinding) {
+                    const auto& signature = *g_cFunctionPointerTypes.at(cast->customTarget).signature;
+                    emitCAttachCallback(cast->expr.get(), cAttachCallbackTypes(signature), &signature);
+                    return ThavaType::CUSTOM;
+                }
+            }
             ThavaType srcType = emitExpr(cast->expr.get());
             if (cast->targetType == ThavaType::CUSTOM && g_cFunctionPointerTypes.count(cast->customTarget))
                 return ThavaType::CUSTOM;
@@ -6539,7 +6546,7 @@ public:
 
     static bool cCallbackTypeMatches(const CAttachType& type, ThavaType actual, const std::string& width) {
         if (type.type != actual) return false;
-        if (actual == ThavaType::CUSTOM) return type.recordName == width;
+        if (actual == ThavaType::CUSTOM) return (type.pointerName.empty() ? type.recordName : type.pointerName) == width;
         if (actual != ThavaType::INT) return true;
         if (type.unsigned64 || (!type.signedInteger && type.bits < 64))
             return unsignedWidth(width) == static_cast<unsigned>(type.bits);
@@ -6548,8 +6555,11 @@ public:
         return width.empty();
     }
 
-    ThavaType emitCAttachCallback(ASTNode* argument, const std::vector<CAttachType>& signature) {
+    ThavaType emitCAttachCallback(ASTNode* argument, const std::vector<CAttachType>& signature,
+                                  const CAttachFunction* namedSignature = nullptr) {
         using namespace x86;
+        if (namedSignature && namedSignature->variadic)
+            diag::fail("A variadic C function pointer must come from C or an address.", argument->span);
         const auto* name = dynamic_cast<const VarNode*>(argument);
         const auto fn = name ? functions.find(name->getName()) : functions.end();
         if (fn == functions.end() || !fn->second.declaration)
@@ -6565,10 +6575,18 @@ public:
                            " does not match '" + decl.name + "'.", argument->span);
         }
 
-        std::string abiKey;
+        const bool vectorcall = namedSignature && namedSignature->vectorcall;
+        const auto fp = [](ThavaType type) { return type == ThavaType::FLOAT || type == ThavaType::DOUBLE; };
+        const bool usesAvx = std::any_of(signature.begin(), signature.end(), [](const CAttachType& type) {
+            return type.vectorBytes == 32;
+        });
+        if (usesAvx) emitRequireCAttachAvx();
+        std::string abiKey = vectorcall ? "vector:" : "";
         for (const auto& type : signature) {
             abiKey += std::to_string(static_cast<int>(type.type)) + ":" + std::to_string(type.bits) +
-                      (type.signedInteger ? "s:" : type.unsigned64 ? "u:" : ":") + type.recordName + ";";
+                      (type.signedInteger ? "s:" : type.unsigned64 ? "u:" : ":") + type.recordName +
+                      ":" + type.pointerName + ":" + std::to_string(type.vectorBytes) +
+                      ":" + std::to_string(type.vectorCount) + (type.homogeneousVectors ? "h;" : ";");
         }
         const auto key = std::make_pair(decl.name, abiKey);
         if (const auto found = cAttachCallbackLabels.find(key); found != cAttachCallbackLabels.end()) {
@@ -6589,32 +6607,51 @@ public:
         for (auto reg : saved) enc.push(reg);
         const auto& result = signature.front();
         const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
-        const bool indirectResult = resultSize && !cRecordInRegister(resultSize);
+        const bool indirectResult = resultSize && !result.vectorCount && !cRecordInRegister(resultSize);
         const int outgoingBytes = static_cast<int>(std::max<size_t>(4, count) * 8);
-        const int stagedBytes = static_cast<int>((count + 1) * 8);
+        int stagedBytes = static_cast<int>((count + 1) * 8);
+        constexpr int savedBytes = static_cast<int>(sizeof(saved) / sizeof(*saved) * 8);
+        const auto vectorRegisters = vectorcall ? vectorcallRegisters(*namedSignature) :
+                                                  std::vector<std::vector<Xmm>>(count);
+        std::vector<int32_t> vectorSlots(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (vectorRegisters[i].empty()) continue;
+            const auto& param = signature[i + 1];
+            stagedBytes += param.vectorCount * param.vectorBytes;
+            vectorSlots[i] = -savedBytes - stagedBytes;
+        }
         const int frame = ((outgoingBytes + stagedBytes + 15) & ~15) + 8;
         enc.sub_ri32(RSP, frame);
-        constexpr int savedBytes = static_cast<int>(sizeof(saved) / sizeof(*saved) * 8);
         constexpr int resultSlot = -savedBytes - 8;
         const auto paramSlot = [first = resultSlot - 8](size_t index) { return first - static_cast<int32_t>(index * 8); };
         if (indirectResult) enc.mov_mr_rbp(resultSlot, RCX);
 
         constexpr Reg gp[] = {RCX, RDX, R8, R9};
-        constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3};
+        constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
+        const size_t simdLimit = vectorcall ? 6 : 4;
         // Capture the incoming ABI slots before malloc or memmove can clobber them.
         for (size_t i = 0; i < count; ++i) {
             const auto& param = signature[i + 1];
             const size_t incoming = i + (indirectResult ? 1 : 0);
             const auto slot = paramSlot(i);
-            if (incoming >= 4) {
+            if (vectorSlots[i]) {
+                const auto& registers = vectorRegisters[i];
+                for (size_t lane = 0; lane < registers.size(); ++lane) {
+                    const auto offset = static_cast<int32_t>(lane * param.vectorBytes);
+                    enc.movups_mr(RBP, vectorSlots[i] + offset, registers[lane], param.vectorBytes == 32);
+                }
+                enc.lea_rm_rbp(RAX, vectorSlots[i]);
+                enc.mov_mr_rbp(slot, RAX);
+            } else if (fp(param.type) && incoming < simdLimit) {
+                enc.movsd_mr_rbp(slot, simd[incoming]);
+            } else if (incoming < 4) {
+                enc.mov_mr_rbp(slot, gp[incoming]);
+            } else {
                 enc.mov_rm_rbp(RAX, static_cast<int32_t>(16 + incoming * 8));
                 enc.mov_mr_rbp(slot, RAX);
-            } else if (param.type == ThavaType::FLOAT || param.type == ThavaType::DOUBLE) {
-                enc.movsd_mr_rbp(slot, simd[incoming]);
-            } else {
-                enc.mov_mr_rbp(slot, gp[incoming]);
             }
         }
+        if (usesAvx) enc.vzeroupper();
         for (size_t i = 0; i < count; ++i) {
             const auto& param = signature[i + 1];
             if (param.recordName.empty()) continue;
@@ -6658,10 +6695,15 @@ public:
             }
         }
 
-        // An exception may be caught inside the callback. It cannot unwind C frames.
+        // R15 belongs to the calling C thread until this thunk takes over.
+        // Install an empty Thava handler chain and restore the caller's R15 on return.
         enc.xor_r32(R15, R15);
         enc.call_label(fn->second.labelId);
-        if (indirectResult) {
+        if (result.vectorCount) {
+            for (unsigned lane = 0; lane < result.vectorCount; ++lane)
+                enc.movups_rm(simd[lane], RAX, static_cast<int32_t>(lane * result.vectorBytes),
+                             result.vectorBytes == 32);
+        } else if (indirectResult) {
             enc.mov_rm_rbp(R11, resultSlot);
             copyCRecord(resultSize);
         } else if (resultSize) {
@@ -6793,7 +6835,7 @@ public:
             const bool forwardPointer = i < call.forwardCallbackPointer.size() && call.forwardCallbackPointer[i];
             const bool callback = !param.callback.empty() && !forwardPointer &&
                 (!literal || literal->getLitType() != ThavaType::NONE);
-            const auto actual = callback ? emitCAttachCallback(argument, param.callback) :
+            const auto actual = callback ? emitCAttachCallback(argument, param.callback, param.pointee.get()) :
                 directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
                 bytes && constructor ? emitExprRaw(argument, expected, true) :
                 emitExpr(argument, expected);

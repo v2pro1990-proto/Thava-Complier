@@ -27,4 +27,7 @@ AVX_API VcWideQuad __vectorcall avx_quad(__m256 input);
 AVX_API __m256 __vectorcall avx_fold(VcWideQuad input);
 AVX_API __m128 __vectorcall avx_cascade(VcWideQuad spilled, __m256 hi, __m128 low,
                                        VcWidePair pair, VcWidePair tail, double scalar);
+typedef __m256 (__vectorcall *WideVecFn)(__m256, __m256);
+AVX_API WideVecFn avx_get_add(void);
+AVX_API __m256 __vectorcall avx_call_add(WideVecFn fn, __m256 a, __m256 b);
 #undef AVX_API

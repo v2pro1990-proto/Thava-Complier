@@ -12,7 +12,7 @@ def verify(compiler, metadata, dll, reference=None):
         expected = run([reference], reference.parent).stdout.splitlines()
         assert expected == [
             "88", "4.75", "10.75", "18446744073709551615", "9223372036854775808",
-            "16.25", "160", "208", "24", "80", "128",
+            "16.25", "160", "208", "24", "80", "128", "88", "88",
         ], expected
     with TemporaryDirectory() as directory:
         work = Path(directory)
@@ -39,6 +39,14 @@ cons.out(av.avx_spill(a, a, a, a, a, pair, b).x7)
 cons.out(quad.values[3].x5)
 cons.out(av.avx_fold(av.avx_quad(a)).x7)
 cons.out(av.avx_cascade(quad, b, low, pair, pair, 2.0).x)
+<__m256> func sum_vectors(<__m256> x, <__m256> y) {
+    return __m256(x.x0 + y.x0, x.x1 + y.x1, x.x2 + y.x2, x.x3 + y.x3,
+                  x.x4 + y.x4, x.x5 + y.x5, x.x6 + y.x6, x.x7 + y.x7)
+}
+<WideVecFn> add = av.avx_get_add()
+cons.out(add.call(a, b).x7)
+<WideVecFn> callback = WideVecFn(sum_vectors)
+cons.out(av.avx_call_add(callback, a, b).x7)
 """, encoding="utf-8")
         for level in ("-O0", "-O3"):
             executable = work / f"avx{level}.exe"

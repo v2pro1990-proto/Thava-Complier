@@ -47,7 +47,8 @@ public:
         if (auto u = dynamic_cast<const UnaryBNotNode*>(node)) return isPure(u->expr.get());
         if (auto b = dynamic_cast<const BinaryOpNode*>(node))
             return b->decimalOp < 0 && !b->unsignedOperands && isPure(b->left.get()) && isPure(b->right.get());
-        if (auto c = dynamic_cast<const CastNode*>(node)) return isPure(c->expr.get());
+        if (auto c = dynamic_cast<const CastNode*>(node))
+            return !g_cFunctionPointerTypes.count(c->customTarget) && isPure(c->expr.get());
         if (auto cond = dynamic_cast<const ConditionalExprNode*>(node)) {
             return isPure(cond->condition.get()) && isPure(cond->trueExpr.get()) && isPure(cond->falseExpr.get());
         }
