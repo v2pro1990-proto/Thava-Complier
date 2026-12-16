@@ -4992,6 +4992,8 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     else if (auto c = dynamic_cast<CastNode*>(expr)) {
         checkExpr(c->expr.get(), env, currentClassName, currentBaseClassName);
         const auto source = c->expr->getType(env);
+        if (c->targetType == ThavaType::CUSTOM && g_cFunctionPointerTypes.count(c->customTarget))
+            c->getType(env);
         if (source != c->targetType && (source == ThavaType::BYTES || c->targetType == ThavaType::BYTES))
             diag::fail("Use bytes.from_utf8() or .to_utf8() to convert between text and bytes.", c->span);
     }
@@ -7887,7 +7889,9 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
             diag::fail("Every reachable end of a union-returning function needs a return value.", node->span);
         if (funcDecl->returnType == ThavaType::CUSTOM && isCAttachNominal(funcDecl->customReturnType) &&
             !returnTerminates(funcDecl->body))
-            diag::fail("Every reachable end of this function needs a return value for its C ABI type.", node->span);
+            diag::fail(g_cFunctionPointerTypes.count(funcDecl->customReturnType)
+                ? "Every reachable end of a C function pointer-returning function needs a return value."
+                : "Every reachable end of a C record-returning function needs a return value.", node->span);
         // A function sees its own parameters/locals plus the program's globals.
         auto funcEnv = std::make_shared<Environment>(g_programEnv);
         funcEnv->functionName = funcDecl->name;

@@ -49,6 +49,7 @@ def verify(compiler, metadata, dll, reference):
             ("<ScaleFn> p = abi.named_get()\np.call(1)", "Wrong argument count"),
             ("<OtherFn> p = abi.named_get()", "ScaleFn"),
             ('<ScaleFn> p = ScaleFn("string")', "requires an address"),
+            ('ScaleFn("string").call(2.5, 4)', "requires an address"),
         ]:
             source.write_text(ATTACH + expression + "\n", encoding="utf-8")
             failure = run(build, work, check=False)
