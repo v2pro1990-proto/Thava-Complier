@@ -1,0 +1,28 @@
+thava-c-abi 20
+target win-x64
+library cpp20_fixture.dll
+record Big 16 8 a i64 0 b i64 8
+record Small 4 4 n i32 0
+gnucppfn alive _ZN4lab45aliveEv i32
+gnucppmethod big _ZNK4lab44Both3bigEi record:Big ptr i32
+gnucppmethod close_both _ZN4lab44BothD1Ev void ptr
+gnucppmethod close_virtual _ZN4lab412VirtualOwnerD1Ev void ptr
+fn cpp20_cleaned cpp20_cleaned i32
+fn cpp20_result cpp20_result i32
+cppguard cpp20_try cpp20_try void i32
+gnucppfn destroyed _ZN4lab49destroyedEv i32
+gnucppvirtual left _ZNK4lab44Left4leftEi 0 i32 ptr i32
+gnucppfn mix_double _ZN4lab43mixEdd f64 f64 f64
+gnucppfn mix_int _ZN4lab43mixEii i32 i32 i32
+gnucppmethod open_both _ZN4lab44BothC1Ei void ptr i32
+gnucppmethod open_virtual _ZN4lab412VirtualOwnerC1Ei void ptr i32
+gnucppvirtual report _ZNK4lab45Right6reportEi 1 record:Big this:16 ptr i32
+gnucppvirtual right _ZNK4lab45Right5rightEi 0 i32 this:16 ptr i32
+gnucppmethod right_base _ZNK4lab45Right5rightEi i32 this:16 ptr i32
+gnucppfn right_offset _ZN4lab412right_offsetERKNS_4BothE i32 ptr
+gnucppmethod small _ZNK4lab44Both5smallEi record:Small ptr i32
+gnucppmethod virtual_left _ZNK4lab412VirtualOwner4leftEi i32 ptr i32
+const open_both_align 8
+const open_both_size 32
+const open_virtual_align 8
+const open_virtual_size 24

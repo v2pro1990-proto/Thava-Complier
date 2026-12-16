@@ -6825,8 +6825,9 @@ public:
             });
         if (usesAvx) emitRequireCAttachAvx();
         const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
+        const bool microsoftReceiver = info.cppReceiver && !info.mingw;
         const bool indirectResult = resultSize && !result.vectorCount &&
-            (info.cppReceiver || !cRecordInRegister(resultSize));
+            (microsoftReceiver || !cRecordInRegister(resultSize));
         int32_t resultSlot = 0;
         int32_t memberPointerSlot = 0;
         if (indirectResult || result.vectorCount) {
@@ -6838,7 +6839,7 @@ public:
                 enc.lea_rm_rbp(RAX, area);
             }
             resultSlot = allocateFrameSlot();
-            if (indirectResult && !info.cppReceiver) slots.push_back({resultSlot, false});
+            if (indirectResult && !microsoftReceiver) slots.push_back({resultSlot, false});
             enc.mov_mr_rbp(resultSlot, RAX);
         }
         const CAttachType unspecified;
@@ -6875,7 +6876,7 @@ public:
                 enc.mov_mr_rbp(memberPointerSlot, RAX);
                 continue;
             }
-            if (bytes && cRecordInRegister(bytes) && (!directRecord || inner->metadata()->cppReceiver))
+            if (bytes && cRecordInRegister(bytes) && (!directRecord || (inner->metadata()->cppReceiver && !inner->metadata()->mingw)))
                 readCWord(RAX, RAX, 0, bytes);
             if (bytes && !cRecordInRegister(bytes)) {
                 const bool align32 = param.vectorBytes == 32;
@@ -6891,7 +6892,7 @@ public:
             const auto abiType = variadicArg && fp(actual) ? ThavaType::DOUBLE : expected;
             slots.push_back({slot, fp(abiType)});
             // MSVC places the member return buffer immediately after this.
-            if (i == 0 && info.cppReceiver && indirectResult) slots.push_back({resultSlot, false});
+            if (i == 0 && microsoftReceiver && indirectResult) slots.push_back({resultSlot, false});
             if (fp(abiType)) {
                 if (!fp(actual)) enc.cvtsi2sd(XMM0, RAX);
                 if (abiType == ThavaType::FLOAT) {
@@ -6911,7 +6912,7 @@ public:
             slots.push_back({slot, false});
         }
         if (info.cppReceiver) {
-            const auto receiver = slots.front().offset;
+            const auto receiver = slots[info.mingw && indirectResult ? 1 : 0].offset;
             enc.mov_rm_rbp(RAX, receiver);
             requireCAttachAddress(RAX, "Cannot call a C++ member with a null object.");
             if (info.cppThis.vbptr >= 0) {
@@ -6975,7 +6976,7 @@ public:
             }
         }
         if (info.cppVirtualSlot >= 0) {
-            enc.mov_rm(R11, RCX, 0);
+            enc.mov_rm(R11, info.mingw && indirectResult ? RDX : RCX, 0);
             const auto validTable = enc.createLabel();
             enc.test_rr(R11, R11);
             enc.jne(validTable);
@@ -6997,7 +6998,21 @@ public:
             enc.call_iat_func(info.dll + ":" + info.symbol);
         }
         enc.add_ri32(RSP, frame);
-        if (info.cppReceiver && indirectResult) enc.mov_rm_rbp(RAX, resultSlot);
+        if (info.cppGuard) {
+            const auto ok = enc.createLabel();
+            enc.shl_ri(RAX, 32);
+            enc.shr_ri(RAX, 32);
+            enc.test_rr(RAX, RAX);
+            enc.je(ok);
+            const auto unknown = enc.createLabel();
+            enc.cmp_ri32(RAX, 1);
+            enc.jne(unknown);
+            emitThrowCall(nullptr, nullptr, "C++ DLL caught a std::exception.");
+            enc.bindLabel(unknown);
+            emitThrowCall(nullptr, nullptr, "C++ DLL reported an unknown exception.");
+            enc.bindLabel(ok);
+        }
+        if (indirectResult && info.cppReceiver) enc.mov_rm_rbp(RAX, resultSlot);
         currentFrameOffset = saved;
         if (result.vectorCount) {
             enc.mov_rm_rbp(RAX, resultSlot);

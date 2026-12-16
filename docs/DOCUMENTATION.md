@@ -1216,6 +1216,50 @@ Use the exact headers, toolchain ABI and runtime configuration of the DLL for
 nontrivial types such as `std::string`. C++ exceptions must be handled inside
 the DLL.
 
+
+#### MinGW-w64 C++ DLLs and guarded exceptions
+
+Version 20 supports Win64 DLLs compiled with MinGW-w64 GCC. Select the GNU
+C++ ABI when listing or importing exports:
+
+```powershell
+cattach-meta --list-cpp --mingw model.hpp model.dll
+cattach-meta win-x64 model.hpp model.dll model.thdmeta --mingw 'mix=_ZN4demo3mixEii'
+```
+
+The converter reads the header using Clang's Windows GNU target. Supply the
+library's include paths and preprocessor definitions after `--` when needed.
+Use aliases to distinguish overloads. Constructor and destructor imports
+select the complete-object `C1` and `D1` entry points. Constructors expose
+the size and alignment of the object, including its virtual bases. Use
+`--cpp-this ALIAS=OFFSET` for a constant secondary-base adjustment and
+`--cpp-virtual ALIAS=SLOT:SYMBOL` for a method slot counted from that
+subobject's vtable address point. Use a complete destructor for destruction
+in place. The current MinGW modes cover scalar, pointer, reference and supported
+trivial-record signatures. Nontrivial by-value signatures and member pointers
+require their own GNU ABI handling.
+
+To catch C++ exceptions, export a fixed-signature `extern "C" int ... noexcept`
+wrapper from the DLL and select it with `--cpp-guard NAME`. The header
+`tools/cattach_exception_guard.hpp` supplies `thava::cppGuard`:
+
+```cpp
+extern "C" __declspec(dllexport) int read_value(int input, int* output) noexcept {
+    return thava::cppGuard([&] { *output = compute_value(input); });
+}
+```
+
+Import it with `cattach-meta win-x64 model.hpp model.dll model.thdmeta read_value --cpp-guard read_value`.
+With a MinGW DLL, add `--mingw` immediately after the output filename if
+the sidecar also imports GNU C++ declarations. The guarded import returns
+`void` in Thava. Read results through output parameters after success.
+The DLL returns `0` on success, `1` for `std::exception`, and `2` for a
+nonstandard C++ exception. Thava turns a failure status into a catchable
+`RuntimeError` with a category message. The C++ runtime unwinds DLL frames
+and runs destructors before reporting failure. Keep the entire C++ throw path
+on the DLL side of the guard. OS exceptions and unwinding through generated
+Thava frames are outside this mechanism.
+
 #### Windows x64 ABI verification
 
 Run the fixture matrix in an x64 Visual Studio developer shell with Python and

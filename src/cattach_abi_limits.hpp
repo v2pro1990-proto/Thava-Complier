@@ -68,6 +68,12 @@ inline bool cAttachMicrosoftSymbol(std::string_view name) {
             std::string_view::npos;
 }
 
+inline bool cAttachItaniumSymbol(std::string_view name) {
+    return name.size() > 2 && name.substr(0, 2) == "_Z" &&
+        name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
+            std::string_view::npos;
+}
+
 inline constexpr int cAttachVectorBytes(std::string_view name) {
     if (name == "__m128" || name == "__m128d" || name == "__m128i") return 16;
     if (name == "__m256" || name == "__m256d" || name == "__m256i") return 32;

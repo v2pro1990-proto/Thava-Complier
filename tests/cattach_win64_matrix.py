@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from cattach_verify import run
 from cattach_cpp_verify import cpp_converter_args
 from cattach_cpp19_verify import cpp19_converter_args
+from cattach_cpp20_verify import converter_args as cpp20_converter_args
 
 
 TESTS = Path(__file__).resolve().parent
@@ -132,6 +133,47 @@ def verify_fixtures(compiler, converter, require_avx, work):
         subprocess.run(args, cwd=work, check=True)
 
 
+def verify_cpp20(compiler, converter, work):
+    source = TESTS / "cattach_cpp20_fixture.cpp"
+    header = source.with_suffix(".hpp")
+    gnu = ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+           "-static-libstdc++", "-static-libgcc"]
+    msvc = [flag for flag in MSVC if flag != "/std:c17"] + ["/std:c++17", "/EHsc"]
+
+    for mode, basename in (("mingw", "cpp20_fixture"), ("msvc", "cpp20_guard")):
+        dll = work / f"{basename}.dll"
+        reference = work / f"{basename}-reference.exe"
+        metadata = TESTS / f"cattach_{basename}.thdmeta"
+        if mode == "mingw":
+            import_lib = work / f"lib{basename}.dll.a"
+            run([*gnu, "-shared", source, "-Xlinker", "--out-implib", "-Xlinker", import_lib,
+                 "-o", dll], work)
+            run([*gnu, "-DTHAVA_CPP20_REFERENCE", source, import_lib, "-o", reference], work)
+        else:
+            run([*msvc, "/LD", source, f"/Fe:{dll.name}"], work)
+            run([*msvc, "/DTHAVA_CPP20_REFERENCE", source, f"{basename}.lib",
+                 f"/Fe:{reference.name}"], work)
+
+        if converter:
+            generated = work / metadata.name
+            run([converter, "win-x64", header, dll, generated,
+                 *cpp20_converter_args(metadata, mode == "mingw")], work)
+            if generated.read_text(encoding="utf-8") != metadata.read_text(encoding="utf-8"):
+                raise RuntimeError(f"{basename} generated metadata differs from the checked-in sidecar.")
+            if mode == "mingw":
+                listing = run([converter, "--list-cpp", "--mingw", header, dll], work).stdout
+                for symbol in ("_ZN4lab43mixEii", "_ZN4lab43mixEdd", "_ZN4lab412VirtualOwnerD1Ev"):
+                    if symbol not in listing:
+                        raise RuntimeError(f"MinGW export listing missed {symbol}.")
+                wrong_abi = run([converter, "win-x64", header, dll, work / "wrong-abi.thdmeta",
+                                 "mix=_ZN4lab43mixEii"], work, check=False)
+                if wrong_abi.returncode == 0 or "--mingw" not in wrong_abi.stderr:
+                    raise RuntimeError(f"MinGW symbol accepted in MSVC mode: {wrong_abi}")
+            metadata = generated
+        subprocess.run([sys.executable, TESTS / "cattach_cpp20_verify.py", compiler, metadata, dll,
+                        reference, mode], cwd=work, check=True)
+
+
 def audit_dll(compiler, converter, name, header, dll, includes, link_lib, signatures, work, report):
     local_dll = work / dll.name
     if name == "sdl3":
@@ -210,6 +252,7 @@ def main():
         work = Path(temp)
         if not args.real_only:
             verify_fixtures(compiler, converter, args.require_avx, work)
+            verify_cpp20(compiler, converter, work)
 
         summaries = []
         if converter:

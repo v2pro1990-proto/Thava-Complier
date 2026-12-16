@@ -1,0 +1,6 @@
+thava-c-abi 20
+target win-x64
+library cpp20_guard.dll
+fn cpp20_cleaned cpp20_cleaned i32
+fn cpp20_result cpp20_result i32
+cppguard cpp20_try cpp20_try void i32
