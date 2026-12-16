@@ -6502,8 +6502,11 @@ class Parser {
             }
             if (!match(TokenType::COMMA)) break;
         }
-        if (!match(TokenType::RPAREN))
+        if (!match(TokenType::RPAREN)) {
+            if (isAtEnd() || check(TokenType::RBRACE) || peek().line > previous().line)
+                diag::fail("Missing closing ')' in cons.out", previous().span.end());
             diag::fail("Expected ',' or ')' in cons.out.", peek().span);
+        }
         return std::make_unique<ConsOutNode>(std::move(values), std::move(options));
     }
 
