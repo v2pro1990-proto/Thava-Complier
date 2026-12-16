@@ -259,32 +259,50 @@ bool rgbaColor(CXType type) {
     return !invalid && fields == 4;
 }
 
-std::string callbackType(CXType type, std::map<std::string, std::string>& layouts) {
+std::string functionPointerSignature(CXType type, std::map<std::string, std::string>& layouts, bool callback) {
     if (type.kind != CXType_FunctionProto || clang_isFunctionTypeVariadic(type)) return "";
     const auto convention = clang_getFunctionTypeCallingConv(type);
     if (convention != CXCallingConv_C && convention != CXCallingConv_Win64) return "";
     const int count = clang_getNumArgTypes(type);
     if (count < 0 || count > cAttachMaxCallArgs) return "";
-    const auto classify = [&](CXType value) {
-        auto scalar = abiType(value, true); // Character pointers stay handles inside callbacks.
+    const auto classify = [&](CXType value, bool result) {
+        // C callbacks receive a raw character pointer. Calls into C can pass Thava strings.
+        auto scalar = abiType(value, result || callback);
         return scalar.empty() ? abiRecord(value, layouts) : scalar;
     };
-    const auto result = classify(clang_getResultType(type));
-    if (result.empty()) return "";
-    std::string encoding = "cb:" + result;
+    const auto result = classify(clang_getResultType(type), true);
+    if (result.empty() || (!callback && count == 0 && result == "void")) return "";
+    std::string encoding = (callback ? "cb:" : "fnptr:") + result;
     for (int i = 0; i < count; ++i) {
-        const auto param = classify(clang_getArgType(type, i));
+        const auto param = classify(clang_getArgType(type, i), false);
         if (param.empty() || param == "void") return "";
         encoding += "," + param;
     }
     return encoding;
 }
 
+std::string win64ResultType(CXType type, std::map<std::string, std::string>& layouts) {
+    const auto canonical = clang_getCanonicalType(type);
+    if (canonical.kind == CXType_Pointer) {
+        const auto pointee = clang_getCanonicalType(clang_getPointeeType(canonical));
+        if (pointee.kind == CXType_FunctionNoProto) return "fnaddr";
+        if (pointee.kind == CXType_FunctionProto) {
+            auto candidateLayouts = layouts;
+            auto signature = functionPointerSignature(pointee, candidateLayouts, false);
+            if (signature.empty()) return "fnaddr";
+            layouts.swap(candidateLayouts);
+            return signature;
+        }
+    }
+    auto scalar = abiType(type, true);
+    return scalar.empty() ? abiRecord(type, layouts) : scalar;
+}
+
 std::string win64ParameterType(CXType type, std::map<std::string, std::string>& layouts) {
     type = clang_getCanonicalType(type);
     if (type.kind == CXType_Pointer) {
         const auto pointee = clang_getCanonicalType(clang_getPointeeType(type));
-        if (pointee.kind == CXType_FunctionProto) return callbackType(pointee, layouts);
+        if (pointee.kind == CXType_FunctionProto) return functionPointerSignature(pointee, layouts, true);
         if (pointee.kind == CXType_Record && !clang_isVolatileQualifiedType(pointee)) {
             auto candidateLayouts = layouts;
             const auto record = abiRecord(pointee, candidateLayouts, true);
@@ -416,8 +434,8 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     const auto count = clang_Cursor_getNumArguments(cursor);
     const auto returnType = clang_getCursorResultType(cursor);
     std::map<std::string, std::string> layouts;
-    auto returned = vectorcall ? vectorcallType(returnType, true, layouts) : abiType(returnType, true);
-    if (returned.empty() && output.allowColor && !vectorcall) returned = abiRecord(returnType, layouts);
+    const auto returned = vectorcall ? vectorcallType(returnType, true, layouts) :
+        output.allowColor ? win64ResultType(returnType, layouts) : abiType(returnType, true);
     if ((convention != CXCallingConv_C && convention != CXCallingConv_Win64 && !cVectorcall) ||
         type.kind != CXType_FunctionProto || count < 0 || count > cAttachMaxCallArgs)
         return reject("expected an external C-ABI function with a supported prototype");
@@ -774,7 +792,11 @@ void generate(int argc, char** argv) {
     const bool flexibleArrays = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& entry) {
         return entry.second.find(" flex:") != std::string::npos;
     });
-    const int version = flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool functionPointers = std::any_of(result.functions.begin(), result.functions.end(), [](const auto& entry) {
+        const auto& record = entry.second.record;
+        return record.find(" fnptr:") != std::string::npos || record.find(" fnaddr") != std::string::npos;
+    });
+    const int version = functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

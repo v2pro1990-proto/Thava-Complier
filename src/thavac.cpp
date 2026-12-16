@@ -2648,10 +2648,19 @@ public:
     std::string funcName;
     std::string displayName;
     std::vector<ASTPtr> args;
+    ASTPtr pointerSource;
+    std::shared_ptr<const CAttachFunction> pointee;
     CCallNode(std::string name, std::vector<ASTPtr> a, std::string display = "")
         : funcName(std::move(name)), displayName(display.empty() ? "c." + funcName : std::move(display)),
           args(std::move(a)) {
         if (const auto* info = metadata(); info && info->result.unsigned64) unsignedBits = 64;
+    }
+
+    CCallNode(ASTPtr source, std::shared_ptr<const CAttachFunction> signature, std::vector<ASTPtr> a,
+              std::string display)
+        : displayName(std::move(display)), args(std::move(a)), pointerSource(std::move(source)),
+          pointee(std::move(signature)) {
+        if (pointee->result.unsigned64) unsignedBits = 64;
     }
 
     std::string generateCode() override {
@@ -2665,6 +2674,7 @@ public:
     }
 
     const CAttachFunction* metadata() const {
+        if (pointee) return pointee.get();
         const auto found = g_cMetadataFunctions.find(funcName);
         return found == g_cMetadataFunctions.end() ? nullptr : &found->second;
     }
@@ -4731,6 +4741,8 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         }
         if (auto* call = dynamic_cast<CCallNode*>(expr)) {
             const auto* info = call->metadata();
+            if (call->pointerSource)
+                checkExpr(call->pointerSource.get(), env, currentClassName, currentBaseClassName);
             if (!info) diag::fail("No C metadata declaration for " + call->displayName + ".", expr->span);
             if (!info->acceptsArgumentCount(call->args.size()))
                 diag::fail("Wrong argument count for " + call->displayName + ".", expr->span);
@@ -4774,6 +4786,7 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                 if (!record.empty() && resolveTargetClass(arg, env, currentClassName, currentBaseClassName) != record)
                     diag::fail("Invalid argument " + std::to_string(i + 1) + " for " + call->displayName +
                                ". Expected C record <" + record + ">.", arg->span);
+                if (param.isPointerHandle() && actual == ThavaType::NONE) continue;
                 const auto expected = param.type;
                 const bool actualReal = actual == ThavaType::FLOAT || actual == ThavaType::DOUBLE;
                 if (actual != expected &&
@@ -5851,8 +5864,20 @@ class Parser {
                         if (!match(TokenType::RPAREN)) {
                             diag::fail("Missing ')' after ." + memberName + "()", previous().span.end());
                         }
-                        g_hasCLib = true;
-                        expr = located(expressionSpan, std::make_unique<CLibMethodNode>(memberName, std::move(expr), std::move(args), memberLine));
+                        const auto* factory = dynamic_cast<const CCallNode*>(expr.get());
+                        const auto* signature = factory ? factory->metadata() : nullptr;
+                        if (memberName == "call" && signature && signature->result.opaqueFunctionPointer)
+                            diag::fail("This C function pointer has no supported call signature.", expressionSpan);
+                        if (memberName == "call" && signature && signature->result.pointee) {
+                            const auto display = factory->displayName + "().call";
+                            auto pointee = signature->result.pointee;
+                            expr = located(expressionSpan, std::make_unique<CCallNode>(
+                                std::move(expr), std::move(pointee), std::move(args), display));
+                        } else {
+                            g_hasCLib = true;
+                            expr = located(expressionSpan, std::make_unique<CLibMethodNode>(
+                                memberName, std::move(expr), std::move(args), memberLine));
+                        }
                     }
                     else if (memberName == "to_int" || memberName == "to_str" || memberName == "to_float" || memberName == "to_double") {
                         if (!match(TokenType::RPAREN)) {

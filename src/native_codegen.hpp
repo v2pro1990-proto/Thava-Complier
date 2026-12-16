@@ -6743,6 +6743,17 @@ public:
         const auto saved = currentFrameOffset;
         struct ArgumentSlot { int32_t offset; bool floating; };
         std::vector<ArgumentSlot> slots;
+        int32_t pointerSlot = 0;
+        if (call.pointerSource) {
+            emitExpr(call.pointerSource.get(), ThavaType::INT);
+            const auto valid = enc.createLabel();
+            enc.test_rr(RAX, RAX);
+            enc.jne(valid);
+            emitThrowCall(nullptr, nullptr, "Cannot call a null C function pointer.");
+            enc.bindLabel(valid);
+            pointerSlot = allocateFrameSlot();
+            enc.mov_mr_rbp(pointerSlot, RAX);
+        }
         const auto fp = [](ThavaType t) { return t == ThavaType::FLOAT || t == ThavaType::DOUBLE; };
         const auto& result = info.result;
         const bool usesAvx = result.vectorBytes == 32 ||
@@ -6832,9 +6843,14 @@ public:
                 enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
             }
         }
-        pe.addImport(info.dll, info.symbol);
-        qualifiedPEImports.emplace(info.dll, info.symbol);
-        enc.call_iat_func(info.dll + ":" + info.symbol);
+        if (pointerSlot) {
+            enc.mov_rm_rbp(R11, pointerSlot);
+            enc.call_r(R11);
+        } else {
+            pe.addImport(info.dll, info.symbol);
+            qualifiedPEImports.emplace(info.dll, info.symbol);
+            enc.call_iat_func(info.dll + ":" + info.symbol);
+        }
         enc.add_ri32(RSP, frame);
         currentFrameOffset = saved;
         if (result.vectorCount) {

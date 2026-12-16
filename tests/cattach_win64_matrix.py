@@ -26,6 +26,7 @@ GCC_FIXTURES = [
 MSVC_FIXTURES = [
     ("abi12", "abi12_fixture", "THAVA_ABI12_REFERENCE"),
     ("flex", "flex_fixture", "THAVA_FLEX_REFERENCE"),
+    ("funcptr", "funcptr_fixture", "THAVA_FUNCPTR_REFERENCE"),
     ("vectorcall", "vectorcall_fixture", "THAVA_VECTORCALL_REFERENCE"),
     ("avx", "avx_fixture", "THAVA_AVX_REFERENCE"),
 ]

@@ -1065,6 +1065,21 @@ With `--skip-unsupported`, the converter reports the function name, reason,
 and declaration location when available. Variadic callbacks and
 `__vectorcall` callbacks are outside this support.
 
+Windows x64 C ABI metadata version 14 preserves the fixed signature of a
+function pointer returned by a C export. Use `.call(...)` directly on the
+export's result. Thava checks arguments against the C declaration, uses the
+declared return type, and raises `RuntimeError` on a null function pointer.
+
+```thava
+@cattach "vendor.thdmeta" as "vendor"
+<dbl> result = vendor.get_transform().call(3, 2.5)
+```
+
+A returned address can also be stored as `<int64>`. A call needs the signature
+on the original import expression. Generic, unprototyped, and unsupported
+function-pointer returns are address handles. This includes the generic
+`void (*)(void)` shape used by SDL3.
+
 #### Windows x64 ABI verification
 
 Run the fixture matrix in an x64 Visual Studio developer shell with Python and

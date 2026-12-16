@@ -2,6 +2,8 @@
 #include "cattach_abi_limits.hpp"
 
 // Versioned C ABI sidecar. Thava module metadata has a separate format.
+struct CAttachFunction;
+
 struct CAttachType {
     ThavaType type = ThavaType::UNKNOWN;
     int bits = 0;
@@ -15,6 +17,8 @@ struct CAttachType {
     unsigned vectorCount = 0;
     int vectorBytes = 0;
     bool homogeneousVectors = false;
+    std::shared_ptr<const CAttachFunction> pointee{};
+    bool opaqueFunctionPointer = false;
 
     bool isPointerHandle() const {
         return type == ThavaType::INT && bits == 64 && !signedInteger && !unsigned64;
@@ -167,6 +171,34 @@ inline CAttachType parseCAttachParameter(const std::string& name, SourceSpan spa
     return parseCAttachType(name, false, span, colors, &records);
 }
 
+inline CAttachType parseCAttachResult(const std::string& name, SourceSpan span, bool colors,
+                                     const std::set<std::string>& records, bool functionPointers) {
+    if (functionPointers && name == "fnaddr") {
+        CAttachType type{ThavaType::INT, 64};
+        type.opaqueFunctionPointer = true;
+        return type;
+    }
+    if (!functionPointers || name.rfind("fnptr:", 0) != 0)
+        return parseCAttachType(name, true, span, colors, &records);
+
+    auto signature = std::make_shared<CAttachFunction>();
+    size_t start = 6;
+    auto end = name.find(',', start);
+    signature->result = parseCAttachType(name.substr(start, end - start), true, span, false, &records);
+    while (end != std::string::npos) {
+        if (signature->params.size() == cAttachMaxCallArgs)
+            diag::fail("Too many C function-pointer parameters in metadata.", span);
+        start = end + 1;
+        end = name.find(',', start);
+        signature->params.push_back(parseCAttachType(name.substr(start, end - start), false, span, false, &records));
+    }
+    if (signature->params.empty() && signature->result.type == ThavaType::VOID)
+        diag::fail("Use ptr for a C function pointer without a callable signature.", span);
+    CAttachType type{ThavaType::INT, 64};
+    type.pointee = std::move(signature);
+    return type;
+}
+
 inline CAttachType parseCAttachVectorcallType(const std::string& name, bool result, SourceSpan span,
                                                const std::set<std::string>& records, bool vectors, bool wideVectors) {
     const bool aggregate = vectors && name.rfind("hva:", 0) == 0;
@@ -212,7 +244,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool flexibleArrays = line == "thava-c-abi 13";
+    const bool functionPointers = line == "thava-c-abi 14";
+    const bool flexibleArrays = functionPointers || line == "thava-c-abi 13";
     const bool extendedRecords = flexibleArrays || line == "thava-c-abi 12";
     const bool wideVectors = extendedRecords || line == "thava-c-abi 11";
     const bool vectors = wideVectors || line == "thava-c-abi 10";
@@ -224,7 +257,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 13.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 14.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -363,7 +396,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             error("invalid C function export name.");
         CAttachFunction signature{dll, symbol,
             vectorcall ? parseCAttachVectorcallType(result, true, input.span, declaredRecords, vectors, wideVectors) :
-                         parseCAttachType(result, true, input.span, colors, &declaredRecords), {}};
+                         parseCAttachResult(result, input.span, colors, declaredRecords, functionPointers), {}};
         signature.vectorcall = vectorcall;
         std::string param;
         while (record >> param) {
