@@ -20,6 +20,7 @@ struct CAttachType {
     std::shared_ptr<const CAttachFunction> pointee{};
     bool opaqueFunctionPointer = false;
     std::string pointerName{};
+    int cppObjectAlignment = 0;
 
     bool isPointerHandle() const {
         return type == ThavaType::INT && bits == 64 && !signedInteger && !unsigned64;
@@ -35,6 +36,10 @@ struct CAttachFunction {
     bool vectorcall = false;
     bool cppReceiver = false;
     int cppVirtualSlot = -1;
+    CAttachThisAdjustment cppThis{};
+    CAttachMemberPointer cppMember = CAttachMemberPointer::None;
+    int cppMemberVbptr = 0;
+    int cppStructorFlag = -1;
 
     bool acceptsArgumentCount(size_t count) const {
         return count <= cAttachMaxCallArgs && (variadic ? count >= params.size() : count == params.size());
@@ -302,7 +307,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool specialCpp = line == "thava-c-abi 18";
+    const bool cppObjects = line == "thava-c-abi 19";
+    const bool specialCpp = cppObjects || line == "thava-c-abi 18";
     const bool cppFunctions = specialCpp || line == "thava-c-abi 17";
     const bool extendedPointers = cppFunctions || line == "thava-c-abi 16";
     const bool namedPointers = extendedPointers || line == "thava-c-abi 15";
@@ -319,7 +325,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 18.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 19.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -500,7 +506,32 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         signature.cppReceiver = cppReceiver;
         signature.cppVirtualSlot = virtualSlot;
         std::string param;
+        bool hasThis = false;
         while (record >> param) {
+            if (cppObjects && cppReceiver && signature.params.empty()) {
+                if (param.rfind("this:", 0) == 0) {
+                    const auto adjustment = cAttachParseThis(std::string_view(param).substr(5));
+                    if (!adjustment || hasThis) error("invalid C++ receiver adjustment.");
+                    signature.cppThis = *adjustment;
+                    hasThis = true;
+                    continue;
+                }
+                if (param.rfind("pmf:", 0) == 0) {
+                    if (signature.cppMember != CAttachMemberPointer::None || cppVirtual || vectorcall)
+                        error("invalid C++ member pointer dispatch.");
+                    signature.cppMember = cAttachParseMember(std::string_view(param).substr(4), signature.cppMemberVbptr);
+                    if (signature.cppMember == CAttachMemberPointer::None)
+                        error("invalid C++ member pointer representation.");
+                    continue;
+                }
+                if (param == "complete-ctor" || param == "virtual-dtor") {
+                    if (signature.cppStructorFlag >= 0 || vectorcall ||
+                        (param == "virtual-dtor" ? !cppVirtual : (cppVirtual || symbol.rfind("??0", 0) != 0)))
+                        error("invalid C++ constructor or destructor mode.");
+                    signature.cppStructorFlag = param == "complete-ctor" ? 1 : 0;
+                    continue;
+                }
+            }
             if (variadicSignatures && !vectorcall && (!cpp || specialCpp) && param == "...") {
                 if (signature.params.size() <= static_cast<size_t>(cppReceiver) || (record >> param))
                     error("expected ... after the fixed C parameters.");
@@ -509,6 +540,16 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             }
             if (signature.params.size() == cAttachMaxCallArgs)
                 error("at most " + std::to_string(cAttachMaxCallArgs) + " parameters are supported.");
+            if (cppObjects && cpp && !vectorcall && param.rfind("obj:", 0) == 0) {
+                std::int32_t alignment = 0;
+                if (!cAttachParseInt(std::string_view(param).substr(4), alignment) || alignment <= 0 ||
+                    (alignment & (alignment - 1)))
+                    error("invalid alignment for C++ object storage.");
+                CAttachType storage{ThavaType::INT, 64};
+                storage.cppObjectAlignment = alignment;
+                signature.params.push_back(std::move(storage));
+                continue;
+            }
             signature.params.push_back(vectorType(param) ?
                 parseCAttachVectorcallType(param, false, input.span, declaredRecords, vectors, wideVectors) :
                 parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences, extendedRecords,
@@ -517,6 +558,14 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         const auto key = cAttachImportKey(input.path, name);
         if (cppReceiver && (signature.params.empty() || !signature.params.front().isPointerHandle()))
             error("invalid C++ receiver signature.");
+        if (signature.cppMember != CAttachMemberPointer::None &&
+            (signature.params.size() < 2 || !signature.params[1].isPointerHandle() ||
+             signature.variadic || signature.cppStructorFlag >= 0 || hasThis))
+            error("invalid C++ member pointer parameters.");
+        if (signature.cppStructorFlag >= 0 &&
+            (signature.result.type != ThavaType::VOID || signature.variadic ||
+             (signature.cppStructorFlag == 0 && signature.params.size() != 1)))
+            error("invalid C++ constructor or destructor parameters.");
         if (vectorcall && !signature.result.recordName.empty() && !signature.result.vectorCount)
             error("expected a scalar or SIMD/HVA __vectorcall result.");
         if (cAttachImportExists(key)) error("duplicate C function " + name + ".");

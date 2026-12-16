@@ -1,0 +1,50 @@
+thava-c-abi 19
+target win-x64
+library cpp19_fixture.dll
+cppmethod base_query ?query@Root@lab@@UEBAHH@Z i32 this:0:4:0 ptr i32
+cppmethod base_right ?right@Right@lab@@UEBAHH@Z i32 this:16 ptr i32
+cppmethod close_both ??1Both@lab@@UEAA@XZ void ptr
+cppmethod close_track ??1Tracked@lab@@QEAA@XZ void ptr
+cppvirtual close_virtual ??1Root@lab@@UEAA@XZ 1 void this:0:4:0 virtual-dtor ptr
+cppfn consume ?consume@lab@@YAHVTracked@1@@Z i32 obj:4
+cppfn consume_text ?consume_text@lab@@YAIV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@@Z u32 obj:8
+cppmethod copy_track ??0Tracked@lab@@QEAA@AEBV01@@Z void ptr ptr
+cppfn counts ?counts@lab@@YAHXZ i32
+fn cpp19_copy_text cpp19_copy_text void ptr ptr
+fn cpp19_drop_text cpp19_drop_text void ptr
+cppvirtual left ?left@Left@lab@@UEBAHH@Z 0 i32 ptr i32
+cppmethod left_pmf ?left@Left@lab@@UEBAHH@Z i32 pmf:single ptr ptr i32
+cppfn left_pointer ?left_pointer@lab@@YAAEBQ8Left@1@EBAHH@_EXZ ptr
+cppfn make ?make@lab@@YA?AVTracked@1@H@Z void obj:4 i32
+cppfn make_text ?make_text@lab@@YA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@PEBD@Z void obj:8 str
+cppmethod move_track ??0Tracked@lab@@QEAA@$$QEAV01@@Z void ptr ptr
+cppfn null_pointer ?null_pointer@lab@@YAAEBQ8Both@1@EBAHH@_EXZ ptr
+cppmethod open_both ??0Both@lab@@QEAA@XZ void ptr
+cppmethod open_track ??0Tracked@lab@@QEAA@H@Z void ptr i32
+cppmethod open_virtual ??0VirtualOwner@lab@@QEAA@H@Z void complete-ctor ptr i32
+cppvirtual right ?right@Right@lab@@UEBAHH@Z 0 i32 this:16 ptr i32
+cppfn right_offset ?right_offset@lab@@YAHAEBUBoth@1@@Z i32 ptr
+cppmethod right_pmf ?right@Right@lab@@UEBAHH@Z i32 pmf:multiple ptr ptr i32
+cppfn right_pointer ?right_pointer@lab@@YAAEBQ8Both@1@EBAHH@_EXZ ptr
+cppfn root_destructed ?root_destructed@lab@@YAHXZ i32
+cppmethod track_get ?get@Tracked@lab@@QEBAHXZ i32 ptr
+cppmethod transform ?transform@Both@lab@@QEBA?AVTracked@2@V32@H@Z void ptr obj:4 obj:4 i32
+cppfn virtual_pointer ?virtual_pointer@lab@@YAAEBQ8VirtualOwner@1@EBAHH@_EXZ ptr
+cppmethod vpm ?query@Root@lab@@UEBAHH@Z i32 pmf:virtual:0 ptr ptr i32
+cppvirtual vquery ?query@Root@lab@@UEBAHH@Z 0 i32 this:0:4:0 ptr i32
+const copy_track_align 4
+const copy_track_size 4
+const make_result_align 4
+const make_result_size 4
+const make_text_result_align 8
+const make_text_result_size 32
+const move_track_align 4
+const move_track_size 4
+const open_both_align 8
+const open_both_size 32
+const open_track_align 4
+const open_track_size 4
+const open_virtual_align 8
+const open_virtual_size 32
+const transform_result_align 4
+const transform_result_size 4

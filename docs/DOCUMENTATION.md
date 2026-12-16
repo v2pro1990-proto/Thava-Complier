@@ -1181,9 +1181,40 @@ export table.
 cattach-meta win-x64 cpp_fixture.hpp cpp_fixture.dll numbered.thdmeta 'ord_c=#37' 'ord_cpp=?ord_cpp@demo@@YAHH@Z#42'
 ```
 
-Nontrivial C++ values can be handled through pointers or references.
-Constructors and destructors with virtual bases are rejected, and C++
-exceptions must be handled inside the DLL.
+Version 19 adds these MSVC Windows x64 object ABI modes:
+
+- **Base subobjects.** Use `--cpp-this ALIAS=OFFSET` to adjust the incoming
+  object pointer before a direct or virtual call. For a virtual base, use
+  `--cpp-this ALIAS=VBPTR:ENTRY:OFFSET`. The first offset locates the vbptr
+  inside the object, and `ENTRY` is a byte offset into that vbtable. The signed
+  table entry is relative to the vbptr's address. The final offset applies
+  after finding the base. Take these offsets from the matching DLL's MSVC
+  class layout.
+- **Pointers to member functions.** Bind a prototype with
+  `ALIAS=DECORATED` and choose its MSVC representation with
+  `--cpp-member ALIAS=single`, `multiple`, `virtual:VBPTR`, or `general`.
+  Call `alias(object, member_pointer_address, args...)`. The address points
+  to the member pointer representation in DLL memory. The declared prototype
+  supplies the parameter and result types. Use the representation selected
+  by the DLL's compiler flags and inheritance model.
+- **Virtual-base lifetime.** A selected constructor with a virtual base
+  initializes the complete object. To destroy it through a virtual base,
+  select the destructor slot with `--cpp-virtual ALIAS=SLOT:SYMBOL` and
+  supply the matching receiver adjustment. This call runs the virtual
+  destructor in place. Release caller-owned storage separately.
+- **Nontrivial values.** Use `--cpp-value ALIAS` for supported MSVC indirect
+  object signatures. For a by-value parameter, allocate aligned storage and
+  construct or copy or move a fresh temporary into it before the call.
+  The normal MSVC call consumes and destroys that temporary. After return
+  the storage can be reused or freed. For an object returned by value, pass
+  an uninitialized output buffer first for free or static functions, or
+  immediately after the receiver for instance methods. The sidecar exposes
+  `<alias>_result_size` and `<alias>_result_align`. The caller owns the
+  returned object's lifetime and invokes its matching destructor.
+
+Use the exact headers, toolchain ABI and runtime configuration of the DLL for
+nontrivial types such as `std::string`. C++ exceptions must be handled inside
+the DLL.
 
 #### Windows x64 ABI verification
 

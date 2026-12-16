@@ -1,5 +1,8 @@
 #pragma once
 #include <string_view>
+#include <charconv>
+#include <cstdint>
+#include <optional>
 
 // Bounds shared by the C header converter and the sidecar reader.
 inline constexpr int cAttachMaxCallArgs = 32;
@@ -16,6 +19,47 @@ inline unsigned cAttachImportOrdinal(std::string_view name) {
         value = value * 10 + static_cast<unsigned>(digit - '0');
     }
     return value <= 0xffff ? value : 0;
+}
+
+struct CAttachThisAdjustment {
+    std::int32_t offset = 0;
+    std::int32_t vbptr = -1;
+    std::int32_t vbtable = 0;
+};
+
+enum class CAttachMemberPointer { None, Single, Multiple, Virtual, General };
+
+inline bool cAttachParseInt(std::string_view value, std::int32_t& out) {
+    if (value.empty()) return false;
+    const auto* end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, out);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+inline std::optional<CAttachThisAdjustment> cAttachParseThis(std::string_view value) {
+    CAttachThisAdjustment result;
+    const auto first = value.find(':');
+    if (first == std::string_view::npos) {
+        if (cAttachParseInt(value, result.offset)) return result;
+        return std::nullopt;
+    }
+    const auto last = value.find(':', first + 1);
+    if (last == std::string_view::npos ||
+        !cAttachParseInt(value.substr(0, first), result.vbptr) || result.vbptr < 0 ||
+        !cAttachParseInt(value.substr(first + 1, last - first - 1), result.vbtable) ||
+        result.vbtable <= 0 || result.vbtable % 4 != 0 ||
+        !cAttachParseInt(value.substr(last + 1), result.offset)) return std::nullopt;
+    return result;
+}
+
+inline CAttachMemberPointer cAttachParseMember(std::string_view name, std::int32_t& vbptr) {
+    vbptr = 0;
+    if (name == "single") return CAttachMemberPointer::Single;
+    if (name == "multiple") return CAttachMemberPointer::Multiple;
+    if (name == "general") return CAttachMemberPointer::General;
+    if (name.substr(0, 8) == "virtual:" && cAttachParseInt(name.substr(8), vbptr) && vbptr >= 0)
+        return CAttachMemberPointer::Virtual;
+    return CAttachMemberPointer::None;
 }
 
 inline bool cAttachMicrosoftSymbol(std::string_view name) {

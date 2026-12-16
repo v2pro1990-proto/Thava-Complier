@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 
 from cattach_verify import run
 from cattach_cpp_verify import cpp_converter_args
+from cattach_cpp19_verify import cpp19_converter_args
 
 
 TESTS = Path(__file__).resolve().parent
@@ -31,6 +32,7 @@ MSVC_FIXTURES = [
     ("namedptr", "namedptr_fixture", "THAVA_NAMEDPTR_REFERENCE"),
     ("cb16", "cb16_fixture", "THAVA_CB16_REFERENCE"),
     ("cpp", "cpp_fixture", "THAVA_CPP_REFERENCE"),
+    ("cpp19", "cpp19_fixture", "THAVA_CPP19_REFERENCE"),
     ("vectorcall", "vectorcall_fixture", "THAVA_VECTORCALL_REFERENCE"),
     ("avx", "avx_fixture", "THAVA_AVX_REFERENCE"),
 ]
@@ -77,13 +79,13 @@ def verify_fixtures(compiler, converter, require_avx, work):
     for family, basename, reference_define in MSVC_FIXTURES:
         stem = f"cattach_{family}_fixture"
         dll = work / f"{basename}.dll"
-        cpp = family == "cpp"
+        cpp = family in ("cpp", "cpp19")
         source = TESTS / (f"{stem}.cpp" if cpp else f"{stem}.c")
         metadata = TESTS / f"{stem}.thdmeta"
         flags = [flag for flag in MSVC if flag != "/std:c17"] + ["/std:c++17", "/EHsc"] if cpp else MSVC
         if family == "avx":
             flags = [*flags, "/arch:AVX"]
-        dll_link = ["/link", f"/DEF:{TESTS / 'cattach_cpp_fixture.def'}"] if cpp else []
+        dll_link = ["/link", f"/DEF:{TESTS / 'cattach_cpp_fixture.def'}"] if family == "cpp" else []
         subprocess.run([*flags, "/LD", source, f"/Fe:{dll.name}", *dll_link], cwd=work, check=True)
         if converter:
             generated = work / f"{stem}.thdmeta"
@@ -94,7 +96,7 @@ def verify_fixtures(compiler, converter, require_avx, work):
             }.get(family, ())
             pointer_flags = [arg for name in types for arg in ("--function-type", name)]
             header = TESTS / (f"{stem}.hpp" if cpp else f"{stem}.h")
-            if cpp:
+            if family == "cpp":
                 listed = run([converter, "--list-cpp", header, dll], work).stdout
                 for symbol in ("?mix@demo@@YAHHH@Z", "?mix@demo@@YANNM@Z", "??0BoostMeter@demo@@QEAA@H@Z"):
                     if symbol not in listed:
@@ -112,6 +114,8 @@ def verify_fixtures(compiler, converter, require_avx, work):
                     if absent.returncode == 0 or "ordinal" not in absent.stderr:
                         raise RuntimeError(f"Invalid ordinal was accepted: {absent}")
                 flags_for_header = [*cpp_converter_args(metadata), "--", "-x", "c++", "-std=c++17"]
+            elif family == "cpp19":
+                flags_for_header = [*cpp19_converter_args(metadata), "--", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]
             else:
                 flags_for_header = ["--all-exports", *pointer_flags, "--", "-x", "c", "-std=c17"]
             run([converter, "win-x64", header, dll, generated, *flags_for_header], work)

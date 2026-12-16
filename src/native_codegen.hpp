@@ -6782,6 +6782,25 @@ public:
         enc.bindLabel(ready);
     }
 
+    void requireCAttachAddress(x86::Reg reg, const char* message) {
+        const auto valid = enc.createLabel();
+        enc.test_rr(reg, reg);
+        enc.jne(valid);
+        emitThrowCall(nullptr, nullptr, message);
+        enc.bindLabel(valid);
+    }
+
+    void adjustCppVirtualBase() {
+        using namespace x86;
+        // RAX = object, R10 = vbptr offset, R11 = vbtable entry byte offset.
+        enc.add_rr(RAX, R10);
+        enc.mov_rm(R10, RAX, 0);
+        requireCAttachAddress(R10, "C++ object has a null virtual base table.");
+        enc.add_rr(R10, R11);
+        readCWord(R10, R10, 0, 4, true);
+        enc.add_rr(RAX, R10);
+    }
+
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
         using namespace x86;
         const auto saved = currentFrameOffset;
@@ -6809,6 +6828,7 @@ public:
         const bool indirectResult = resultSize && !result.vectorCount &&
             (info.cppReceiver || !cRecordInRegister(resultSize));
         int32_t resultSlot = 0;
+        int32_t memberPointerSlot = 0;
         if (indirectResult || result.vectorCount) {
             if (materialize) {
                 enc.mov_ri64(RCX, resultSize);
@@ -6840,6 +6860,21 @@ public:
                 directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
                 bytes && constructor ? emitExprRaw(argument, expected, true) :
                 emitExpr(argument, expected);
+            if (param.cppObjectAlignment) {
+                requireCAttachAddress(RAX, "C++ object storage cannot be null.");
+                const auto aligned = enc.createLabel();
+                enc.mov_rr(R10, RAX);
+                enc.and_ri(R10, param.cppObjectAlignment - 1);
+                enc.test_rr(R10, R10);
+                enc.je(aligned);
+                emitThrowCall(nullptr, nullptr, "C++ object storage has incorrect alignment.");
+                enc.bindLabel(aligned);
+            }
+            if (i == 1 && info.cppMember != CAttachMemberPointer::None) {
+                memberPointerSlot = allocateFrameSlot();
+                enc.mov_mr_rbp(memberPointerSlot, RAX);
+                continue;
+            }
             if (bytes && cRecordInRegister(bytes) && (!directRecord || inner->metadata()->cppReceiver))
                 readCWord(RAX, RAX, 0, bytes);
             if (bytes && !cRecordInRegister(bytes)) {
@@ -6869,6 +6904,53 @@ public:
                 enc.mov_mr_rbp(currentFrameOffset, RAX);
             }
         }
+        if (info.cppStructorFlag >= 0) {
+            const auto slot = allocateFrameSlot();
+            enc.mov_ri64(RAX, info.cppStructorFlag);
+            enc.mov_mr_rbp(slot, RAX);
+            slots.push_back({slot, false});
+        }
+        if (info.cppReceiver) {
+            const auto receiver = slots.front().offset;
+            enc.mov_rm_rbp(RAX, receiver);
+            requireCAttachAddress(RAX, "Cannot call a C++ member with a null object.");
+            if (info.cppThis.vbptr >= 0) {
+                enc.mov_ri64(R10, info.cppThis.vbptr);
+                enc.mov_ri64(R11, info.cppThis.vbtable);
+                adjustCppVirtualBase();
+            }
+            if (info.cppThis.offset) enc.add_ri(RAX, info.cppThis.offset);
+
+            if (memberPointerSlot) {
+                enc.mov_rm_rbp(R10, memberPointerSlot);
+                requireCAttachAddress(R10, "C++ member pointer storage cannot be null.");
+                enc.mov_rm(R11, R10, 0);
+                requireCAttachAddress(R11, "Cannot call a null C++ member function pointer.");
+                pointerSlot = allocateFrameSlot();
+                enc.mov_mr_rbp(pointerSlot, R11);
+
+                const auto model = info.cppMember;
+                if (model == CAttachMemberPointer::Virtual || model == CAttachMemberPointer::General) {
+                    readCWord(R11, R10, model == CAttachMemberPointer::General ? 16 : 12, 4, true);
+                    const auto adjusted = enc.createLabel();
+                    if (model == CAttachMemberPointer::General) {
+                        enc.test_rr(R11, R11);
+                        enc.je(adjusted);
+                        readCWord(R10, R10, 12, 4, true);
+                    } else {
+                        enc.mov_ri64(R10, info.cppMemberVbptr);
+                    }
+                    adjustCppVirtualBase();
+                    enc.bindLabel(adjusted);
+                }
+                if (model != CAttachMemberPointer::Single) {
+                    enc.mov_rm_rbp(R10, memberPointerSlot);
+                    readCWord(R10, R10, 8, 4, true);
+                    enc.add_rr(RAX, R10);
+                }
+            }
+            enc.mov_mr_rbp(receiver, RAX);
+        }
         constexpr Reg gp[] = {RCX, RDX, R8, R9};
         constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
         const size_t simdLimit = info.vectorcall ? 6 : 4;
@@ -6891,13 +6973,6 @@ public:
                 enc.mov_rm_rbp(R10, slots[i].offset);
                 enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
             }
-        }
-        if (info.cppReceiver) {
-            const auto validReceiver = enc.createLabel();
-            enc.test_rr(RCX, RCX);
-            enc.jne(validReceiver);
-            emitThrowCall(nullptr, nullptr, "Cannot call a C++ member with a null object.");
-            enc.bindLabel(validReceiver);
         }
         if (info.cppVirtualSlot >= 0) {
             enc.mov_rm(R11, RCX, 0);
