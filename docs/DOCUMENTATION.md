@@ -1344,12 +1344,20 @@ and an integer through a Thava callback, class method, and user function, then
 verify the handler, both C++ destructors, and a subsequent callback. The MSVC
 and MinGW-w64 fixtures each use their own exception runtime.
 
-This path provides transparent stack unwinding. Thava exception handlers
-continue to handle Thava errors, and foreign frames are cleaned up by their
-C++ runtime. When Thava needs to catch the foreign error or run its own
-`defer` logic on that path, catch the C++ exception in its DLL with
-`--cpp-guard` and return the failure to Thava. Native unwind records are
-generated for Win64 and are independent of the `.thdmeta` version.
+With `@cattach` in a Native Windows x64 program, an MSVC C++ exception
+can be caught as `RuntimeError` by Thava's `try`/`except`. The error message
+identifies an MSVC exception. Both standard and nonstandard C++ exception
+objects use that message. C++ handlers closer to the throw still take
+precedence. During unwind, C++ frames run their destructors and each
+Thava frame being left runs its active `defer` statements in LIFO order.
+A defer registered in the frame that catches the exception stays pending
+until that frame exits. MSVC then destroys the caught exception object
+before Thava enters the handler body. This path uses no `--cpp-guard`.
+
+The direct translation applies to MSVC C++ exceptions. Windows hardware
+exceptions are outside it. MinGW-w64 DLLs can still use `--cpp-guard`
+to translate C++ exceptions inside Thava. The Win64 unwind records are
+independent of the `.thdmeta` version.
 
 #### Windows x64 ABI verification
 

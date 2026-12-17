@@ -42,6 +42,17 @@ public:
         exportList.push_back({ name, textOffset });
     }
 
+    struct Amd64CppFrame {
+        struct State { int32_t parent; uint32_t cleanup = 0; };
+        struct StateAtIp { uint32_t offset; int32_t state; };
+        struct TryBlock { int32_t first, last, catchState; uint32_t catcher; };
+        uint32_t handler = 0;
+        int32_t unwindHelp = 0;
+        std::vector<State> states;
+        std::vector<StateAtIp> ipMap;
+        std::vector<TryBlock> tries;
+    };
+
     struct Amd64Prologue {
         uint32_t begin;
         std::vector<uint16_t> pushes{};
@@ -49,6 +60,7 @@ public:
         uint8_t allocationEnd = 0;
         uint8_t frame = 0;
         uint8_t frameEnd = 0;
+        Amd64CppFrame cpp{};
     };
 
     void addAmd64Unwind(Amd64Prologue prologue, uint32_t end) {
@@ -468,6 +480,51 @@ private:
     uint32_t iatSizeCached = 0;
     std::vector<uint32_t> rdataRvaFields;
 
+    uint32_t writeAmd64CppFrame(const Amd64CppFrame& cpp, uint32_t rdataRva) {
+        const auto here = [&] { return rdataRva + static_cast<uint32_t>(rdataBytes.size()); };
+        const auto write = [&](uint32_t value) { appendVal(rdataBytes, value); };
+        const uint32_t unwindMap = here();
+        for (const auto& state : cpp.states) {
+            write(state.parent);
+            write(state.cleanup ? textRva + state.cleanup : 0);
+        }
+        const uint32_t ipMap = here();
+        for (const auto& ip : cpp.ipMap) {
+            write(textRva + ip.offset);
+            write(ip.state);
+        }
+        const uint32_t handlers = here();
+        constexpr uint32_t handlerSize = 5 * sizeof(uint32_t);
+        for (const auto& scope : cpp.tries) {
+            write(0x40); // MSVC catch (...) with /EHs.
+            write(0);    // No type descriptor or destination object.
+            write(0);
+            write(textRva + scope.catcher);
+            write(0);    // Leaf catch funclet does not throw and needs no parent-frame slot.
+        }
+        const uint32_t tryMap = here();
+        for (size_t index = 0; index < cpp.tries.size(); ++index) {
+            const auto& scope = cpp.tries[index];
+            write(scope.first);
+            write(scope.last);
+            write(scope.catchState);
+            write(1);
+            write(handlers + static_cast<uint32_t>(index) * handlerSize);
+        }
+        const uint32_t info = here();
+        write(0x19930522); // __CxxFrameHandler3 FuncInfo.
+        write(static_cast<uint32_t>(cpp.states.size()));
+        write(unwindMap);
+        write(static_cast<uint32_t>(cpp.tries.size()));
+        write(cpp.tries.empty() ? 0 : tryMap);
+        write(static_cast<uint32_t>(cpp.ipMap.size()));
+        write(ipMap);
+        write(cpp.unwindHelp);
+        write(0); // No dynamic exception specification.
+        write(1); // EHs: ignore non-C++ exceptions during handler search.
+        return info;
+    }
+
     std::pair<uint32_t, uint32_t> writeAmd64ExceptionDirectory(uint32_t rdataRva) {
         if (isI686 || isArm64 || amd64Unwind.empty()) return {};
         std::sort(amd64Unwind.begin(), amd64Unwind.end(), [](const auto& a, const auto& b) {
@@ -477,6 +534,7 @@ private:
         std::vector<uint8_t> table;
         for (const auto& entry : amd64Unwind) {
             const auto& frame = entry.prologue;
+            const uint32_t cppInfo = frame.cpp.states.empty() ? 0 : writeAmd64CppFrame(frame.cpp, rdataRva);
             const auto unwindRva = rdataRva + static_cast<uint32_t>(rdataBytes.size());
             std::vector<uint16_t> codes;
             if (frame.frameEnd)
@@ -491,12 +549,16 @@ private:
                 }
             }
             codes.insert(codes.end(), frame.pushes.rbegin(), frame.pushes.rend());
-            rdataBytes.push_back(1); // UNWIND_INFO version 1, transparent frame
+            rdataBytes.push_back(cppInfo ? 0x19 : 1); // Version 1, optional EHANDLER | UHANDLER.
             rdataBytes.push_back(std::max(frame.frameEnd, frame.allocationEnd));
             rdataBytes.push_back(static_cast<uint8_t>(codes.size()));
             rdataBytes.push_back(frame.frame);
             for (uint16_t code : codes) appendVal(rdataBytes, code);
             rdataBytes.resize(alignUp(rdataBytes.size(), 4), 0);
+            if (cppInfo) {
+                appendVal(rdataBytes, textRva + frame.cpp.handler);
+                appendVal(rdataBytes, cppInfo);
+            }
             appendVal(table, textRva + frame.begin);
             appendVal(table, textRva + entry.end);
             appendVal(table, unwindRva);

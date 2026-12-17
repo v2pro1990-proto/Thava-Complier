@@ -1,0 +1,9 @@
+thava-c-abi 6
+target win-x64
+library bridge.dll
+fn bridge_inner_catch bridge_inner_catch i32 cb:i32,i32 i32
+fn bridge_mark bridge_mark void i32
+fn bridge_origin bridge_origin i32 i32
+fn bridge_relay bridge_relay i32 cb:i32,i32 i32
+fn bridge_reset bridge_reset void
+fn bridge_trace bridge_trace i32

@@ -31,7 +31,7 @@ class Relay {
     <int> result = 0
     try {
         result = relay.dispatch(mode)
-    } except RuntimeError {
+    } except UnrelatedError {
         result = -100
     }
     return result
@@ -81,7 +81,7 @@ def verify_exception_directory(file):
         assert previous_end <= begin < end and unwind % 4 == 0
         previous_end = end
         version, prolog_size, count, fp = unpack_from("<BBBB", image, raw(unwind))
-        assert version == 1 and 0 < prolog_size < end - begin and count > 0
+        assert version in (1, 0x19) and 0 < prolog_size < end - begin and count > 0
         if fp:
             assert fp & 15 == 5  # RBP
             frame_based += 1

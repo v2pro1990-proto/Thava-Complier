@@ -299,6 +299,42 @@ def verify_cpp23(compiler, converter, work):
                        cwd=work, check=True)
 
 
+def verify_msvc_exception_bridge(compiler, converter, work):
+    source = TESTS / "cattach_msvc_eh.cpp"
+    metadata = source.with_suffix(".thdmeta")
+    flags = [flag for flag in MSVC if flag not in {"/std:c17", "/MT"}] + ["/std:c++17", "/EHs"]
+    success = "[Thava Native] Build and run successful!"
+
+    for runtime in ("MT", "MD"):
+        case = work / runtime
+        case.mkdir()
+        dll = case / "bridge.dll"
+        reference = case / "bridge-reference.exe"
+        run([*flags, f"/{runtime}", "/LD", source, f"/Fe:{dll.name}"], case)
+        run([*flags, f"/{runtime}", "/DTHAVA_EH_REFERENCE", source, dll.with_suffix(".lib"),
+             f"/Fe:{reference.name}"], case)
+
+        sidecar = case / "bridge.thdmeta"
+        if converter:
+            run([converter, "win-x64", source.with_suffix(".hpp"), dll, sidecar, "--all-exports"], case)
+            assert sidecar.read_text(encoding="utf-8") == metadata.read_text(encoding="utf-8")
+        else:
+            shutil.copyfile(metadata, sidecar)
+
+        expected = run([reference], case).stdout.splitlines()
+        program = case / "bridge.thv"
+        shutil.copyfile(source.with_suffix(".thv"), program)
+        for level in ("-O0", "-O3"):
+            executable = case / f"bridge{level}.exe"
+            result = run([compiler, program, "--target", "win-x64", "--native", level, "-o", executable], case)
+            assert "Success! Native PE executable" in result.stdout, result
+            result = run([executable], case)
+            actual = [line for line in result.stdout.splitlines() if line and line != success]
+            assert actual == expected, (runtime, level, expected, actual)
+
+    print("MSVC exceptions, C++ destructors and Thava defer match the C++ reference with /MT and /MD.")
+
+
 def verify_unwind(compiler, converter, work):
     source = TESTS / "cattach_unwind_fixture.cpp"
     gnu = ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
@@ -414,6 +450,7 @@ def main():
             verify_cpp23(compiler, converter, work)
             verify_msvc24(compiler, converter, work)
             verify_unwind(compiler, converter, work)
+            verify_msvc_exception_bridge(compiler, converter, work)
 
         summaries = []
         if converter:

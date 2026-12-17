@@ -134,6 +134,14 @@ public:
 
     int optLevel = 0;
     std::map<ASTNode*, int32_t> deferNodeToFlagSlot;
+    struct NativeDefer { int32_t flag; DeferNode* node; };
+    PeEmitter::Amd64CppFrame cppFrame;
+    int32_t cppState = -1;
+    bool cppFrameActive = false;
+    struct CppCatch { size_t entry, resume; int32_t record; };
+    std::vector<CppCatch> cppCatches;
+    struct CppUnwindFrame { PeEmitter::Amd64Prologue prologue; uint32_t end; };
+    std::vector<CppUnwindFrame> cppUnwindFrames;
 
     void setOptLevel(int level) { optLevel = level; }
 
@@ -215,6 +223,10 @@ public:
         } else if (auto i = dynamic_cast<IfNode*>(node)) {
             collectDefers(i->thenBranch.get(), out);
             if (i->elseBranch) collectDefers(i->elseBranch.get(), out);
+        } else if (auto handler = dynamic_cast<TryExceptNode*>(node)) {
+            for (const auto& statement : handler->tryBody) collectDefers(statement.get(), out);
+            for (const auto& clause : handler->exceptClauses)
+                for (const auto& statement : clause.body) collectDefers(statement.get(), out);
         } else if (auto w = dynamic_cast<WhileNode*>(node)) {
             collectDefers(w->body.get(), out);
         } else if (auto f = dynamic_cast<ForNode*>(node)) {
@@ -2232,7 +2244,7 @@ public:
     // Record layout (48 bytes, allocated in the frame of the function that
     // owns the try block):
     //   +0  message    +8  type name    +16 previous handler
-    //   +24 resume address              +32 saved RBP
+    //   +24 resume address  +32 saved RBP  +40 saved RSP
     // ==========================================
     void emitThrowHelper() {
         lblThrow = enc.createLabel();
@@ -2249,8 +2261,7 @@ public:
         enc.mov_rm(x86::R10, x86::R15, 24); // resume address
         enc.mov_rm(x86::R11, x86::R15, 16); // previous handler
         enc.mov_rr(x86::RBP, x86::RCX);
-        enc.mov_rr(x86::RSP, x86::RBP);
-        enc.sub_rsp(2048);
+        enc.mov_rm(x86::RSP, x86::R15, 40); // saved RSP
         enc.mov_rr(x86::R15, x86::R11);
         enc.jmp_r(x86::R10);
 
@@ -6567,6 +6578,147 @@ public:
     };
     static constexpr int win64SavedBytes = sizeof(win64Nonvolatile) / sizeof(x86::Reg) * 8;
     static constexpr int nativeFrameSize = 2048;
+    static constexpr int win64FrameOffset = win64SavedBytes + 8;
+
+    bool win64CppExceptions() const {
+        return std::is_same_v<TEmitter, PeEmitter> && !g_cMetadataFunctions.empty();
+    }
+
+    void beginCppFrame() {
+        cppFrame = {};
+        cppState = -1;
+        if (!win64CppExceptions()) return;
+        cppFrameActive = true;
+        const auto help = allocateFrameSlot();
+        cppFrame.unwindHelp = win64FrameOffset + help;
+        enc.mov_ri64(x86::R10, static_cast<uint64_t>(-2));
+        enc.mov_mr_rbp(help, x86::R10);
+    }
+
+    int32_t appendCppState(int32_t parent) {
+        const auto state = static_cast<int32_t>(cppFrame.states.size());
+        cppFrame.states.push_back({parent});
+        return state;
+    }
+
+    void markCppState(int32_t state) {
+        if (state == cppState) return;
+        cppState = state;
+        const auto offset = static_cast<uint32_t>(enc.code.size());
+        if (!cppFrame.ipMap.empty() && cppFrame.ipMap.back().offset == offset)
+            cppFrame.ipMap.back().state = state;
+        else
+            cppFrame.ipMap.push_back({offset, state});
+    }
+
+    std::vector<NativeDefer> setupDefers(const std::vector<ASTPtr>& body) {
+        std::vector<DeferNode*> nodes;
+        for (const auto& statement : body) collectDefers(statement.get(), nodes);
+        std::vector<NativeDefer> defers;
+        for (auto* node : nodes) {
+            const auto flag = allocateFrameSlot();
+            defers.push_back({flag, node});
+            deferNodeToFlagSlot[node] = flag;
+            enc.xor_r32(x86::R10, x86::R10);
+            enc.mov_mr_rbp(flag, x86::R10);
+        }
+        if (cppFrameActive && !defers.empty()) markCppState(appendCppState(-1));
+        return defers;
+    }
+
+    void emitActiveDefers(const std::vector<NativeDefer>& defers, bool unwinding = false) {
+        const auto returnLabel = currentFuncRetLabel;
+        for (auto it = defers.rbegin(); it != defers.rend(); ++it) {
+            const auto skip = enc.createLabel();
+            enc.mov_rm_rbp(x86::R10, it->flag);
+            enc.cmp_ri(x86::R10, 1);
+            enc.jne(skip);
+            enc.xor_r32(x86::R10, x86::R10);
+            enc.mov_mr_rbp(it->flag, x86::R10);
+            // A return in this action cannot resume a frame the OS is unwinding.
+            if (unwinding) currentFuncRetLabel = skip;
+            emitStmt(it->node->stmt.get());
+            enc.bindLabel(skip);
+        }
+        currentFuncRetLabel = returnLabel;
+    }
+
+    void emitFunctionDefers(const std::vector<NativeDefer>& defers, ThavaType type) {
+        if (defers.empty()) return;
+        const auto slot = allocateFrameSlot();
+        const bool floating = type == ThavaType::FLOAT || type == ThavaType::DOUBLE;
+        if (floating) enc.movsd_mr_rbp(slot, x86::XMM0);
+        else if (type != ThavaType::VOID) enc.mov_mr_rbp(slot, x86::RAX);
+        emitActiveDefers(defers);
+        if (floating) enc.movsd_rm_rbp(x86::XMM0, slot);
+        else if (type != ThavaType::VOID) enc.mov_rm_rbp(x86::RAX, slot);
+    }
+
+    void emitCppCleanup(const std::vector<NativeDefer>& defers, uint32_t first) {
+        using namespace x86;
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            PeEmitter::Amd64Prologue funclet{first};
+            unwindPush(funclet, RBP);
+            for (auto reg : win64Nonvolatile) unwindPush(funclet, reg);
+            constexpr int shadow = 40;
+            enc.sub_rsp(shadow);
+            funclet.allocation = shadow;
+            funclet.allocationEnd = static_cast<uint8_t>(enc.code.size() - first);
+            // The MSVC runtime invokes unwind funclets on its own stack.
+            enc.mov_rr(RBP, RDX);
+            enc.add_ri(RBP, win64FrameOffset);
+            enc.xor_r32(R15, R15);
+            emitActiveDefers(defers, true);
+            enc.add_rsp(shadow);
+            for (auto it = std::rbegin(win64Nonvolatile); it != std::rend(win64Nonvolatile); ++it)
+                enc.pop(*it);
+            enc.pop(RBP);
+            enc.ret();
+            pe.addAmd64Unwind(std::move(funclet), static_cast<uint32_t>(enc.code.size()));
+        }
+    }
+
+    void finishCppFrame(PeEmitter::Amd64Prologue prologue, const std::vector<NativeDefer>& defers) {
+        cppFrameActive = false;
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            if (cppFrame.states.empty()) {
+                pe.addAmd64Unwind(std::move(prologue), static_cast<uint32_t>(enc.code.size()));
+                return;
+            }
+            const auto end = static_cast<uint32_t>(enc.code.size());
+            if (!defers.empty()) cppFrame.states.front().cleanup = end;
+            prologue.cpp = std::move(cppFrame);
+            cppUnwindFrames.push_back({std::move(prologue), end});
+            if (!defers.empty()) emitCppCleanup(defers, end);
+        }
+    }
+
+    void emitCppExceptionRuntime() {
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            if (cppUnwindFrames.empty()) return;
+            using namespace x86;
+            pe.addImport("msvcrt.dll", "__CxxFrameHandler3");
+            const auto handler = static_cast<uint32_t>(enc.code.size());
+            enc.load_iat_func(RAX, "__CxxFrameHandler3");
+            enc.jmp_r(RAX);
+            for (const auto& catcher : cppCatches) {
+                enc.bindLabel(catcher.entry);
+                // RDX is the establisher frame, RBP minus the encoded frame offset.
+                enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("C++ DLL raised an MSVC exception."));
+                enc.mov_mr(RDX, win64FrameOffset + catcher.record, RAX);
+                enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("RuntimeError"));
+                enc.mov_mr(RDX, win64FrameOffset + catcher.record + 8, RAX);
+                enc.lea_rip_label(RAX, catcher.resume);
+                enc.ret();
+            }
+            for (auto& [frame, end] : cppUnwindFrames) {
+                frame.cpp.handler = handler;
+                for (auto& scope : frame.cpp.tries)
+                    scope.catcher = static_cast<uint32_t>(enc.getLabelOffset(cppCatches[scope.catcher].entry));
+                pe.addAmd64Unwind(std::move(frame), end);
+            }
+        }
+    }
 
     void unwindPush(PeEmitter::Amd64Prologue& frame, x86::Reg reg) {
         enc.push(reg);
@@ -6601,7 +6753,7 @@ public:
         return frame;
     }
 
-    void emitNativeFunctionEpilogue(PeEmitter::Amd64Prologue prologue) {
+    void emitNativeFunctionEpilogue() {
         using namespace x86;
         if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
             enc.lea_rm_rbp(RSP, -win64SavedBytes);
@@ -6610,8 +6762,6 @@ public:
         } else enc.add_rsp(nativeFrameSize);
         enc.pop(RBP);
         enc.ret();
-        if constexpr (std::is_same_v<TEmitter, PeEmitter>)
-            pe.addAmd64Unwind(std::move(prologue), static_cast<uint32_t>(enc.code.size()));
     }
 
     ThavaType emitCAttachCallback(ASTNode* argument, const std::vector<CAttachType>& signature,
@@ -7812,6 +7962,8 @@ public:
         currentFuncRetWidth = retWidth;
 
         enterFunctionScope();
+        beginCppFrame();
+        const auto defers = setupDefers(body);
 
         x86::Reg intRegs[] = { x86::RCX, x86::RDX, x86::R8, x86::R9 };
         x86::Xmm xmmRegs[] = { x86::XMM0, x86::XMM1, x86::XMM2, x86::XMM3 };
@@ -7871,6 +8023,8 @@ public:
 
         enc.bindLabel(currentFuncRetLabel);
 
+        emitFunctionDefers(defers, retType);
+
         // Copy collection parameters back to the caller (same rule as functions).
         for (size_t i = 0; i < params.size(); ++i) {
             if (!isCollectionType(params[i].first)) continue;
@@ -7881,8 +8035,9 @@ public:
             enc.mov_mr(x86::R11, 0, x86::R10);
         }
 
+        emitNativeFunctionEpilogue();
+        finishCppFrame(std::move(prologue), defers);
         exitFunctionScope();
-        emitNativeFunctionEpilogue(std::move(prologue));
 
         currentClassName = prevClass;
         currentBaseClassName = prevBase;
@@ -9159,7 +9314,18 @@ public:
             enc.lea_rip_label(x86::R10, resumeLbl);
             enc.mov_mr_rbp(rec + 24, x86::R10);           // resume address
             enc.mov_mr_rbp(rec + 32, x86::RBP);           // saved RBP
+            enc.mov_mr_rbp(rec + 40, x86::RSP);           // saved RSP
             enc.lea_rm_rbp(x86::R15, rec);                // install handler
+
+            const auto catchesRuntimeError = [](const ExceptClause& clause) {
+                return clause.exceptionType.empty() || clause.exceptionType == "Exception" ||
+                       clause.exceptionType == "RuntimeError";
+            };
+            const bool catchesCpp = cppFrameActive && std::any_of(tryNode->exceptClauses.begin(),
+                                                                  tryNode->exceptClauses.end(), catchesRuntimeError);
+            const auto parentState = cppState;
+            const auto firstState = catchesCpp ? appendCppState(parentState) : -1;
+            if (catchesCpp) markCppState(firstState);
 
             enterScope();
             for (const auto& s : tryNode->tryBody) emitStmt(s.get());
@@ -9168,15 +9334,26 @@ public:
             // Normal completion: pop the handler and skip the catch code.
             enc.mov_rm_rbp(x86::R15, rec + 16);
             enc.jmp(afterLbl);
+            if (catchesCpp) {
+                const auto catcher = enc.createLabel();
+                const auto lastState = static_cast<int32_t>(cppFrame.states.size()) - 1;
+                const auto catchState = appendCppState(parentState);
+                cppFrame.tries.push_back({firstState, lastState, catchState, static_cast<uint32_t>(cppCatches.size())});
+                cppCatches.push_back({catcher, resumeLbl, rec});
+                markCppState(parentState);
+            }
 
-            // A throw jumped back here.
             enc.bindLabel(resumeLbl);
+            enc.mov_rm_rbp(x86::RSP, rec + 40);
             enc.mov_rm_rbp(x86::R15, rec + 16);
+            if (catchesCpp) {
+                const auto help = cppFrame.unwindHelp - win64FrameOffset;
+                enc.mov_ri64(x86::R10, static_cast<uint64_t>(-2));
+                enc.mov_mr_rbp(help, x86::R10);
+            }
 
-            const ExceptClause* catchAll = nullptr;
             for (const auto& clause : tryNode->exceptClauses) {
-                bool isCatchAll = clause.exceptionType.empty() || clause.exceptionType == "Exception" ||
-                                  clause.exceptionType == "RuntimeError";
+                const bool isCatchAll = catchesRuntimeError(clause);
 
                 size_t nextClause = 0;
                 if (!isCatchAll) {
@@ -9198,10 +9375,9 @@ public:
                 exitScope();
                 enc.jmp(afterLbl);
 
-                if (!isCatchAll) enc.bindLabel(nextClause);
-                else { catchAll = &clause; break; }
+                if (isCatchAll) break;
+                enc.bindLabel(nextClause);
             }
-            (void)catchAll;
 
             // Nothing matched: keep unwinding outwards with the same payload.
             enc.mov_rm_rbp(x86::RAX, rec + 0);
@@ -9226,26 +9402,8 @@ public:
 
         enterFunctionScope();
 
-        // Setup defers inside this function
-        std::vector<DeferNode*> defersInFunc;
-        for (const auto& s : func->body) {
-            collectDefers(s.get(), defersInFunc);
-        }
-
-        struct FuncDeferInfo {
-            int32_t flagSlot;
-            DeferNode* node;
-        };
-        std::vector<FuncDeferInfo> funcDefers;
-        for (auto* dn : defersInFunc) {
-            currentFrameOffset -= 8;
-            if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-            int32_t fSlot = currentFrameOffset;
-            funcDefers.push_back({ fSlot, dn });
-            deferNodeToFlagSlot[dn] = fSlot;
-            enc.xor_r32(x86::R10, x86::R10);
-            enc.mov_mr_rbp(fSlot, x86::R10);
-        }
+        beginCppFrame();
+        const auto defers = setupDefers(func->body);
 
         x86::Reg intRegs[] = { x86::RCX, x86::RDX, x86::R8, x86::R9 };
         x86::Xmm xmmRegs[] = { x86::XMM0, x86::XMM1, x86::XMM2, x86::XMM3 };
@@ -9309,34 +9467,7 @@ public:
 
         enc.bindLabel(currentFuncRetLabel);
 
-        // Execute active defers in REVERSE order (LIFO)
-        if (!funcDefers.empty()) {
-            currentFrameOffset -= 16;
-            if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-            int32_t retSaveSlot = currentFrameOffset;
-            int32_t retFloatSlot = currentFrameOffset + 8;
-
-            if (func->returnType == ThavaType::FLOAT || func->returnType == ThavaType::DOUBLE) {
-                enc.movsd_mr_rbp(retFloatSlot, x86::XMM0);
-            } else if (func->returnType != ThavaType::VOID) {
-                enc.mov_mr_rbp(retSaveSlot, x86::RAX);
-            }
-
-            for (int i = (int)funcDefers.size() - 1; i >= 0; --i) {
-                size_t skipLbl = enc.createLabel();
-                enc.mov_rm_rbp(x86::R10, funcDefers[i].flagSlot);
-                enc.cmp_ri(x86::R10, 1);
-                enc.jne(skipLbl);
-                emitStmt(funcDefers[i].node->stmt.get());
-                enc.bindLabel(skipLbl);
-            }
-
-            if (func->returnType == ThavaType::FLOAT || func->returnType == ThavaType::DOUBLE) {
-                enc.movsd_rm_rbp(x86::XMM0, retFloatSlot);
-            } else if (func->returnType != ThavaType::VOID) {
-                enc.mov_rm_rbp(x86::RAX, retSaveSlot);
-            }
-        }
+        emitFunctionDefers(defers, func->returnType);
 
         // Copy list/dict/tuple parameters back into the caller's variable, so that
         // addval/removeval/assign inside this function stay visible to the caller.
@@ -9349,8 +9480,9 @@ public:
             enc.mov_mr(x86::R11, 0, x86::R10);
         }
 
+        emitNativeFunctionEpilogue();
+        finishCppFrame(std::move(prologue), defers);
         exitFunctionScope();
-        emitNativeFunctionEpilogue(std::move(prologue));
     }
 
     // ==========================================
@@ -9524,8 +9656,8 @@ public:
         // and the top-level body agree on the same addresses.
         // Globals live in the frame of the program body; a data cell stores that
         // frame pointer so functions and methods can reach them.
-        currentFrameOffset = -32;
-        maxFrameOffset = -32;
+        currentFrameOffset = std::is_same_v<TEmitter, PeEmitter> ? -32 - win64FrameOffset : -32;
+        maxFrameOffset = currentFrameOffset;
         enterFunctionScope();
         globalBaseCell = pe.addDataSlot(8);
         if (globalEnv) {
@@ -9624,9 +9756,7 @@ public:
 
         // 5. Main Entry Point
         enc.bindLabel(mainLabel);
-        enc.push(x86::RBP);
-        enc.mov_rr(x86::RBP, x86::RSP);
-        enc.sub_rsp(2048);
+        auto mainPrologue = emitNativeFunctionPrologue();
 
         // Globals already reserved the first slots of this frame (step 1.5); locals
         // continue after them. The program body resolves globals as its own frame
@@ -9634,7 +9764,9 @@ public:
         lookupFloor = 0;
         currentFrameOffset = programFrameBase;
         enterFunctionScope();
+        beginCppFrame();
         reserveLocalSlots(ast, !g_isLibraryMode);
+        const auto topDefers = setupDefers(ast);
 
         // Publish this frame pointer so functions can reach globals.
         enc.lea_rip_rdata(x86::R10, globalBaseCell);
@@ -9668,10 +9800,10 @@ public:
             }
 
             enc.bindLabel(skipInitLabel);
-            enc.add_rsp(2048);
-            enc.pop(x86::RBP);
+            emitActiveDefers(topDefers);
             enc.mov_ri64(x86::RAX, 1); // return TRUE (success)
-            enc.ret();
+            emitNativeFunctionEpilogue();
+            finishCppFrame(std::move(mainPrologue), topDefers);
             exitFunctionScope();
         } else {
             emittingProgramBody = true;
@@ -9690,33 +9822,6 @@ public:
             enc.mov_rr(x86::RCX, x86::RAX);
             enc.call_iat_func("srand");
 
-            // Setup top-level defers
-            std::vector<DeferNode*> topDefers;
-            for (const auto& node : ast) {
-                if (dynamic_cast<FunctionDeclNode*>(node.get())) continue;
-                if (dynamic_cast<ForwardDeclNode*>(node.get())) continue;
-                if (dynamic_cast<CFuncDeclNode*>(node.get())) continue;
-                if (dynamic_cast<ClassDeclNode*>(node.get())) continue;
-                if (dynamic_cast<StructDeclNode*>(node.get())) continue;
-                if (dynamic_cast<EnumDeclNode*>(node.get())) continue;
-                collectDefers(node.get(), topDefers);
-            }
-
-            struct TopDeferInfo {
-                int32_t flagSlot;
-                DeferNode* node;
-            };
-            std::vector<TopDeferInfo> topDeferInfos;
-            for (auto* dn : topDefers) {
-                currentFrameOffset -= 8;
-                if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-                int32_t fSlot = currentFrameOffset;
-                topDeferInfos.push_back({ fSlot, dn });
-                deferNodeToFlagSlot[dn] = fSlot;
-                enc.xor_r32(x86::R10, x86::R10);
-                enc.mov_mr_rbp(fSlot, x86::R10);
-            }
-
             // Execute all top-level statements
             for (const auto& node : ast) {
                 if (dynamic_cast<FunctionDeclNode*>(node.get())) continue;
@@ -9730,15 +9835,7 @@ public:
         }
 
         {
-            // Execute active top-level defers in REVERSE order (LIFO)
-            for (int i = (int)topDeferInfos.size() - 1; i >= 0; --i) {
-                size_t skipLbl = enc.createLabel();
-                enc.mov_rm_rbp(x86::R10, topDeferInfos[i].flagSlot);
-                enc.cmp_ri(x86::R10, 1);
-                enc.jne(skipLbl);
-                emitStmt(topDeferInfos[i].node->stmt.get());
-                enc.bindLabel(skipLbl);
-            }
+            emitActiveDefers(topDefers);
 
             // Print final success message
             enc.lea_rip_rdata(x86::RDX, offSuccessMsg);
@@ -9748,10 +9845,9 @@ public:
             enc.xor_r32(x86::RCX, x86::RCX);
             enc.call_iat_func("exit");
 
-            // Cleanup
-            enc.add_rsp(2048);
-            enc.pop(x86::RBP);
-            enc.ret();
+            // Cleanup if the process exit call returns.
+            emitNativeFunctionEpilogue();
+            finishCppFrame(std::move(mainPrologue), topDefers);
             exitFunctionScope();
         }
         }
@@ -9759,6 +9855,7 @@ public:
         // Keep callback entry points outside their callers' unwind ranges.
         if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
             for (const auto& thunk : cAttachThunks) emitCAttachThunk(thunk);
+            emitCppExceptionRuntime();
         }
         emitMultypeHelpers();
         if (decimalEntry) {
