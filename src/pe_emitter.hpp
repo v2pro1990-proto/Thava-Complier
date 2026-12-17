@@ -45,7 +45,15 @@ public:
     struct Amd64CppFrame {
         struct State { int32_t parent; uint32_t cleanup = 0; };
         struct StateAtIp { uint32_t offset; int32_t state; };
-        struct TryBlock { int32_t first, last, catchState; uint32_t catcher; };
+        struct TryBlock {
+            int32_t first, last, catchState;
+            uint32_t catcher;
+            uint32_t begin, end, gnuLanding;
+            int32_t record;
+        };
+        // Language-specific data after the MSVC FuncInfo RVA.
+        static constexpr int gnuCleanup = 4, gnuCleanupBegin = 8, gnuCount = 12, gnuFirstTry = 16;
+        static constexpr int gnuTrySize = 16, gnuTryEnd = 4, gnuTryLanding = 8, gnuTryRecord = 12;
         uint32_t handler = 0;
         int32_t unwindHelp = 0;
         std::vector<State> states;
@@ -558,6 +566,17 @@ private:
             if (cppInfo) {
                 appendVal(rdataBytes, textRva + frame.cpp.handler);
                 appendVal(rdataBytes, cppInfo);
+                const auto& cpp = frame.cpp;
+                const auto cleanup = cpp.states.front().cleanup;
+                appendVal<uint32_t>(rdataBytes, cleanup ? textRva + cleanup : 0);
+                appendVal<uint32_t>(rdataBytes, textRva + cpp.ipMap.front().offset);
+                appendVal<uint32_t>(rdataBytes, static_cast<uint32_t>(cpp.tries.size()));
+                for (const auto& scope : cpp.tries) {
+                    appendVal<uint32_t>(rdataBytes, textRva + scope.begin);
+                    appendVal<uint32_t>(rdataBytes, textRva + scope.end);
+                    appendVal<uint32_t>(rdataBytes, textRva + scope.gnuLanding);
+                    appendVal<int32_t>(rdataBytes, scope.record);
+                }
             }
             appendVal(table, textRva + frame.begin);
             appendVal(table, textRva + entry.end);

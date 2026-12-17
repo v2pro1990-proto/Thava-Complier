@@ -14,5 +14,6 @@ EH_API int bridge_relay(UnwindBridgeCallback callback, int mode);
 EH_API int bridge_inner_catch(UnwindBridgeCallback callback, int mode) noexcept;
 EH_API void bridge_mark(int digit) noexcept;
 EH_API int bridge_trace() noexcept;
+EH_API int bridge_uncaught() noexcept;
 EH_API void bridge_reset() noexcept;
 }

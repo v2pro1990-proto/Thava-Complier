@@ -53,21 +53,23 @@ def verify(compiler, metadata, dll, reference):
         build = [compiler, source.name, "--target", "win-x64", "--native", "-o", output.name]
         source.write_text(ATTACH + PROGRAM, encoding="utf-8")
         for level in ("-O0", "-O3"):
-            run([*build, level], work)
-            actual = run([output], work).stdout.splitlines()[:len(expected)]
+            level_output = work / f"flex{level}.exe"
+            run([*build[:-1], level_output, level], work)
+            actual = run([level_output], work).stdout.splitlines()[:len(expected)]
             assert actual == expected, (level, expected, actual)
 
-        for bad, diagnostic in [
+        for index, (bad, diagnostic) in enumerate([
             ("<FlexPacket> p = FlexPacket(-1)", "capacity out of range"),
             ("<FlexRows> r = FlexRows(9223372036854775807)", "capacity out of range"),
             ("<FlexPacket> p = FlexPacket()\ncons.out(p.payload[0])", "index out of bounds"),
             ("<FlexPacket> p\ncons.out(p.payload[0])", "index out of bounds"),
             ("<FlexRows> r = FlexRows(3)\nabi.flex_fill_rows(r, 3)\ncons.out(r.points[3][0].x)", "index out of bounds"),
             ("<FlexRows> r = FlexRows(3)\ncons.out(r.points[0][2].x)", "index out of bounds"),
-        ]:
+        ]):
             source.write_text(ATTACH + bad + "\n", encoding="utf-8")
-            run(build, work)
-            result = run([output], work, check=False)
+            invalid_output = work / f"flex-invalid{index}.exe"
+            run([*build[:-1], invalid_output], work)
+            result = run([invalid_output], work, check=False)
             assert result.returncode != 0 and diagnostic in result.stdout + result.stderr, result
 
         source.write_text(ATTACH + '<FlexPacket> p = FlexPacket("bad")\n', encoding="utf-8")

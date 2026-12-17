@@ -299,20 +299,37 @@ def verify_cpp23(compiler, converter, work):
                        cwd=work, check=True)
 
 
-def verify_msvc_exception_bridge(compiler, converter, work):
+def verify_exception_bridge(compiler, converter, work):
     source = TESTS / "cattach_msvc_eh.cpp"
     metadata = source.with_suffix(".thdmeta")
-    flags = [flag for flag in MSVC if flag not in {"/std:c17", "/MT"}] + ["/std:c++17", "/EHs"]
+    program_text = source.with_suffix(".thv").read_text(encoding="utf-8")
+    msvc = [flag for flag in MSVC if flag not in {"/std:c17", "/MT"}] + ["/std:c++17", "/EHs"]
+    gnu = ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror"]
+    static_gnu = ["-static-libstdc++", "-static-libgcc"]
     success = "[Thava Native] Build and run successful!"
 
-    for runtime in ("MT", "MD"):
+    for runtime in ("MT", "MD", "gnu-shared", "gnu-static", "gnu-hidden"):
         case = work / runtime
         case.mkdir()
         dll = case / "bridge.dll"
         reference = case / "bridge-reference.exe"
-        run([*flags, f"/{runtime}", "/LD", source, f"/Fe:{dll.name}"], case)
-        run([*flags, f"/{runtime}", "/DTHAVA_EH_REFERENCE", source, dll.with_suffix(".lib"),
-             f"/Fe:{reference.name}"], case)
+        mingw = runtime.startswith("gnu")
+        if mingw:
+            archive = case / "libbridge.dll.a"
+            flags = [*gnu, *(static_gnu if runtime != "gnu-shared" else [])]
+            exports = []
+            if runtime == "gnu-static":
+                definition = case / "runtime.def"
+                definition.write_text("EXPORTS\n    __cxa_begin_catch\n    __cxa_end_catch\n", encoding="ascii")
+                exports.append(definition)
+            run([*flags, "-shared", source, *exports, "-Xlinker", "--out-implib", "-Xlinker", archive,
+                 "-o", dll], case)
+            if runtime != "gnu-hidden":
+                run([*flags, "-DTHAVA_EH_REFERENCE", source, archive, "-o", reference], case)
+        else:
+            run([*msvc, f"/{runtime}", "/LD", source, f"/Fe:{dll.name}"], case)
+            run([*msvc, f"/{runtime}", "/DTHAVA_EH_REFERENCE", source, dll.with_suffix(".lib"),
+                 f"/Fe:{reference.name}"], case)
 
         sidecar = case / "bridge.thdmeta"
         if converter:
@@ -321,18 +338,47 @@ def verify_msvc_exception_bridge(compiler, converter, work):
         else:
             shutil.copyfile(metadata, sidecar)
 
-        expected = run([reference], case).stdout.splitlines()
-        program = case / "bridge.thv"
-        shutil.copyfile(source.with_suffix(".thv"), program)
+        if runtime == "gnu-hidden":
+            expected = ["inner 80 15284"]
+            program = """
+@cattach "bridge.thdmeta" as "abi"
+
+<int> func leaf(<int> mode) {
+    defer abi.bridge_mark(5)
+    try {
+        return abi.bridge_origin(mode)
+    } except RuntimeError {
+        return -1
+    }
+}
+
+<int> result = abi.bridge_inner_catch(leaf, 1)
+cons.out("inner", result, abi.bridge_trace())
+"""
+        else:
+            expected = run([reference], case).stdout.splitlines()
+            program = program_text
+            if mingw:
+                program = program.replace("C++ DLL raised an MSVC exception.",
+                                          "C++ DLL raised a MinGW-w64 exception.")
+                # Check the throwing CRT's TLS, including after rethrow.
+                program = program.replace("        mode += 1", """
+        if abi.bridge_uncaught() != 0 {
+            cons.out("unexpected uncaught count", abi.bridge_uncaught())
+        }
+        mode += 1""")
+
+        input_file = case / "bridge.thv"
+        input_file.write_text(program, encoding="utf-8")
         for level in ("-O0", "-O3"):
             executable = case / f"bridge{level}.exe"
-            result = run([compiler, program, "--target", "win-x64", "--native", level, "-o", executable], case)
+            result = run([compiler, input_file, "--target", "win-x64", "--native", level, "-o", executable], case)
             assert "Success! Native PE executable" in result.stdout, result
             result = run([executable], case)
             actual = [line for line in result.stdout.splitlines() if line and line != success]
             assert actual == expected, (runtime, level, expected, actual)
 
-    print("MSVC exceptions, C++ destructors and Thava defer match the C++ reference with /MT and /MD.")
+    print("MSVC and MinGW-w64 SEH catches, C++ destructors and Thava defers match the C++ reference.")
 
 
 def verify_unwind(compiler, converter, work):
@@ -450,7 +496,7 @@ def main():
             verify_cpp23(compiler, converter, work)
             verify_msvc24(compiler, converter, work)
             verify_unwind(compiler, converter, work)
-            verify_msvc_exception_bridge(compiler, converter, work)
+            verify_exception_bridge(compiler, converter, work)
 
         summaries = []
         if converter:

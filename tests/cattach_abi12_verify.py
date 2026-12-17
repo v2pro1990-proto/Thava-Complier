@@ -63,15 +63,17 @@ def verify(compiler, metadata, dll, reference):
         build = [compiler, source.name, "--target", "win-x64", "--native", "-o", output.name]
         source.write_text(ATTACH + PROGRAM, encoding="utf-8")
         for level in ("-O0", "-O3"):
-            run([*build, level], work)
-            actual = run([output], work).stdout.splitlines()[:len(expected)]
+            level_output = work / f"abi12{level}.exe"
+            run([*build[:-1], level_output, level], work)
+            actual = run([level_output], work).stdout.splitlines()[:len(expected)]
             assert actual == expected, (level, expected, actual)
 
-        for expression in ("[2][0][0]", "[0][3][0]", "[0][0][-1]"):
+        for index, expression in enumerate(("[2][0][0]", "[0][3][0]", "[0][0][-1]")):
             source.write_text(ATTACH + "<AbiGrid> g = AbiGrid()\n" +
                               f"cons.out(g.ids{expression})\n", encoding="utf-8")
-            run(build, work)
-            result = run([output], work, check=False)
+            invalid_output = work / f"abi12-invalid{index}.exe"
+            run([*build[:-1], invalid_output], work)
+            result = run([invalid_output], work, check=False)
             assert result.returncode != 0 and "C array index out of bounds" in result.stdout + result.stderr, result
 
         for bad, diagnostic in [

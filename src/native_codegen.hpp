@@ -6693,14 +6693,178 @@ public:
         }
     }
 
+    void emitGnuExceptionHandler(size_t label) {
+        using namespace x86;
+        using Data = PeEmitter::Amd64CppFrame;
+        // Win64 EXCEPTION_RECORD, DISPATCHER_CONTEXT and GCC SEH unwind header.
+        constexpr int flags = 4, parameterCount = 24, parameters = 32;
+        constexpr int pc = 0, imageBase = 8, handlerData = 56, history = 64;
+        constexpr int gccCleanup = 8, gccTargetFrame = 24, gccTargetIp = 32, gccTargetSelector = 40;
+        constexpr int unwindFlags = 0x06, targetUnwind = 0x20;
+        constexpr Reg saved[] = {RBX, RSI, RDI, R12, R13, R14};
+        constexpr int stackBytes = 72, moduleSlot = 48, beginSlot = 56;
+
+        enc.bindLabel(label);
+        PeEmitter::Amd64Prologue prologue{static_cast<uint32_t>(enc.code.size())};
+        for (auto reg : saved) unwindPush(prologue, reg);
+        enc.sub_rsp(stackBytes);
+        prologue.allocation = stackBytes;
+        prologue.allocationEnd = static_cast<uint8_t>(enc.code.size() - prologue.begin);
+        enc.mov_rr(RBX, RCX); // exception record
+        enc.mov_rr(RSI, RDX); // establisher frame
+        enc.mov_rr(R12, R8);  // original CONTEXT
+        enc.mov_rr(RDI, R9);  // dispatcher context
+        enc.mov_rm(R13, RDI, handlerData);
+
+        const auto done = enc.createLabel();
+        const auto search = enc.createLabel();
+        enc.mov_rm32(RAX, RBX, flags);
+        enc.mov_rr(R10, RAX);
+        enc.and_ri(R10, targetUnwind);
+        enc.jne(done); // The catching Thava frame remains active.
+        enc.and_ri(RAX, unwindFlags);
+        enc.je(search);
+
+        enc.mov_rm32(RAX, R13, Data::gnuCleanup);
+        enc.test_rr(RAX, RAX);
+        enc.je(done);
+        enc.mov_rm(R10, RDI, pc);
+        enc.mov_rm(R11, RDI, imageBase);
+        enc.sub_rr(R10, R11);
+        enc.mov_rm32(R8, R13, Data::gnuCleanupBegin);
+        enc.cmp_rr(R10, R8);
+        enc.jl(done);
+        enc.add_rr(RAX, R11);
+        enc.mov_rr(RDX, RSI);
+        enc.call_r(RAX);
+        enc.jmp(done);
+
+        enc.bindLabel(search);
+        enc.mov_rm32(R11, R13, Data::gnuCount);
+        enc.test_rr(R11, R11);
+        enc.je(done);
+        enc.mov_rm32(RAX, RBX, parameterCount);
+        enc.cmp_ri32(RAX, 1); // An initial GCC throw has one argument.
+        enc.jne(done);
+        enc.mov_rm(R14, RBX, parameters);
+        enc.test_rr(R14, R14);
+        enc.je(done);
+        enc.mov_rm(RAX, R14, 0);
+        enc.and_ri(RAX, -2);
+        enc.mov_ri64(R10, 0x474e5543432b2b00ULL); // GNUCC++ primary and dependent exceptions.
+        enc.cmp_rr(RAX, R10);
+        enc.jne(done);
+        enc.mov_rm(RAX, RDI, pc);
+        enc.mov_rm(R10, RDI, imageBase);
+        enc.sub_rr(RAX, R10);
+        enc.add_ri(R13, Data::gnuFirstTry);
+        const auto scan = enc.createLabel();
+        const auto next = enc.createLabel();
+        const auto found = enc.createLabel();
+        enc.bindLabel(scan);
+        enc.mov_rm32(R10, R13, 0);
+        enc.cmp_rr(RAX, R10);
+        enc.jl(next);
+        enc.mov_rm32(R10, R13, Data::gnuTryEnd);
+        enc.cmp_rr(RAX, R10);
+        enc.jl(found);
+        enc.bindLabel(next);
+        enc.add_ri(R13, Data::gnuTrySize);
+        enc.dec_r(R11);
+        enc.jne(scan);
+        enc.jmp(done);
+
+        enc.bindLabel(found);
+        // Catch with the CRT that owns this exception, including its TLS state.
+        // Deleting the payload alone would leave uncaught_exceptions() elevated.
+        pe.addImport("kernel32.dll", "GetModuleHandleExW");
+        pe.addImport("kernel32.dll", "GetProcAddress");
+        pe.addImport("ntdll.dll", "RtlUnwindEx");
+        enc.mov_rm(RDX, R14, gccCleanup);
+        enc.test_rr(RDX, RDX);
+        enc.je(done);
+        enc.mov_ri64(RCX, 6); // FROM_ADDRESS | UNCHANGED_REFCOUNT
+        enc.lea_rm_rsp(R8, moduleSlot);
+        enc.call_iat_func("GetModuleHandleExW");
+        enc.shl_ri(RAX, 32);
+        enc.test_rr(RAX, RAX);
+        enc.je(done);
+        enc.mov_rm(RCX, RSP, moduleSlot);
+        enc.lea_rip_rdata(RDX, pe.addStringLiteralOffset("__cxa_begin_catch"));
+        enc.call_iat_func("GetProcAddress");
+        enc.test_rr(RAX, RAX);
+        enc.je(done);
+        enc.mov_mr_rsp(beginSlot, RAX);
+        enc.mov_rm(RCX, RSP, moduleSlot);
+        enc.lea_rip_rdata(RDX, pe.addStringLiteralOffset("__cxa_end_catch"));
+        enc.call_iat_func("GetProcAddress");
+        enc.test_rr(RAX, RAX);
+        enc.je(done);
+        readCWord(R10, R13, Data::gnuTryRecord, 4, true);
+        enc.add_rr(R10, RSI);
+        enc.mov_mr(R10, 56, RAX);
+        enc.mov_rm(RAX, RSP, beginSlot);
+        enc.mov_mr(R10, 48, RAX);
+
+        // GCC landing pads may resume the unwind. Publish its final target
+        // both in the Windows record and in the originating libgcc packet.
+        enc.mov_rm32(RDX, R13, Data::gnuTryLanding);
+        enc.mov_rm(RAX, RDI, imageBase);
+        enc.add_rr(RDX, RAX);
+        enc.mov_ri64(RAX, 4);
+        enc.mov_mr32(RBX, parameterCount, RAX);
+        enc.mov_mr(RBX, parameters + 8, RSI);
+        enc.mov_mr(RBX, parameters + 16, RDX);
+        enc.xor_r32(RAX, RAX);
+        enc.mov_mr(RBX, parameters + 24, RAX);
+        enc.mov_mr(R14, gccTargetFrame, RSI);
+        enc.mov_mr(R14, gccTargetIp, RDX);
+        enc.mov_mr(R14, gccTargetSelector, RAX);
+        enc.mov_rr(RCX, RSI);
+        enc.mov_rr(R8, RBX);
+        enc.mov_rr(R9, R14);
+        enc.mov_mr_rsp(32, R12);
+        enc.mov_rm(RAX, RDI, history);
+        enc.mov_mr_rsp(40, RAX);
+        enc.call_iat_func("RtlUnwindEx");
+        enc.emit8(0xcc); // RtlUnwindEx transfers control to the landing pad.
+
+        enc.bindLabel(done);
+        enc.mov_ri64(RAX, 1); // ExceptionContinueSearch
+        enc.add_rsp(stackBytes);
+        for (auto it = std::rbegin(saved); it != std::rend(saved); ++it) enc.pop(*it);
+        enc.ret();
+        pe.addAmd64Unwind(std::move(prologue), static_cast<uint32_t>(enc.code.size()));
+    }
+
+    void emitGnuCatch(int32_t record) {
+        using namespace x86;
+        enc.mov_rm_rbp(RSP, record + 40);
+        enc.mov_rm_rbp(R15, record + 16);
+        enc.mov_rr(RCX, RAX); // RtlUnwindEx return value is the GNU exception packet.
+        enc.mov_rm_rbp(RAX, record + 48);
+        enc.call_r(RAX);
+        enc.mov_rm_rbp(RAX, record + 56);
+        enc.call_r(RAX);
+        enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("C++ DLL raised a MinGW-w64 exception."));
+        enc.mov_mr_rbp(record, RAX);
+        enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("RuntimeError"));
+        enc.mov_mr_rbp(record + 8, RAX);
+    }
+
     void emitCppExceptionRuntime() {
         if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
             if (cppUnwindFrames.empty()) return;
             using namespace x86;
             pe.addImport("msvcrt.dll", "__CxxFrameHandler3");
             const auto handler = static_cast<uint32_t>(enc.code.size());
+            const auto gnu = enc.createLabel();
+            enc.mov_rm32(RAX, RCX, 0);
+            enc.cmp_ri32(RAX, 0x20474343); // STATUS_GCC_THROW
+            enc.je(gnu);
             enc.load_iat_func(RAX, "__CxxFrameHandler3");
             enc.jmp_r(RAX);
+            emitGnuExceptionHandler(gnu);
             for (const auto& catcher : cppCatches) {
                 enc.bindLabel(catcher.entry);
                 // RDX is the establisher frame, RBP minus the encoded frame offset.
@@ -9299,8 +9463,8 @@ public:
         }
 
         if (auto tryNode = dynamic_cast<TryExceptNode*>(node)) {
-            // Handler record lives in this frame; R15 links active handlers.
-            currentFrameOffset -= 48;
+            // R15 links active handlers. Foreign catch records also hold GNU CRT entry points.
+            currentFrameOffset -= cppFrameActive ? 64 : 48;
             if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
             int32_t rec = currentFrameOffset;
 
@@ -9326,6 +9490,7 @@ public:
             const auto parentState = cppState;
             const auto firstState = catchesCpp ? appendCppState(parentState) : -1;
             if (catchesCpp) markCppState(firstState);
+            const auto tryBegin = static_cast<uint32_t>(enc.code.size());
 
             enterScope();
             for (const auto& s : tryNode->tryBody) emitStmt(s.get());
@@ -9338,9 +9503,12 @@ public:
                 const auto catcher = enc.createLabel();
                 const auto lastState = static_cast<int32_t>(cppFrame.states.size()) - 1;
                 const auto catchState = appendCppState(parentState);
-                cppFrame.tries.push_back({firstState, lastState, catchState, static_cast<uint32_t>(cppCatches.size())});
+                const auto landing = static_cast<uint32_t>(enc.code.size());
+                cppFrame.tries.push_back({firstState, lastState, catchState, static_cast<uint32_t>(cppCatches.size()),
+                                          tryBegin, landing, landing, win64FrameOffset + rec});
                 cppCatches.push_back({catcher, resumeLbl, rec});
                 markCppState(parentState);
+                emitGnuCatch(rec);
             }
 
             enc.bindLabel(resumeLbl);

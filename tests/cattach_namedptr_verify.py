@@ -41,8 +41,9 @@ def verify(compiler, metadata, dll, reference):
         build = [compiler, source, "--target", "win-x64", "--native", "-o", executable]
         source.write_text(ATTACH + PROGRAM, encoding="utf-8")
         for level in ("-O0", "-O3"):
-            run([*build, level], work)
-            output = run([executable], work).stdout.splitlines()
+            level_output = work / f"case{level}.exe"
+            run([*build[:-1], level_output, level], work)
+            output = run([level_output], work).stdout.splitlines()
             assert output[:len(expected)] == expected, (level, expected, output)
 
         for expression, diagnostic in [

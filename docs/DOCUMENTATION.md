@@ -1354,10 +1354,17 @@ A defer registered in the frame that catches the exception stays pending
 until that frame exits. MSVC then destroys the caught exception object
 before Thava enters the handler body. This path uses no `--cpp-guard`.
 
-The direct translation applies to MSVC C++ exceptions. Windows hardware
-exceptions are outside it. MinGW-w64 DLLs can still use `--cpp-guard`
-to translate C++ exceptions inside Thava. The Win64 unwind records are
-independent of the `.thdmeta` version.
+MinGW-w64 x64 DLLs using GCC's SEH exception runtime also translate
+directly to `RuntimeError`, with the same destructor and defer behavior.
+Thava uses `__cxa_begin_catch` and `__cxa_end_catch` from the module that
+owns the exception. These entries are provided by shared libstdc++.
+A DLL with a statically linked C++ runtime can export those two entries
+from a module-definition file. If they are private, the exception continues
+searching for a handler, and the DLL can use `--cpp-guard` to translate it
+for Thava.
+
+Windows hardware exceptions are outside this translation. The Win64
+unwind records are independent of the `.thdmeta` version.
 
 #### Windows x64 ABI verification
 

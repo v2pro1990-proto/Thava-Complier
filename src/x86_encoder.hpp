@@ -248,7 +248,7 @@ public:
         }
     }
 
-    // mov dst, [base + disp] (general register base, no SIB if base != RSP/R12)
+    // mov dst, [base + disp] (general register base)
     void mov_rm(Reg dst, Reg base, int32_t disp) {
         if (base == RBP || base == R13) {
             emit8(makeRex(true, dst >= 8, false, base >= 8));
@@ -267,11 +267,14 @@ public:
         emit8(0x8B);
         if (disp == 0 && (base & 7) != 5) {
             emit8(makeModRm(0, dst & 7, base & 7));
+            if ((base & 7) == 4) emit8(0x24); // no index, RSP/R12 base
         } else if (disp >= -128 && disp <= 127) {
             emit8(makeModRm(1, dst & 7, base & 7));
+            if ((base & 7) == 4) emit8(0x24); // no index, RSP/R12 base
             emit8((uint8_t)(int8_t)disp);
         } else {
             emit8(makeModRm(2, dst & 7, base & 7));
+            if ((base & 7) == 4) emit8(0x24); // no index, RSP/R12 base
             emit32(disp);
         }
     }

@@ -69,16 +69,17 @@ def verify(compiler, metadata, dll, reference):
         shutil.copyfile(metadata, work / "cpp.thdmeta")
         shutil.copyfile(dll, work / dll.name)
         source = work / "cpp.thv"
-        output = work / "cpp.exe"
-        command = [compiler, source, "--target", "win-x64", "--native", "-o", output]
+        command = [compiler, source, "--target", "win-x64", "--native"]
         source.write_text(ATTACH + PROGRAM, encoding="utf-8")
         for level in ("-O0", "-O3"):
-            run([*command, level], work)
+            output = work / f"cpp{level}.exe"
+            run([*command, level, "-o", output], work)
             actual = run([output], work).stdout.splitlines()
             assert actual[:len(expected)] == expected, (level, expected, actual)
-        for expression in ("demo.add(none, 1)", "demo.score(none, 1)"):
+        for index, expression in enumerate(("demo.add(none, 1)", "demo.score(none, 1)")):
             source.write_text(ATTACH + expression + "\n", encoding="utf-8")
-            run(command, work)
+            output = work / f"cpp-invalid{index}.exe"
+            run([*command, "-o", output], work)
             failure = run([output], work, check=False)
             assert failure.returncode == 1 and "null object" in failure.stdout + failure.stderr, failure
 

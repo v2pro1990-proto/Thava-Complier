@@ -105,5 +105,6 @@ int bridge_inner_catch(UnwindBridgeCallback callback, int mode) noexcept {
 
 void bridge_mark(int digit) noexcept { trace = trace * 10 + digit; }
 int bridge_trace() noexcept { return trace; }
+int bridge_uncaught() noexcept { return std::uncaught_exceptions(); }
 void bridge_reset() noexcept { trace = 0; }
 #endif

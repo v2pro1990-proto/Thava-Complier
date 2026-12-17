@@ -73,8 +73,9 @@ def verify(compiler, metadata, dll, reference):
         command = [compiler, source, "--target", "win-x64", "--native", "-o", output]
         source.write_text(ATTACH + PROGRAM, encoding="utf-8")
         for level in ("-O0", "-O3"):
-            run([*command, level], work)
-            actual = run([output], work).stdout.splitlines()
+            level_output = work / f"callback{level}.exe"
+            run([*command[:-1], level_output, level], work)
+            actual = run([level_output], work).stdout.splitlines()
             assert actual[:len(expected)] == expected, (level, expected, actual)
         for expression, diagnostic in [
             ("abi.cb16_get_factory().call(22, 2)", "Expected C function pointer <LeafFn>"),
