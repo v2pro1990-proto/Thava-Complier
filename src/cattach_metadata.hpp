@@ -313,7 +313,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool dataMembers = line == "thava-c-abi 22";
+    const bool combinedCpp = line == "thava-c-abi 23";
+    const bool dataMembers = combinedCpp || line == "thava-c-abi 22";
     const bool gnuObjects = dataMembers || line == "thava-c-abi 21";
     const bool cppInterop = gnuObjects || line == "thava-c-abi 20";
     const bool cppObjects = cppInterop || line == "thava-c-abi 19";
@@ -334,7 +335,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 22.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 23.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -588,7 +589,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             }
             if (signature.params.size() == cAttachMaxCallArgs)
                 error("at most " + std::to_string(cAttachMaxCallArgs) + " parameters are supported.");
-            if (cppObjects && cpp && (!mingw || gnuObjects) && !vectorcall && param.rfind("obj:", 0) == 0) {
+            if (cppObjects && cpp && (!mingw || gnuObjects) && (!vectorcall || combinedCpp) &&
+                param.rfind("obj:", 0) == 0) {
                 std::int32_t alignment = 0;
                 if (!cAttachParseInt(std::string_view(param).substr(4), alignment) || alignment <= 0 ||
                     (alignment & (alignment - 1)))
@@ -610,10 +612,13 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             (signature.params.size() < 2 || !signature.params[1].isPointerHandle() ||
              signature.variadic || signature.cppStructorFlag >= 0 || hasThis))
             error("invalid C++ member pointer parameters.");
-        if (signature.gnuMemberResult &&
-            (signature.result.type != ThavaType::VOID || signature.params.size() < 2 ||
-             !signature.params[1].cppObjectAlignment || signature.cppMember != CAttachMemberPointer::None))
-            error("invalid MinGW C++ return storage parameters.");
+        if (signature.gnuMemberResult) {
+            const bool memberPointer = signature.cppMember != CAttachMemberPointer::None;
+            const size_t resultIndex = memberPointer ? 2 : 1;
+            if (signature.result.type != ThavaType::VOID || signature.params.size() <= resultIndex ||
+                !signature.params[resultIndex].cppObjectAlignment || (memberPointer && !combinedCpp))
+                error("invalid MinGW C++ return storage parameters.");
+        }
         if (signature.cppStructorFlag >= 0 &&
             (signature.result.type != ThavaType::VOID || signature.variadic ||
              (signature.cppStructorFlag == 0 && signature.params.size() != 1)))

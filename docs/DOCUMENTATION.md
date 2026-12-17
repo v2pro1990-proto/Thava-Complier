@@ -1298,6 +1298,28 @@ a signed offset of -1 for a null member pointer. MSVC representations with
 virtual-base adjustment fields require additional layout support. Thava checks the object pointer, the address of
 the member pointer and the encoded C++ null value before accessing the field.
 
+#### Combined C++ signatures on Windows x64
+
+Metadata version 23 adds support for these combinations:
+
+- Select an instance method with `--cpp-member ALIAS=MODEL` and
+  `--cpp-value ALIAS` to call through a member function pointer and receive
+  an indirect object result on MSVC or MinGW-w64. In Thava the call is
+  `alias(object, member_pointer_address, result_storage, args...)`.
+  The backend places the result buffer after the adjusted receiver for
+  MSVC and before it for MinGW.
+- On MSVC, `--cpp-value ALIAS` also supports the indirect object parameters
+  and results of a selected `__vectorcall` export. A free or static
+  function takes result storage first. A method takes it after the object
+  pointer. SIMD and homogeneous vector aggregate parameters keep their
+  `__vectorcall` register mapping.
+
+Construct argument temporaries in aligned storage. MSVC destroys the
+parameter temporary inside the DLL, and MinGW requires the caller to destroy
+it after return. The caller invokes the destructor of the returned object
+when finished with the result. Member pointers that themselves use
+`__vectorcall` are outside these combinations.
+
 #### Windows x64 ABI verification
 
 Run the fixture matrix in an x64 Visual Studio developer shell with Python and

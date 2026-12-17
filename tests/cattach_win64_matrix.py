@@ -15,6 +15,7 @@ from cattach_cpp_verify import cpp_converter_args
 from cattach_cpp19_verify import cpp19_converter_args
 from cattach_cpp20_verify import converter_args as cpp20_converter_args
 from cattach_cpp22_verify import converter_args as cpp22_converter_args
+from cattach_cpp23_verify import converter_args as cpp23_converter_args
 
 
 TESTS = Path(__file__).resolve().parent
@@ -242,6 +243,37 @@ def verify_cpp22(compiler, converter, work):
                        cwd=work, check=True)
 
 
+def verify_cpp23(compiler, converter, work):
+    source = TESTS / "cattach_cpp23_fixture.cpp"
+    tracked = TESTS / "cattach_cpp19_fixture.cpp"
+    gnu = ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+           "-static-libstdc++", "-static-libgcc"]
+    msvc = [flag for flag in MSVC if flag != "/std:c17"] + ["/std:c++17", "/EHsc"]
+    for mode in ("msvc", "mingw"):
+        basename = f"cpp23_{mode}"
+        dll = work / f"{basename}.dll"
+        reference = work / f"{basename}-reference.exe"
+        metadata = TESTS / f"cattach_{basename}.thdmeta"
+        if mode == "mingw":
+            import_lib = work / f"lib{basename}.dll.a"
+            run([*gnu, "-shared", source, tracked, "-Xlinker", "--out-implib", "-Xlinker",
+                 import_lib, "-o", dll], work)
+            run([*gnu, "-DTHAVA_CPP23_REFERENCE", source, import_lib, "-o", reference], work)
+        else:
+            run([*msvc, "/LD", source, tracked, f"/Fe:{dll.name}"], work)
+            run([*msvc, "/DTHAVA_CPP23_REFERENCE", source, f"{basename}.lib", f"/Fe:{reference.name}"], work)
+        if converter:
+            generated = work / metadata.name
+            flags = mingw_header_flags(work) if mode == "mingw" else ["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]
+            run([converter, "win-x64", source.with_suffix(".hpp"), dll, generated,
+                 *cpp23_converter_args(metadata, mode == "mingw"), "--", *flags], work)
+            if generated.read_text(encoding="utf-8") != metadata.read_text(encoding="utf-8"):
+                raise RuntimeError(f"{basename} metadata differs from the checked-in sidecar.")
+            metadata = generated
+        subprocess.run([sys.executable, TESTS / "cattach_cpp23_verify.py", compiler, metadata, dll, reference, mode],
+                       cwd=work, check=True)
+
+
 def audit_dll(compiler, converter, name, header, dll, includes, link_lib, signatures, work, report):
     local_dll = work / dll.name
     if name == "sdl3":
@@ -323,6 +355,7 @@ def main():
             verify_cpp20(compiler, converter, work)
             verify_cpp21(compiler, converter, work)
             verify_cpp22(compiler, converter, work)
+            verify_cpp23(compiler, converter, work)
 
         summaries = []
         if converter:

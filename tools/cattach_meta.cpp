@@ -400,6 +400,7 @@ struct ParseResult {
     bool cppObjects = false;
     bool mingw = false;
     bool gnuObjects = false;
+    bool combinedCpp = false;
     std::set<std::string> cppGuards;
     struct DataMemberAlias {
         std::string declaration;
@@ -609,10 +610,8 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         const auto resultType = clang_getCursorResultType(cursor);
         bool objectStorage = false;
         const auto encode = [&](CXType value, bool result) {
-            if (vectorcall) {
+            if (vectorcall)
                 if (auto simd = vectorcallType(value, result, layouts); !simd.empty()) return simd;
-                if (clang_getCanonicalType(value).kind == CXType_Record) return std::string{};
-            }
             if (explicitValues && clang_getCanonicalType(value).kind == CXType_Record && !clang_isPODType(value)) {
                 const auto bytes = clang_Type_getSizeOf(value);
                 const auto alignment = clang_Type_getAlignOf(value);
@@ -634,14 +633,12 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
                 }
                 return std::string("obj:") + std::to_string(alignment);
             }
+            if (vectorcall && clang_getCanonicalType(value).kind == CXType_Record) return std::string{};
             return cppValueType(value, result, layouts, output);
         };
-        if (explicitValues && vectorcall) return reject("--cpp-value requires the default convention");
         const auto result = constructor || destructor ? "void" : encode(resultType, true);
         if (result.empty()) return reject("unsupported C++ result " + text(clang_getTypeSpelling(resultType)));
         const bool objectResult = result.rfind("obj:", 0) == 0;
-        if (memberPointer != output.cppMembers.end() && objectResult)
-            return reject("member pointer dispatch requires a scalar or trivial-record result");
         const auto tag = selected.virtualSlot >= 0 ? "virtual " : member ? "method " : "fn ";
         auto record = std::string(output.mingw ? "gnucpp" : vectorcall ? "cppvc" : "cpp") + tag + name + " " + selected.symbol;
         if (selected.virtualSlot >= 0) record += " " + std::to_string(selected.virtualSlot);
@@ -666,6 +663,8 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         if (count + member + extra > cAttachMaxCallArgs) return reject("too many C++ ABI parameters");
         if (explicitValues && !objectStorage) return reject("--cpp-value found no supported nontrivial by-value object");
         if (variadic) record += " ...";
+        output.combinedCpp |= (vectorcall && objectStorage) ||
+            (memberPointer != output.cppMembers.end() && objectResult);
         output.gnuObjects |= output.mingw && (objectStorage || adjustment.vtable ||
             memberPointer != output.cppMembers.end());
         output.cppObjects |= completeConstructor || virtualDestructor || objectStorage ||
@@ -1369,7 +1368,7 @@ void generate(int argc, char** argv) {
         return cAttachImportOrdinal(entry.symbol) || entry.record.rfind("cppvc", 0) == 0 ||
             (entry.cpp && entry.record.size() >= 4 && entry.record.compare(entry.record.size() - 4, 4, " ...") == 0);
     });
-    const int version = !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

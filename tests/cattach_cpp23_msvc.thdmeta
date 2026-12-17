@@ -1,0 +1,29 @@
+thava-c-abi 23
+target win-x64
+library cpp23_msvc.dll
+record __m128 16 16 x f32 0 y f32 4 z f32 8 w f32 12
+record ComboPair 32 16 first record:__m128 0 second record:__m128 16
+cppvcmethod blend ?blend@Owner@combo@@QEBQ?AVTracked@lab@@V34@UComboPair@2@NH@Z void ptr obj:4 obj:4 hva:ComboPair f64 i32
+cppmethod close_owner ??1Owner@combo@@UEAA@XZ void ptr
+cppmethod close_track ??1Tracked@lab@@QEAA@XZ void ptr
+cppmethod copy_track ??0Tracked@lab@@QEAA@AEBV01@@Z void ptr ptr
+cppfn counts ?counts@lab@@YAHXZ i32
+cppvcfn free_value ?free_value@combo@@YQ?AVTracked@lab@@T__m128@@V23@NH@Z void obj:4 vec:__m128 obj:4 f64 i32
+cppmethod invoke ?calculate@Right@combo@@UEBA?AVTracked@lab@@V34@H@Z void pmf:multiple ptr ptr obj:4 obj:4 i32
+cppfn member_pointer ?member_pointer@combo@@YAAEBQ8Owner@1@EBA?AVTracked@lab@@V34@H@_EXZ ptr
+cppfn null_pointer ?null_pointer@combo@@YAAEBQ8Owner@1@EBA?AVTracked@lab@@V34@H@_EXZ ptr
+cppmethod open_owner ??0Owner@combo@@QEAA@H@Z void ptr i32
+cppmethod open_track ??0Tracked@lab@@QEAA@H@Z void ptr i32
+cppmethod track_get ?get@Tracked@lab@@QEBAHXZ i32 ptr
+const blend_result_align 4
+const blend_result_size 4
+const copy_track_align 4
+const copy_track_size 4
+const free_value_result_align 4
+const free_value_result_size 4
+const invoke_result_align 4
+const invoke_result_size 4
+const open_owner_align 8
+const open_owner_size 40
+const open_track_align 4
+const open_track_size 4
