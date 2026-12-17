@@ -402,6 +402,7 @@ struct ParseResult {
     bool gnuObjects = false;
     bool combinedCpp = false;
     bool msvcExtras = false;
+    bool gnuExtras = false;
     std::set<std::string> cppGuards;
     struct DataMemberAlias {
         std::string declaration;
@@ -568,7 +569,7 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         if (thisAdjustment != output.cppThis.end() && (!member || constructor))
             return reject("--cpp-this requires an instance method or destructor");
         if (memberPointer != output.cppMembers.end() &&
-            (!method || !member || (output.mingw && (vectorcall || variadic)) ||
+            (!method || !member ||
              selected.virtualSlot != -1 || thisAdjustment != output.cppThis.end()))
             return reject("--cpp-member requires an instance method and no separate receiver adjustment");
         if (selected.virtualSlot != -1 && ((!method && !destructor) || !clang_CXXMethod_isVirtual(cursor)))
@@ -628,7 +629,7 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
                             !clang_CXXMethod_isDefaulted(child) ? CXChildVisit_Break : CXChildVisit_Continue;
                     }, nullptr);
                     if (!destructor) {
-                        const bool indirect = !output.mingw && clang_visitChildren(definition,
+                        const bool indirect = clang_visitChildren(definition,
                             [](CXCursor child, CXCursor, CXClientData) {
                                 return clang_getCursorKind(child) == CXCursor_Constructor &&
                                     (clang_CXXConstructor_isCopyConstructor(child) ||
@@ -637,7 +638,8 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
                                     CXChildVisit_Break : CXChildVisit_Continue;
                             }, nullptr);
                         if (!indirect) return std::string{};
-                        output.msvcExtras = true;
+                        if (output.mingw) output.gnuExtras = true;
+                        else output.msvcExtras = true;
                     }
                 }
                 objectStorage = true;
@@ -677,7 +679,10 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         if (count + member + extra > cAttachMaxCallArgs) return reject("too many C++ ABI parameters");
         if (explicitValues && !objectStorage) return reject("--cpp-value found no supported nontrivial by-value object");
         if (variadic) record += " ...";
-        output.msvcExtras |= memberPointer != output.cppMembers.end() && (vectorcall || variadic);
+        if (memberPointer != output.cppMembers.end() && (vectorcall || variadic)) {
+            if (output.mingw) output.gnuExtras = true;
+            else output.msvcExtras = true;
+        }
         output.combinedCpp |= (vectorcall && objectStorage) ||
             (memberPointer != output.cppMembers.end() && objectResult);
         output.gnuObjects |= output.mingw && (objectStorage || adjustment.vtable ||
@@ -710,7 +715,7 @@ CXChildVisitResult visitDataMemberAlias(CXCursor cursor, ParseResult& output) {
         if (type.kind != CXType_MemberPointer) return reject("expected a C++ data member pointer alias");
         const auto field = clang_getCanonicalType(clang_getPointeeType(type));
         auto encoding = abiType(field, true);
-        if (!output.mingw && encoding.empty()) {
+        if (encoding.empty()) {
             encoding = abiRecord(field, entry.layouts, false, &output.pointerTypes);
             if (field.kind == CXType_ConstantArray) {
                 const auto element = clang_getCanonicalType(clang_getArrayElementType(field));
@@ -720,7 +725,10 @@ CXChildVisitResult visitDataMemberAlias(CXCursor cursor, ParseResult& output) {
                     entry.readOnly = clang_isConstQualifiedType(element);
                 }
             }
-            if (!encoding.empty()) output.msvcExtras = true;
+            if (!encoding.empty()) {
+                if (output.mingw) output.gnuExtras = true;
+                else output.msvcExtras = true;
+            }
         }
         if (encoding.empty() || encoding == "void")
             return reject("unsupported C++ data member type");
@@ -1423,7 +1431,7 @@ void generate(int argc, char** argv) {
         return cAttachImportOrdinal(entry.symbol) || entry.record.rfind("cppvc", 0) == 0 ||
             (entry.cpp && entry.record.size() >= 4 && entry.record.compare(entry.record.size() - 4, 4, " ...") == 0);
     });
-    const int version = result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

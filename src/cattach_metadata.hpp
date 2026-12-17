@@ -314,7 +314,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool msvcExtras = line == "thava-c-abi 24";
+    const bool gnuExtras = line == "thava-c-abi 25";
+    const bool msvcExtras = gnuExtras || line == "thava-c-abi 24";
     const bool combinedCpp = msvcExtras || line == "thava-c-abi 23";
     const bool dataMembers = combinedCpp || line == "thava-c-abi 22";
     const bool gnuObjects = dataMembers || line == "thava-c-abi 21";
@@ -337,7 +338,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 24.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 25.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -502,7 +503,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             }
             if (msvcExtras && mode == "ms-general") model = CAttachDataMember::MicrosoftGeneral;
             if (model == CAttachDataMember::None) error("invalid C++ data member representation.");
-            const bool aggregates = msvcExtras && model != CAttachDataMember::Itanium;
+            const bool aggregates = gnuExtras || (msvcExtras && model != CAttachDataMember::Itanium);
             const CAttachType handle{ThavaType::INT, 64};
             int arrayBytes = 0;
             CAttachType field;
@@ -638,7 +639,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             error("invalid C++ receiver signature.");
         if (signature.cppMember != CAttachMemberPointer::None &&
             (signature.params.size() < 2 || !signature.params[1].isPointerHandle() ||
-             (signature.variadic && (!msvcExtras || mingw)) || signature.cppStructorFlag >= 0 || hasThis))
+             (signature.variadic && (!msvcExtras || (mingw && !gnuExtras))) || signature.cppStructorFlag >= 0 || hasThis))
             error("invalid C++ member pointer parameters.");
         if (signature.gnuMemberResult) {
             const bool memberPointer = signature.cppMember != CAttachMemberPointer::None;

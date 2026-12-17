@@ -1,0 +1,40 @@
+thava-c-abi 25
+target win-x64
+library mingw25_fixture.dll
+fntype LeafFn fnptr:i64,i64
+fntype FactoryFn fnptr:fnref:LeafFn,fnref:LeafFn,i64
+record Pair 16 8 a i64 0 b i64 8
+fntype PairFn fnptr:record:Pair,record:Pair,i32
+record Tiny 4 4 n i32 0
+fntype TinyFn fnptr:record:Tiny,record:Tiny
+fntype VariadicFn fnvar:f64,i32
+gnucppfn consume_small _ZN5gnu2513consume_smallENS_5SmallE i32 obj:4
+gnucppmethod copy_small _ZN5gnu255SmallC1ERKS0_ void ptr ptr
+fn g25_array_input g25_array_input ptr
+fn g25_array_sum g25_array_sum i32 ptr
+fn g25_copies g25_copies i32
+fn g25_factory g25_factory fnref:FactoryFn
+fn g25_fixed g25_fixed ptr
+fn g25_invoke g25_invoke i64 cbref:FactoryFn cbref:LeafFn i64
+fn g25_leaf g25_leaf fnref:LeafFn
+fn g25_member g25_member ptr
+fn g25_owner g25_owner ptr
+fn g25_pair g25_pair record:Pair cbref:PairFn record:Pair i32
+fn g25_point g25_point ptr i32
+fn g25_slots g25_slots ptr
+fn g25_small_value g25_small_value i32 ptr
+fn g25_tiny g25_tiny record:Tiny cbref:TinyFn record:Tiny
+fn g25_variadic g25_variadic fnref:VariadicFn
+fn g25_worker g25_worker i64 cbref:LeafFn i64
+gnucppmethod invoke _ZNK5gnu255Owner3mixEiz i32 pmf:itanium ptr ptr i32 ...
+gnucppfn make_small _ZN5gnu2510make_smallEi void obj:4 i32
+gnucppmethod move_small _ZN5gnu255SmallC1EOS0_ void ptr ptr
+cppdata fixed itanium arraybytes:12 ro
+cppdata point itanium record:Pair rw
+cppdata slots itanium arraybytes:12 rw
+const copy_small_align 4
+const copy_small_size 4
+const make_small_result_align 4
+const make_small_result_size 4
+const move_small_align 4
+const move_small_size 4

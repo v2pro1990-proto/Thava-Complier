@@ -16,6 +16,7 @@ from cattach_cpp19_verify import cpp19_converter_args
 from cattach_cpp20_verify import converter_args as cpp20_converter_args
 from cattach_cpp22_verify import converter_args as cpp22_converter_args
 from cattach_cpp23_verify import converter_args as cpp23_converter_args
+from cattach_mingw25_verify import converter_args as mingw25_converter_args, verify as verify_mingw25_calls
 from cattach_msvc24_verify import converter_args as msvc24_converter_args, verify as verify_msvc24_calls
 
 
@@ -299,6 +300,26 @@ def verify_cpp23(compiler, converter, work):
                        cwd=work, check=True)
 
 
+def verify_mingw25(compiler, converter, work):
+    source = TESTS / "cattach_mingw25_fixture.cpp"
+    dll = work / "mingw25_fixture.dll"
+    reference = work / "mingw25-reference.exe"
+    archive = work / "libmingw25.dll.a"
+    metadata = source.with_suffix(".thdmeta")
+    flags = ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+             "-static-libstdc++", "-static-libgcc"]
+    run([*flags, "-shared", source, "-Xlinker", "--out-implib", "-Xlinker", archive, "-o", dll], work)
+    run([*flags, "-DTHAVA_MINGW25_REFERENCE", source, archive, "-o", reference], work)
+    if converter:
+        generated = work / metadata.name
+        run([converter, "win-x64", source.with_suffix(".hpp"), dll, generated,
+             *mingw25_converter_args(metadata)], work)
+        if generated.read_text(encoding="utf-8") != metadata.read_text(encoding="utf-8"):
+            raise RuntimeError("MinGW-w64 v25 metadata differs from the checked-in sidecar.")
+        metadata = generated
+    verify_mingw25_calls(compiler, metadata, dll, reference)
+
+
 def verify_exception_bridge(compiler, converter, work):
     source = TESTS / "cattach_msvc_eh.cpp"
     metadata = source.with_suffix(".thdmeta")
@@ -495,6 +516,7 @@ def main():
             verify_cpp22(compiler, converter, work)
             verify_cpp23(compiler, converter, work)
             verify_msvc24(compiler, converter, work)
+            verify_mingw25(compiler, converter, work)
             verify_unwind(compiler, converter, work)
             verify_exception_bridge(compiler, converter, work)
 

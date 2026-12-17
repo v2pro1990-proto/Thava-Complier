@@ -1305,6 +1305,9 @@ fields and fixed-size scalar array fields within the metadata size limits.
 Record getters return a copy. Array getters return a borrowed address that
 is valid while the field storage is alive. An array setter copies the full
 field size from a readable source address. A const field has only a getter.
+Version 25 adds these record and array accessors for the MinGW-w64 GNU
+data-member pointer representation, including a pointer adjusted to a
+secondary base.
 
 #### Combined C++ signatures on Windows x64
 
@@ -1334,6 +1337,14 @@ Construct argument temporaries in aligned storage. For nontrivial
 destructors, the MSVC callee destroys the parameter temporary and MinGW
 requires the caller to destroy it after return. The caller destroys any
 returned object that requires destruction.
+
+Version 25 supports variadic GNU member function pointers with at least
+one declared parameter before `...`. Use `--cpp-member ALIAS=itanium`.
+The call keeps the GNU receiver adjustment and applies default promotions
+to the extra arguments. Version 25 also accepts indirect small GNU values
+with a user-provided copy or move constructor and a trivial destructor
+when selected with `--cpp-value ALIAS`. The caller supplies the object
+storage, as it does for other GNU indirect values.
 
 #### C++ exceptions crossing Native Win64 frames
 
