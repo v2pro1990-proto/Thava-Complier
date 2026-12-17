@@ -27,6 +27,8 @@ struct CAttachType {
     }
 };
 
+enum class CAttachDataMember { None, Itanium, Microsoft };
+
 struct CAttachFunction {
     std::string dll;
     std::string symbol;
@@ -43,6 +45,7 @@ struct CAttachFunction {
     CAttachMemberPointer cppMember = CAttachMemberPointer::None;
     int cppMemberVbptr = 0;
     int cppStructorFlag = -1;
+    CAttachDataMember cppData = CAttachDataMember::None;
 
     bool acceptsArgumentCount(size_t count) const {
         return count <= cAttachMaxCallArgs && (variadic ? count >= params.size() : count == params.size());
@@ -310,7 +313,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool gnuObjects = line == "thava-c-abi 21";
+    const bool dataMembers = line == "thava-c-abi 22";
+    const bool gnuObjects = dataMembers || line == "thava-c-abi 21";
     const bool cppInterop = gnuObjects || line == "thava-c-abi 20";
     const bool cppObjects = cppInterop || line == "thava-c-abi 19";
     const bool specialCpp = cppObjects || line == "thava-c-abi 18";
@@ -330,7 +334,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 21.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 22.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -472,6 +476,30 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             if (cAttachImportExists(key)) error("duplicate C import " + name + ".");
             if (keyword == "color") addCAttachColorRecord(input.span);
             (keyword == "color" ? g_cMetadataColors : g_cMetadataConstants).emplace(key, std::to_string(number));
+            ++count;
+            continue;
+        }
+        if (keyword == "cppdata" && dataMembers) {
+            std::string mode, access, extra;
+            if (!(record >> name >> mode >> result >> access) || !cAttachIdentifier(name) ||
+                (access != "ro" && access != "rw") || (record >> extra))
+                error("invalid C++ data member record.");
+            const auto model = mode == "itanium" ? CAttachDataMember::Itanium :
+                mode == "ms-offset" ? CAttachDataMember::Microsoft : CAttachDataMember::None;
+            if (model == CAttachDataMember::None) error("invalid C++ data member representation.");
+            const auto field = parseCAttachType(result, true, input.span, false);
+            if (field.type == ThavaType::VOID) error("invalid C++ data member type.");
+            const CAttachType handle{ThavaType::INT, 64};
+            const auto add = [&](const std::string& suffix, CAttachType returned,
+                                 std::vector<CAttachType> parameters) {
+                const auto key = cAttachImportKey(input.path, name + suffix);
+                if (cAttachImportExists(key)) error("duplicate C++ data member accessor " + name + suffix + ".");
+                CAttachFunction accessor{dll, {}, returned, std::move(parameters)};
+                accessor.cppData = model;
+                g_cMetadataFunctions.emplace(key, std::move(accessor));
+            };
+            add("_get", field, {handle, handle});
+            if (access == "rw") add("_set", {ThavaType::VOID}, {handle, handle, field});
             ++count;
             continue;
         }

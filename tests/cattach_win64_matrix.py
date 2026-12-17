@@ -14,6 +14,7 @@ from cattach_verify import run
 from cattach_cpp_verify import cpp_converter_args
 from cattach_cpp19_verify import cpp19_converter_args
 from cattach_cpp20_verify import converter_args as cpp20_converter_args
+from cattach_cpp22_verify import converter_args as cpp22_converter_args
 
 
 TESTS = Path(__file__).resolve().parent
@@ -205,6 +206,42 @@ def verify_cpp21(compiler, converter, work):
                     dll, reference, "--mingw"], cwd=work, check=True)
 
 
+def verify_cpp22(compiler, converter, work):
+    source = TESTS / "cattach_cpp22_fixture.cpp"
+    gnu = ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+           "-static-libstdc++", "-static-libgcc"]
+    msvc = [flag for flag in MSVC if flag != "/std:c17"] + ["/std:c++17", "/EHsc"]
+
+    for mode in ("msvc", "mingw"):
+        basename = f"cpp22_{mode}"
+        dll = work / f"{basename}.dll"
+        reference = work / f"{basename}-reference.exe"
+        metadata = TESTS / f"cattach_{basename}.thdmeta"
+        if mode == "mingw":
+            import_lib = work / f"lib{basename}.dll.a"
+            run([*gnu, "-shared", source, "-Xlinker", "--out-implib", "-Xlinker", import_lib,
+                 "-o", dll], work)
+            run([*gnu, "-DTHAVA_CPP22_REFERENCE", source, import_lib, "-o", reference], work)
+        else:
+            run([*msvc, "/LD", source, f"/Fe:{dll.name}"], work)
+            run([*msvc, "/DTHAVA_CPP22_REFERENCE", source, f"{basename}.lib", f"/Fe:{reference.name}"], work)
+
+        if converter:
+            generated = work / metadata.name
+            options = ["--mingw"] if mode == "mingw" else []
+            command = [converter, "win-x64", source.with_suffix(".hpp"), dll]
+            run([*command, generated, *options, *cpp22_converter_args()], work)
+            if generated.read_text(encoding="utf-8") != metadata.read_text(encoding="utf-8"):
+                raise RuntimeError(f"{basename} metadata differs from the checked-in sidecar.")
+            invalid = run([*command, work / f"{basename}-invalid.thdmeta", *options,
+                           "--cpp-data", "method=field_test::Method"], work, check=False)
+            if invalid.returncode == 0 or "expected a scalar C++ data member pointer" not in invalid.stderr:
+                raise RuntimeError(f"Member-function pointer accepted as data: {invalid}")
+            metadata = generated
+        subprocess.run([sys.executable, TESTS / "cattach_cpp22_verify.py", compiler, metadata, dll, reference],
+                       cwd=work, check=True)
+
+
 def audit_dll(compiler, converter, name, header, dll, includes, link_lib, signatures, work, report):
     local_dll = work / dll.name
     if name == "sdl3":
@@ -285,6 +322,7 @@ def main():
             verify_fixtures(compiler, converter, args.require_avx, work)
             verify_cpp20(compiler, converter, work)
             verify_cpp21(compiler, converter, work)
+            verify_cpp22(compiler, converter, work)
 
         summaries = []
         if converter:

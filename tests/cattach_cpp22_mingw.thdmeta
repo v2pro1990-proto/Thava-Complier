@@ -1,0 +1,19 @@
+thava-c-abi 22
+target win-x64
+library cpp22_mingw.dll
+fn cpp22_both cpp22_both ptr
+fn cpp22_left cpp22_left ptr
+fn cpp22_limit cpp22_limit ptr
+fn cpp22_null_both cpp22_null_both ptr
+fn cpp22_null_plain cpp22_null_plain ptr
+fn cpp22_number cpp22_number ptr
+fn cpp22_observe_plain cpp22_observe_plain i32
+fn cpp22_observe_right cpp22_observe_right i32
+fn cpp22_observe_weight cpp22_observe_weight f64
+fn cpp22_plain cpp22_plain ptr
+fn cpp22_right cpp22_right ptr
+fn cpp22_weight cpp22_weight ptr
+cppdata limit itanium i32 ro
+cppdata number itanium i32 rw
+cppdata side itanium i32 rw
+cppdata weight itanium f64 rw

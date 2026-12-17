@@ -6801,7 +6801,66 @@ public:
         enc.add_rr(RAX, R10);
     }
 
+    ThavaType emitCAttachDataMember(const CCallNode& call, const CAttachFunction& info) {
+        using namespace x86;
+        const auto saved = currentFrameOffset;
+        const bool write = info.result.type == ThavaType::VOID;
+        const auto& field = write ? info.params.back() : info.result;
+        const auto floating = [](ThavaType type) { return type == ThavaType::FLOAT || type == ThavaType::DOUBLE; };
+        const auto receiver = allocateFrameSlot();
+        const auto storage = allocateFrameSlot();
+        emitExpr(call.args[0].get(), ThavaType::INT);
+        enc.mov_mr_rbp(receiver, RAX);
+        emitExpr(call.args[1].get(), ThavaType::INT);
+        enc.mov_mr_rbp(storage, RAX);
+        int value = 0;
+        if (write) {
+            value = allocateFrameSlot();
+            const auto actual = emitExpr(call.args[2].get(), field.type);
+            if (floating(field.type)) {
+                if (!floating(actual)) enc.cvtsi2sd(XMM0, RAX);
+                enc.movsd_mr(RBP, value, XMM0);
+            } else {
+                enc.mov_mr_rbp(value, RAX);
+            }
+        }
+
+        enc.mov_rm_rbp(R11, receiver);
+        requireCAttachAddress(R11, "C++ data member object cannot be null.");
+        enc.mov_rm_rbp(R10, storage);
+        requireCAttachAddress(R10, "C++ data member pointer storage cannot be null.");
+        const bool itanium = info.cppData == CAttachDataMember::Itanium;
+        readCWord(RAX, R10, 0, itanium ? 8 : 4, true);
+        const auto valid = enc.createLabel();
+        enc.cmp_ri32(RAX, -1);
+        enc.jne(valid);
+        emitThrowCall(nullptr, nullptr, "Cannot use a null C++ data member pointer.");
+        enc.bindLabel(valid);
+        enc.add_rr(R11, RAX);
+
+        if (floating(field.type)) {
+            if (write) {
+                enc.movsd_rm_rbp(XMM0, value);
+                if (field.type == ThavaType::FLOAT) {
+                    enc.cvtsd2ss(XMM0, XMM0);
+                    enc.movss_mr(R11, 0, XMM0);
+                } else enc.movsd_mr(R11, 0, XMM0);
+            } else if (field.type == ThavaType::FLOAT) {
+                enc.movss_rm(XMM0, R11, 0);
+                enc.cvtss2sd(XMM0, XMM0);
+            } else enc.movsd_rm(XMM0, R11, 0);
+        } else if (write) {
+            enc.mov_rm_rbp(RAX, value);
+            writeCWord(R11, 0, RAX, field.bits / 8);
+        } else {
+            readCWord(RAX, R11, 0, field.bits / 8, field.signedInteger);
+        }
+        currentFrameOffset = saved;
+        return info.result.type;
+    }
+
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
+        if (info.cppData != CAttachDataMember::None) return emitCAttachDataMember(call, info);
         using namespace x86;
         const auto saved = currentFrameOffset;
         struct ArgumentSlot { int32_t offset; bool floating; };

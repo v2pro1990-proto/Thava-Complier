@@ -401,6 +401,12 @@ struct ParseResult {
     bool mingw = false;
     bool gnuObjects = false;
     std::set<std::string> cppGuards;
+    struct DataMemberAlias {
+        std::string declaration;
+        std::string record;
+        bool readOnly = false;
+    };
+    std::map<std::string, DataMemberAlias> cppData;
     const std::set<std::string>* listCppExports = nullptr;
     const CAttachPEExports* cppPE = nullptr;
     std::map<std::string, std::string> cppDeclarations;
@@ -671,11 +677,47 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
     return CXChildVisit_Continue;
 }
 
+CXChildVisitResult visitDataMemberAlias(CXCursor cursor, ParseResult& output) {
+    if (output.cppData.empty()) return CXChildVisit_Continue;
+    auto name = text(clang_getCursorSpelling(cursor));
+    for (auto scope = clang_getCursorSemanticParent(cursor);
+         !clang_Cursor_isNull(scope) && clang_getCursorKind(scope) != CXCursor_TranslationUnit;
+         scope = clang_getCursorSemanticParent(scope)) {
+        const auto prefix = text(clang_getCursorSpelling(scope));
+        if (!prefix.empty()) name = prefix + "::" + name;
+    }
+    for (auto& [alias, entry] : output.cppData) {
+        if (entry.declaration != name) continue;
+        const auto reject = [&](const std::string& message) {
+            output.error = alias + ": " + message + declarationLocation(cursor);
+            return CXChildVisit_Break;
+        };
+        const auto type = clang_getCanonicalType(clang_getCursorType(cursor));
+        if (type.kind != CXType_MemberPointer) return reject("expected a C++ data member pointer alias");
+        const auto field = clang_getCanonicalType(clang_getPointeeType(type));
+        const auto scalar = abiType(field, true);
+        if (scalar.empty() || scalar == "void")
+            return reject("expected a scalar C++ data member pointer");
+        const auto width = clang_Type_getSizeOf(type);
+        if (width != (output.mingw ? 8 : 4))
+            return reject("unsupported C++ data member pointer representation");
+        const auto owner = clang_getTypeDeclaration(clang_Type_getClassType(type));
+        const auto definition = clang_getCursorDefinition(owner);
+        if (clang_Cursor_isNull(definition))
+            return reject("expected a complete C++ data member pointer owner");
+        const char* mode = output.mingw ? "itanium" : "ms-offset";
+        entry.readOnly = clang_isConstQualifiedType(field);
+        const char* access = entry.readOnly ? "ro" : "rw";
+        entry.record = "cppdata " + alias + " " + mode + " " + scalar + " " + access;
+    }
+    return CXChildVisit_Continue;
+}
+
 CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     auto& output = *static_cast<ParseResult*>(data);
     const auto kind = clang_getCursorKind(cursor);
     if (kind == CXCursor_LinkageSpec || kind == CXCursor_UnexposedDecl || kind == CXCursor_Namespace ||
-        kind == CXCursor_EnumDecl || ((!output.cppAliases.empty() || output.listCppExports) &&
+        kind == CXCursor_EnumDecl || ((!output.cppAliases.empty() || output.listCppExports || !output.cppData.empty()) &&
         (kind == CXCursor_StructDecl || kind == CXCursor_ClassDecl || kind == CXCursor_UnionDecl)))
         return CXChildVisit_Recurse;
     if ((!output.cppAliases.empty() || output.listCppExports) &&
@@ -684,6 +726,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         if (visitCppFunction(cursor, kind, output) == CXChildVisit_Break) return CXChildVisit_Break;
     }
     if (kind == CXCursor_TypedefDecl || kind == CXCursor_TypeAliasDecl) {
+        if (visitDataMemberAlias(cursor, output) == CXChildVisit_Break) return CXChildVisit_Break;
         const auto name = text(clang_getCursorSpelling(cursor));
         if (output.pointerTypes.count(name) &&
             namedPointerType(clang_getCursorType(cursor), output.pointerLayouts, &output.pointerTypes).empty()) {
@@ -835,7 +878,8 @@ struct TranslationUnit {
 };
 
 void parseHeader(TranslationUnit& tu, const std::string& header, const std::vector<const char*>& options,
-                 CXUnsavedFile* source = nullptr) {
+                 CXUnsavedFile* source = nullptr,
+                 const char* probeError = "expected object-like integer macros for unresolved constants") {
     if (clang_parseTranslationUnit2(tu.index, header.c_str(), options.data(), static_cast<int>(options.size()),
                                     source, source ? 1 : 0, CXTranslationUnit_SkipFunctionBodies,
                                     &tu.unit) != CXError_Success)
@@ -849,8 +893,7 @@ void parseHeader(TranslationUnit& tu, const std::string& header, const std::vect
         }
         clang_disposeDiagnostic(diagnostic);
     }
-    if (invalid) throw std::runtime_error(source ? "expected object-like integer macros for unresolved constants"
-                                                  : "header has errors for the selected target");
+    if (invalid) throw std::runtime_error(source ? probeError : "header has errors for the selected target");
 }
 
 CXChildVisitResult visitMacroValue(CXCursor cursor, CXCursor, CXClientData data) {
@@ -987,7 +1030,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-data ALIAS=TYPEDEF]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -1027,6 +1070,28 @@ void generate(int argc, char** argv) {
             if (!result.allowColor || ++i == argc || !identifier(argv[i]) ||
                 !result.cppGuards.insert(argv[i]).second)
                 throw std::runtime_error("--cpp-guard requires a unique Windows x64 C declaration");
+            continue;
+        }
+        if (optionName == "--cpp-data") {
+            if (!result.allowColor || ++i == argc)
+                throw std::runtime_error("--cpp-data requires ALIAS=TYPEDEF on Windows x64");
+            const std::string value = argv[i];
+            const auto equal = value.find('=');
+            const auto alias = value.substr(0, equal);
+            if (equal == std::string::npos || !identifier(alias))
+                throw std::runtime_error("expected ALIAS=TYPEDEF for --cpp-data");
+            auto declaration = value.substr(equal + 1);
+            if (declaration.rfind("::", 0) == 0) declaration.erase(0, 2);
+            std::size_t start = 0;
+            for (;;) {
+                const auto end = declaration.find("::", start);
+                if (!identifier(declaration.substr(start, end - start)))
+                    throw std::runtime_error("--cpp-data requires a qualified C++ typedef name");
+                if (end == std::string::npos) break;
+                start = end + 2;
+            }
+            if (!result.cppData.emplace(alias, ParseResult::DataMemberAlias{declaration, {}}).second)
+                throw std::runtime_error("duplicate --cpp-data alias " + alias);
             continue;
         }
         const auto cppSymbol = [&](std::string_view name) {
@@ -1134,7 +1199,7 @@ void generate(int argc, char** argv) {
     if (result.skipUnsupported && !allExports)
         throw std::runtime_error("--skip-unsupported requires --all-exports");
     if (!allExports && result.functions.empty() && result.variables.empty() && result.constants.empty() &&
-        colors.empty() && result.pointerTypes.empty())
+        colors.empty() && result.pointerTypes.empty() && result.cppData.empty())
         throw std::runtime_error("select at least one function, variable, constant, or function-pointer typedef");
     if (allExports && !verifyDll) throw std::runtime_error("--all-exports requires a local DLL");
     if (!result.variables.empty() && !verifyDll) throw std::runtime_error("--variable requires a local DLL");
@@ -1160,7 +1225,18 @@ void generate(int argc, char** argv) {
     for (++i; i < argc; ++i) options.push_back(argv[i]);
     options.push_back(targetFlag.c_str());
     TranslationUnit tu;
-    parseHeader(tu, header, options);
+    if (!mingw && !result.cppData.empty()) {
+        std::ifstream file(header, std::ios::binary);
+        if (!file) throw std::runtime_error("could not read " + header);
+        std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        if (file.bad()) throw std::runtime_error("could not read " + header);
+        // Clang selects the Microsoft representation when a member-pointer
+        // type's size is used. A typedef alone can leave it undetermined.
+        for (const auto& [alias, entry] : result.cppData)
+            contents += "\n\nstatic_assert(sizeof(::" + entry.declaration + ") > 0);\n";
+        CXUnsavedFile source{header.c_str(), contents.c_str(), static_cast<unsigned long>(contents.size())};
+        parseHeader(tu, header, options, &source, "could not determine C++ data member pointer layout");
+    } else parseHeader(tu, header, options);
     auto info = clang_getTranslationUnitTargetInfo(tu.unit);
     if (!info) throw std::runtime_error("Clang did not report the target ABI");
     const int pointerWidth = clang_TargetInfo_getPointerWidth(info);
@@ -1179,7 +1255,7 @@ void generate(int argc, char** argv) {
         result.functions.erase(name);
     }
     if (result.functions.empty() && result.variables.empty() && result.constants.empty() &&
-        colors.empty() && result.pointerTypes.empty())
+        colors.empty() && result.pointerTypes.empty() && result.cppData.empty())
         throw std::runtime_error("no supported functions remain");
     auto recordLayouts = std::move(result.pointerLayouts);
     for (const auto& [name, entry] : result.functions) {
@@ -1223,6 +1299,17 @@ void generate(int argc, char** argv) {
             throw std::runtime_error(dllPath.string() + ": expected a named data export " + variable.symbol);
     }
     resolveMacroConstants(header, options, result);
+    for (const auto& [alias, entry] : result.cppData) {
+        if (entry.record.empty())
+            throw std::runtime_error("C++ data member pointer alias not found: " + entry.declaration);
+        for (const auto* suffix : {"_get", "_set"}) {
+            if (entry.readOnly && std::string_view(suffix) == "_set") continue;
+            const auto name = alias + suffix;
+            if (result.functions.count(name) || result.variables.count(name) ||
+                result.constants.count(name) || colors.count(name) || result.pointerTypes.count(name))
+                throw std::runtime_error("C++ data member accessor conflicts with import " + name);
+        }
+    }
     resolveColors(header, options, colors);
 
     std::ofstream file(output, std::ios::binary);
@@ -1282,7 +1369,7 @@ void generate(int argc, char** argv) {
         return cAttachImportOrdinal(entry.symbol) || entry.record.rfind("cppvc", 0) == 0 ||
             (entry.cpp && entry.record.size() >= 4 && entry.record.compare(entry.record.size() - 4, 4, " ...") == 0);
     });
-    const int version = result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
@@ -1313,6 +1400,7 @@ void generate(int argc, char** argv) {
     };
     for (const auto& [name, layout] : recordLayouts) writeLayout(writeLayout, name);
     for (const auto& [name, entry] : result.functions) file << entry.record << '\n';
+    for (const auto& [alias, entry] : result.cppData) file << entry.record << '\n';
     for (const auto& [name, entry] : result.variables)
         file << "var " << name << ' ' << entry.symbol << ' ' << entry.encoding << '\n';
     for (const auto& [name, value] : result.constants) file << "const " << name << ' ' << value << '\n';

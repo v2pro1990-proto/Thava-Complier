@@ -1275,6 +1275,29 @@ and runs destructors before reporting failure. Keep the entire C++ throw path
 on the DLL side of the guard. OS exceptions and unwinding through generated
 Thava frames are outside this mechanism.
 
+#### C++ pointers to data members
+
+For Win64 metadata version 22, select a C++ `using` alias or `typedef` with
+`--cpp-data ALIAS=NAMESPACE::TYPEDEF`. For example, given
+`using ScoreField = int Widget::*` in namespace `demo`, pass
+`--cpp-data score=demo::ScoreField`. Use `--mingw` when the header and DLL
+use the GNU C++ ABI.
+
+The converter exposes `alias_get(object, member_pointer_address)` and, for a
+mutable field type, `alias_set(object, member_pointer_address, value)`. The
+member pointer address must refer to stored C++ member-pointer bytes, such as
+the address published by a DLL getter. Pass an object compatible with the
+declared pointer owner. C++ can convert a base member pointer to a derived
+owner before publishing it, including when the member belongs to a secondary
+base. Thava applies the offset and reads or writes the field in Native code.
+
+Supported values are scalar fields. The converter supports the GNU x64 offset
+representation and the four-byte MSVC representation for single or multiple
+inheritance. The MSVC and MinGW-w64 GCC configurations in the fixture use
+a signed offset of -1 for a null member pointer. MSVC representations with
+virtual-base adjustment fields require additional layout support. Thava checks the object pointer, the address of
+the member pointer and the encoded C++ null value before accessing the field.
+
 #### Windows x64 ABI verification
 
 Run the fixture matrix in an x64 Visual Studio developer shell with Python and
