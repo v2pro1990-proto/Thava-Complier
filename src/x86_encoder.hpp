@@ -426,6 +426,15 @@ public:
         }
     }
 
+    // lea dst, [RSP + small disp]
+    void lea_rm_rsp(Reg dst, int8_t disp) {
+        emit8(makeRex(true, dst >= 8, false, false));
+        emit8(0x8D);
+        emit8(makeModRm(1, dst & 7, 4));
+        emit8(0x24); // No index, RSP base.
+        emit8(static_cast<uint8_t>(disp));
+    }
+
     // --- Arithmetic & Logic ---
 
     // add dst, src (dst += src)

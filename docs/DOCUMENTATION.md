@@ -1320,6 +1320,22 @@ it after return. The caller invokes the destructor of the returned object
 when finished with the result. Member pointers that themselves use
 `__vectorcall` are outside these combinations.
 
+#### C++ exceptions crossing Native Win64 frames
+
+The Windows x64 backend emits PE unwind records for generated Thava functions,
+class methods, and C callback thunks. A foreign C++ exception can propagate
+through those frames to a C++ handler. The test DLLs throw a typed C++ object
+and an integer through a Thava callback, class method, and user function, then
+verify the handler, both C++ destructors, and a subsequent callback. The MSVC
+and MinGW-w64 fixtures each use their own exception runtime.
+
+This path provides transparent stack unwinding. Thava exception handlers
+continue to handle Thava errors, and foreign frames are cleaned up by their
+C++ runtime. When Thava needs to catch the foreign error or run its own
+`defer` logic on that path, catch the C++ exception in its DLL with
+`--cpp-guard` and return the failure to Thava. Native unwind records are
+generated for Win64 and are independent of the `.thdmeta` version.
+
 #### Windows x64 ABI verification
 
 Run the fixture matrix in an x64 Visual Studio developer shell with Python and

@@ -274,6 +274,37 @@ def verify_cpp23(compiler, converter, work):
                        cwd=work, check=True)
 
 
+def verify_unwind(compiler, converter, work):
+    source = TESTS / "cattach_unwind_fixture.cpp"
+    gnu = ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+           "-static-libstdc++", "-static-libgcc"]
+    # The fixture deliberately throws from an extern C export.
+    msvc = [flag for flag in MSVC if flag != "/std:c17"] + ["/std:c++17", "/EHs"]
+    for mode in ("msvc", "mingw"):
+        basename = f"unwind_{mode}"
+        dll = work / f"{basename}.dll"
+        reference = work / f"{basename}-reference.exe"
+        metadata = TESTS / f"cattach_{basename}.thdmeta"
+        if mode == "mingw":
+            import_lib = work / f"lib{basename}.dll.a"
+            run([*gnu, "-shared", source, "-Xlinker", "--out-implib", "-Xlinker", import_lib,
+                 "-o", dll], work)
+            run([*gnu, "-DTHAVA_UNWIND_REFERENCE", source, import_lib, "-o", reference], work)
+        else:
+            run([*msvc, "/LD", source, f"/Fe:{dll.name}"], work)
+            run([*msvc, "/DTHAVA_UNWIND_REFERENCE", source, f"{basename}.lib",
+                 f"/Fe:{reference.name}"], work, check=True)
+        if converter:
+            generated = work / metadata.name
+            run([converter, "win-x64", source.with_suffix(".hpp"), dll, generated,
+                 "unwind_raise", "unwind_catch", "unwind_trace"], work)
+            if generated.read_text(encoding="utf-8") != metadata.read_text(encoding="utf-8"):
+                raise RuntimeError(f"{basename} metadata differs from the checked-in sidecar.")
+            metadata = generated
+        subprocess.run([sys.executable, TESTS / "cattach_unwind_verify.py", compiler, metadata, dll, reference],
+                       cwd=work, check=True)
+
+
 def audit_dll(compiler, converter, name, header, dll, includes, link_lib, signatures, work, report):
     local_dll = work / dll.name
     if name == "sdl3":
@@ -356,6 +387,7 @@ def main():
             verify_cpp21(compiler, converter, work)
             verify_cpp22(compiler, converter, work)
             verify_cpp23(compiler, converter, work)
+            verify_unwind(compiler, converter, work)
 
         summaries = []
         if converter:

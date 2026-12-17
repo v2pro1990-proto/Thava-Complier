@@ -42,6 +42,19 @@ public:
         exportList.push_back({ name, textOffset });
     }
 
+    struct Amd64Prologue {
+        uint32_t begin;
+        std::vector<uint16_t> pushes{};
+        uint32_t allocation = 0;
+        uint8_t allocationEnd = 0;
+        uint8_t frame = 0;
+        uint8_t frameEnd = 0;
+    };
+
+    void addAmd64Unwind(Amd64Prologue prologue, uint32_t end) {
+        amd64Unwind.push_back({std::move(prologue), end});
+    }
+
     struct ImportedFunc {
         std::string dllName;
         std::string funcName;
@@ -52,6 +65,11 @@ private:
     std::vector<uint8_t> textBytes;
     std::vector<uint8_t> rdataBytes;
     bool commonControlsV6 = false;
+    struct Amd64Unwind {
+        Amd64Prologue prologue;
+        uint32_t end;
+    };
+    std::vector<Amd64Unwind> amd64Unwind;
 
     // String literals and constants pool in .rdata
     // Map string content -> offset in rdataBytes
@@ -450,6 +468,44 @@ private:
     uint32_t iatSizeCached = 0;
     std::vector<uint32_t> rdataRvaFields;
 
+    std::pair<uint32_t, uint32_t> writeAmd64ExceptionDirectory(uint32_t rdataRva) {
+        if (isI686 || isArm64 || amd64Unwind.empty()) return {};
+        std::sort(amd64Unwind.begin(), amd64Unwind.end(), [](const auto& a, const auto& b) {
+            return a.prologue.begin < b.prologue.begin;
+        });
+        rdataBytes.resize(alignUp(rdataBytes.size(), 4), 0);
+        std::vector<uint8_t> table;
+        for (const auto& entry : amd64Unwind) {
+            const auto& frame = entry.prologue;
+            const auto unwindRva = rdataRva + static_cast<uint32_t>(rdataBytes.size());
+            std::vector<uint16_t> codes;
+            if (frame.frameEnd)
+                codes.push_back(frame.frameEnd | (3u << 8)); // UWOP_SET_FPREG
+            if (frame.allocation) {
+                if (frame.allocation <= 128) {
+                    codes.push_back(static_cast<uint16_t>(frame.allocationEnd | (2u << 8) |
+                        ((frame.allocation / 8 - 1) << 12))); // UWOP_ALLOC_SMALL
+                } else {
+                    codes.push_back(frame.allocationEnd | (1u << 8)); // UWOP_ALLOC_LARGE, scaled size
+                    codes.push_back(static_cast<uint16_t>(frame.allocation / 8));
+                }
+            }
+            codes.insert(codes.end(), frame.pushes.rbegin(), frame.pushes.rend());
+            rdataBytes.push_back(1); // UNWIND_INFO version 1, transparent frame
+            rdataBytes.push_back(std::max(frame.frameEnd, frame.allocationEnd));
+            rdataBytes.push_back(static_cast<uint8_t>(codes.size()));
+            rdataBytes.push_back(frame.frame);
+            for (uint16_t code : codes) appendVal(rdataBytes, code);
+            rdataBytes.resize(alignUp(rdataBytes.size(), 4), 0);
+            appendVal(table, textRva + frame.begin);
+            appendVal(table, textRva + entry.end);
+            appendVal(table, unwindRva);
+        }
+        const uint32_t tableRva = rdataRva + static_cast<uint32_t>(rdataBytes.size());
+        rdataBytes.insert(rdataBytes.end(), table.begin(), table.end());
+        return {tableRva, static_cast<uint32_t>(table.size())};
+    }
+
 public:
     void requireCommonControlsV6() { commonControlsV6 = true; }
 
@@ -479,6 +535,7 @@ public:
             appendBytes(rdataBytes, manifest.data(), manifest.size());
         }
 
+        const auto [exceptionRva, exceptionSize] = writeAmd64ExceptionDirectory(rdataRva);
         uint32_t textVirtualSize  = (uint32_t)textBytes.size();
         uint32_t textRawSize      = (uint32_t)alignUp(textVirtualSize == 0 ? 1 : textVirtualSize, FILE_ALIGN);
         uint32_t rdataVirtualSize = (uint32_t)rdataBytes.size();
@@ -597,6 +654,7 @@ public:
         writeDirectory(0, exportRvaCached, exportSizeCached);
         writeDirectory(1, idtRvaCached, idtSizeCached);
         if (resourceRva) writeDirectory(2, resourceRva, resourceSize);
+        if (exceptionRva) writeDirectory(3, exceptionRva, exceptionSize);
         if (hasRelocations) writeDirectory(5, relocRva, relocVirtualSize);
         writeDirectory(12, iatRvaCached, iatSizeCached);
 

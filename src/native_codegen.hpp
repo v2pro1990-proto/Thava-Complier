@@ -55,6 +55,13 @@ public:
 
     std::map<std::string, FuncInfo> functions;
     std::map<std::pair<std::string, std::string>, size_t> cAttachCallbackLabels;
+    struct CAttachThunk {
+        size_t entry;
+        size_t target;
+        std::vector<CAttachType> signature;
+        const CAttachFunction* namedSignature;
+    };
+    std::vector<CAttachThunk> cAttachThunks;
     std::vector<std::map<std::string, VarInfo>> scopeStack;
     std::map<const ASTNode*, int32_t> localSlots;
     std::map<const ExceptClause*, int32_t> exceptionSlots;
@@ -6555,6 +6562,58 @@ public:
         return width.empty();
     }
 
+    static constexpr x86::Reg win64Nonvolatile[] = {
+        x86::RBX, x86::RSI, x86::RDI, x86::R12, x86::R13, x86::R14, x86::R15
+    };
+    static constexpr int win64SavedBytes = sizeof(win64Nonvolatile) / sizeof(x86::Reg) * 8;
+    static constexpr int nativeFrameSize = 2048;
+
+    void unwindPush(PeEmitter::Amd64Prologue& frame, x86::Reg reg) {
+        enc.push(reg);
+        frame.pushes.push_back(static_cast<uint16_t>(enc.code.size() - frame.begin) |
+                               (static_cast<uint16_t>(reg) << 12)); // UWOP_PUSH_NONVOL
+    }
+
+    PeEmitter::Amd64Prologue emitNativeFunctionPrologue() {
+        using namespace x86;
+        PeEmitter::Amd64Prologue frame{static_cast<uint32_t>(enc.code.size())};
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            constexpr int fixedBytes = win64SavedBytes + 8;
+            unwindPush(frame, RBP);
+            for (auto reg : win64Nonvolatile) unwindPush(frame, reg);
+            enc.sub_rsp(8);
+            frame.allocation = 8;
+            frame.allocationEnd = static_cast<uint8_t>(enc.code.size() - frame.begin);
+            enc.lea_rm_rsp(RBP, fixedBytes);
+            frame.frame = RBP | ((fixedBytes / 16) << 4);
+            frame.frameEnd = static_cast<uint8_t>(enc.code.size() - frame.begin);
+            // RBP stays at its original location. The rest of the frame is
+            // dynamic so outgoing calls can reserve stack space of their own.
+            enc.sub_rsp(nativeFrameSize - fixedBytes);
+            currentFrameOffset = -32 - fixedBytes;
+        } else {
+            enc.push(RBP);
+            enc.mov_rr(RBP, RSP);
+            enc.sub_rsp(nativeFrameSize);
+            currentFrameOffset = -32;
+        }
+        maxFrameOffset = currentFrameOffset;
+        return frame;
+    }
+
+    void emitNativeFunctionEpilogue(PeEmitter::Amd64Prologue prologue) {
+        using namespace x86;
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            enc.lea_rm_rbp(RSP, -win64SavedBytes);
+            for (auto it = std::rbegin(win64Nonvolatile); it != std::rend(win64Nonvolatile); ++it)
+                enc.pop(*it);
+        } else enc.add_rsp(nativeFrameSize);
+        enc.pop(RBP);
+        enc.ret();
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>)
+            pe.addAmd64Unwind(std::move(prologue), static_cast<uint32_t>(enc.code.size()));
+    }
+
     ThavaType emitCAttachCallback(ASTNode* argument, const std::vector<CAttachType>& signature,
                                   const CAttachFunction* namedSignature = nullptr) {
         using namespace x86;
@@ -6576,7 +6635,6 @@ public:
         }
 
         const bool vectorcall = namedSignature && namedSignature->vectorcall;
-        const auto fp = [](ThavaType type) { return type == ThavaType::FLOAT || type == ThavaType::DOUBLE; };
         const bool usesAvx = std::any_of(signature.begin(), signature.end(), [](const CAttachType& type) {
             return type.vectorBytes == 32;
         });
@@ -6594,23 +6652,34 @@ public:
             return ThavaType::FUNC;
         }
 
-        // The address is stable for the lifetime of the generated program.
-        // Skip the thunk in the outgoing caller's instruction stream.
         const auto thunk = enc.createLabel();
         cAttachCallbackLabels.emplace(key, thunk);
-        const auto after = enc.createLabel();
-        enc.jmp(after);
-        enc.bindLabel(thunk);
-        enc.push(RBP);
+        cAttachThunks.push_back({thunk, fn->second.labelId, signature, namedSignature});
+        enc.lea_rip_label(RAX, thunk);
+        return ThavaType::FUNC;
+    }
+
+    void emitCAttachThunk(const CAttachThunk& thunk) {
+        using namespace x86;
+        const auto& signature = thunk.signature;
+        const auto count = signature.size() - 1;
+        const auto* namedSignature = thunk.namedSignature;
+        const bool vectorcall = namedSignature && namedSignature->vectorcall;
+        const auto fp = [](ThavaType type) { return type == ThavaType::FLOAT || type == ThavaType::DOUBLE; };
+        const bool usesAvx = std::any_of(signature.begin(), signature.end(), [](const CAttachType& type) {
+            return type.vectorBytes == 32;
+        });
+        enc.bindLabel(thunk.entry);
+        PeEmitter::Amd64Prologue prologue{static_cast<uint32_t>(enc.code.size())};
+        unwindPush(prologue, RBP);
         enc.mov_rr(RBP, RSP);
-        constexpr Reg saved[] = {RBX, RSI, RDI, R12, R13, R14, R15};
-        for (auto reg : saved) enc.push(reg);
+        for (auto reg : win64Nonvolatile) unwindPush(prologue, reg);
         const auto& result = signature.front();
         const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
         const bool indirectResult = resultSize && !result.vectorCount && !cRecordInRegister(resultSize);
         const int outgoingBytes = static_cast<int>(std::max<size_t>(4, count) * 8);
         int stagedBytes = static_cast<int>((count + 1) * 8);
-        constexpr int savedBytes = static_cast<int>(sizeof(saved) / sizeof(*saved) * 8);
+        constexpr int savedBytes = win64SavedBytes;
         const auto vectorRegisters = vectorcall ? vectorcallRegisters(*namedSignature) :
                                                   std::vector<std::vector<Xmm>>(count);
         std::vector<int32_t> vectorSlots(count);
@@ -6622,6 +6691,8 @@ public:
         }
         const int frame = ((outgoingBytes + stagedBytes + 15) & ~15) + 8;
         enc.sub_ri32(RSP, frame);
+        prologue.allocation = frame;
+        prologue.allocationEnd = static_cast<uint8_t>(enc.code.size() - prologue.begin);
         constexpr int resultSlot = -savedBytes - 8;
         const auto paramSlot = [first = resultSlot - 8](size_t index) { return first - static_cast<int32_t>(index * 8); };
         if (indirectResult) enc.mov_mr_rbp(resultSlot, RCX);
@@ -6698,7 +6769,7 @@ public:
         // R15 belongs to the calling C thread until this thunk takes over.
         // Install an empty Thava handler chain and restore the caller's R15 on return.
         enc.xor_r32(R15, R15);
-        enc.call_label(fn->second.labelId);
+        enc.call_label(thunk.target);
         if (result.vectorCount) {
             for (unsigned lane = 0; lane < result.vectorCount; ++lane)
                 enc.movups_rm(simd[lane], RAX, static_cast<int32_t>(lane * result.vectorBytes),
@@ -6712,12 +6783,12 @@ public:
             enc.cvtsd2ss(XMM0, XMM0);
         }
         enc.add_ri32(RSP, frame);
-        for (size_t i = sizeof(saved) / sizeof(*saved); i > 0; --i) enc.pop(saved[i - 1]);
+        for (auto it = std::rbegin(win64Nonvolatile); it != std::rend(win64Nonvolatile); ++it)
+            enc.pop(*it);
         enc.pop(RBP);
         enc.ret();
-        enc.bindLabel(after);
-        enc.lea_rip_label(RAX, thunk);
-        return ThavaType::FUNC;
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>)
+            pe.addAmd64Unwind(std::move(prologue), static_cast<uint32_t>(enc.code.size()));
     }
 
     static std::vector<std::vector<x86::Xmm>> vectorcallRegisters(const CAttachFunction& info) {
@@ -7684,12 +7755,7 @@ public:
         currentBaseClassName = (bit != classBase.end()) ? bit->second : std::string();
 
         enc.bindLabel(labelId);
-        enc.push(x86::RBP);
-        enc.mov_rr(x86::RBP, x86::RSP);
-        enc.sub_rsp(2048);
-
-        currentFrameOffset = -32;
-        maxFrameOffset = -32;
+        auto prologue = emitNativeFunctionPrologue();
         currentFuncRetLabel = enc.createLabel();
         currentFuncRetType = retType;
         currentFuncRetWidth = retWidth;
@@ -7765,9 +7831,7 @@ public:
         }
 
         exitFunctionScope();
-        enc.add_rsp(2048);
-        enc.pop(x86::RBP);
-        enc.ret();
+        emitNativeFunctionEpilogue(std::move(prologue));
 
         currentClassName = prevClass;
         currentBaseClassName = prevBase;
@@ -9104,13 +9168,7 @@ public:
 
         enc.bindLabel(labelId);
 
-        // Function Prologue
-        enc.push(x86::RBP);
-        enc.mov_rr(x86::RBP, x86::RSP);
-        enc.sub_rsp(2048);
-
-        currentFrameOffset = -32;
-        maxFrameOffset = -32;
+        auto prologue = emitNativeFunctionPrologue();
         currentFuncRetLabel = enc.createLabel();
         currentFuncRetType = func->returnType;
         currentFuncRetWidth = func->customReturnType;
@@ -9241,10 +9299,7 @@ public:
         }
 
         exitFunctionScope();
-
-        enc.add_rsp(2048);
-        enc.pop(x86::RBP);
-        enc.ret();
+        emitNativeFunctionEpilogue(std::move(prologue));
     }
 
     // ==========================================
@@ -9650,6 +9705,10 @@ public:
         }
         }
 
+        // Keep callback entry points outside their callers' unwind ranges.
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            for (const auto& thunk : cAttachThunks) emitCAttachThunk(thunk);
+        }
         emitMultypeHelpers();
         if (decimalEntry) {
             constexpr size_t alignment = 16;
