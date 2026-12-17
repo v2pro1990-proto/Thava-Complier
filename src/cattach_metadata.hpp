@@ -37,6 +37,7 @@ struct CAttachFunction {
     bool cppReceiver = false;
     bool mingw = false;
     bool cppGuard = false;
+    bool gnuMemberResult = false;
     int cppVirtualSlot = -1;
     CAttachThisAdjustment cppThis{};
     CAttachMemberPointer cppMember = CAttachMemberPointer::None;
@@ -309,7 +310,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool cppInterop = line == "thava-c-abi 20";
+    const bool gnuObjects = line == "thava-c-abi 21";
+    const bool cppInterop = gnuObjects || line == "thava-c-abi 20";
     const bool cppObjects = cppInterop || line == "thava-c-abi 19";
     const bool specialCpp = cppObjects || line == "thava-c-abi 18";
     const bool cppFunctions = specialCpp || line == "thava-c-abi 17";
@@ -328,7 +330,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 20.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 21.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -520,17 +522,26 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             if (cppObjects && cppReceiver && signature.params.empty()) {
                 if (param.rfind("this:", 0) == 0) {
                     const auto adjustment = cAttachParseThis(std::string_view(param).substr(5));
-                    if (!adjustment || hasThis || (mingw && adjustment->vbptr >= 0)) error("invalid C++ receiver adjustment.");
+                    if (!adjustment || hasThis || (mingw && adjustment->vbptr >= 0) ||
+                        (adjustment->vtable && (!mingw || !gnuObjects)))
+                        error("invalid C++ receiver adjustment.");
                     signature.cppThis = *adjustment;
                     hasThis = true;
                     continue;
                 }
                 if (param.rfind("pmf:", 0) == 0) {
-                    if (mingw || signature.cppMember != CAttachMemberPointer::None || cppVirtual || vectorcall)
+                    if (signature.cppMember != CAttachMemberPointer::None || cppVirtual || vectorcall)
                         error("invalid C++ member pointer dispatch.");
                     signature.cppMember = cAttachParseMember(std::string_view(param).substr(4), signature.cppMemberVbptr);
-                    if (signature.cppMember == CAttachMemberPointer::None)
+                    if (signature.cppMember == CAttachMemberPointer::None ||
+                        (signature.cppMember == CAttachMemberPointer::Itanium ? !(mingw && gnuObjects) : mingw))
                         error("invalid C++ member pointer representation.");
+                    continue;
+                }
+                if (param == "gnu-result") {
+                    if (!gnuObjects || !mingw || signature.gnuMemberResult)
+                        error("invalid MinGW C++ return storage.");
+                    signature.gnuMemberResult = true;
                     continue;
                 }
                 if (param == "complete-ctor" || param == "virtual-dtor") {
@@ -549,7 +560,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             }
             if (signature.params.size() == cAttachMaxCallArgs)
                 error("at most " + std::to_string(cAttachMaxCallArgs) + " parameters are supported.");
-            if (cppObjects && cpp && !mingw && !vectorcall && param.rfind("obj:", 0) == 0) {
+            if (cppObjects && cpp && (!mingw || gnuObjects) && !vectorcall && param.rfind("obj:", 0) == 0) {
                 std::int32_t alignment = 0;
                 if (!cAttachParseInt(std::string_view(param).substr(4), alignment) || alignment <= 0 ||
                     (alignment & (alignment - 1)))
@@ -571,6 +582,10 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             (signature.params.size() < 2 || !signature.params[1].isPointerHandle() ||
              signature.variadic || signature.cppStructorFlag >= 0 || hasThis))
             error("invalid C++ member pointer parameters.");
+        if (signature.gnuMemberResult &&
+            (signature.result.type != ThavaType::VOID || signature.params.size() < 2 ||
+             !signature.params[1].cppObjectAlignment || signature.cppMember != CAttachMemberPointer::None))
+            error("invalid MinGW C++ return storage parameters.");
         if (signature.cppStructorFlag >= 0 &&
             (signature.result.type != ThavaType::VOID || signature.variadic ||
              (signature.cppStructorFlag == 0 && signature.params.size() != 1)))

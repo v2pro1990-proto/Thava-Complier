@@ -6911,8 +6911,12 @@ public:
             enc.mov_mr_rbp(slot, RAX);
             slots.push_back({slot, false});
         }
+        // The caller supplies explicit result storage after this in Thava.
+        // The GNU ABI puts the result buffer first on the machine call.
+        if (info.gnuMemberResult) std::swap(slots[0], slots[1]);
+        const bool receiverAfterResult = info.mingw && (indirectResult || info.gnuMemberResult);
         if (info.cppReceiver) {
-            const auto receiver = slots[info.mingw && indirectResult ? 1 : 0].offset;
+            const auto receiver = slots[receiverAfterResult ? 1 : 0].offset;
             enc.mov_rm_rbp(RAX, receiver);
             requireCAttachAddress(RAX, "Cannot call a C++ member with a null object.");
             if (info.cppThis.vbptr >= 0) {
@@ -6920,9 +6924,37 @@ public:
                 enc.mov_ri64(R11, info.cppThis.vbtable);
                 adjustCppVirtualBase();
             }
+            if (info.cppThis.vtable) {
+                enc.mov_rm(R10, RAX, 0);
+                requireCAttachAddress(R10, "C++ object has a null virtual table.");
+                enc.mov_rm(R10, R10, info.cppThis.vtable);
+                enc.add_rr(RAX, R10);
+            }
             if (info.cppThis.offset) enc.add_ri(RAX, info.cppThis.offset);
 
-            if (memberPointerSlot) {
+            if (info.cppMember == CAttachMemberPointer::Itanium) {
+                enc.mov_rm_rbp(R10, memberPointerSlot);
+                requireCAttachAddress(R10, "C++ member pointer storage cannot be null.");
+                enc.mov_rm(R11, R10, 0);
+                requireCAttachAddress(R11, "Cannot call a null C++ member function pointer.");
+                enc.mov_rm(R10, R10, 8);
+                enc.add_rr(RAX, R10);
+                // A tagged function pointer holds one plus a byte offset into
+                // the adjusted receiver's vtable. Otherwise it is a code address.
+                const auto resolved = enc.createLabel();
+                enc.mov_rr(R10, R11);
+                enc.and_ri(R10, 1);
+                enc.test_rr(R10, R10);
+                enc.je(resolved);
+                enc.mov_rm(R10, RAX, 0);
+                requireCAttachAddress(R10, "C++ object has a null virtual table.");
+                enc.add_rr(R10, R11);
+                enc.mov_rm(R11, R10, -1);
+                requireCAttachAddress(R11, "C++ virtual method has a null address.");
+                enc.bindLabel(resolved);
+                pointerSlot = allocateFrameSlot();
+                enc.mov_mr_rbp(pointerSlot, R11);
+            } else if (memberPointerSlot) {
                 enc.mov_rm_rbp(R10, memberPointerSlot);
                 requireCAttachAddress(R10, "C++ member pointer storage cannot be null.");
                 enc.mov_rm(R11, R10, 0);
@@ -6976,7 +7008,7 @@ public:
             }
         }
         if (info.cppVirtualSlot >= 0) {
-            enc.mov_rm(R11, info.mingw && indirectResult ? RDX : RCX, 0);
+            enc.mov_rm(R11, receiverAfterResult ? RDX : RCX, 0);
             const auto validTable = enc.createLabel();
             enc.test_rr(R11, R11);
             enc.jne(validTable);

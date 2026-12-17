@@ -399,6 +399,7 @@ struct ParseResult {
     std::set<std::string> cppValues;
     bool cppObjects = false;
     bool mingw = false;
+    bool gnuObjects = false;
     std::set<std::string> cppGuards;
     const std::set<std::string>* listCppExports = nullptr;
     const CAttachPEExports* cppPE = nullptr;
@@ -545,9 +546,13 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         const bool explicitValues = output.cppValues.count(name);
         const bool virtualDestructor = destructor && selected.virtualSlot != -1;
         bool completeConstructor = false;
-        if (output.mingw && (explicitValues || memberPointer != output.cppMembers.end() ||
-            (thisAdjustment != output.cppThis.end() && cAttachParseThis(thisAdjustment->second)->vbptr >= 0)))
-            return reject("MinGW C++ uses direct calls, constant this offsets and explicit virtual slots");
+        const auto adjustment = thisAdjustment == output.cppThis.end() ?
+            CAttachThisAdjustment{} : *cAttachParseThis(thisAdjustment->second);
+        if ((output.mingw && adjustment.vbptr >= 0) || (!output.mingw && adjustment.vtable))
+            return reject("receiver adjustment uses the wrong C++ ABI");
+        if (memberPointer != output.cppMembers.end() &&
+            (output.mingw != (memberPointer->second == "itanium")))
+            return reject("member pointer representation uses the wrong C++ ABI");
         if (output.mingw && (selected.virtualSlot == -2 || virtualDestructor))
             return reject("MinGW virtual calls require an explicit method slot; use a complete destructor for lifetime");
         if (thisAdjustment != output.cppThis.end() && (!member || constructor))
@@ -639,6 +644,7 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         if (memberPointer != output.cppMembers.end()) record += " pmf:" + memberPointer->second;
         if (completeConstructor) record += " complete-ctor";
         if (virtualDestructor) record += " virtual-dtor";
+        if (output.mingw && member && objectResult) record += " gnu-result";
         if (member) record += " ptr";
         if (memberPointer != output.cppMembers.end()) record += " ptr";
         if (objectResult) record += " " + result;
@@ -654,6 +660,8 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         if (count + member + extra > cAttachMaxCallArgs) return reject("too many C++ ABI parameters");
         if (explicitValues && !objectStorage) return reject("--cpp-value found no supported nontrivial by-value object");
         if (variadic) record += " ...";
+        output.gnuObjects |= output.mingw && (objectStorage || adjustment.vtable ||
+            memberPointer != output.cppMembers.end());
         output.cppObjects |= completeConstructor || virtualDestructor || objectStorage ||
             thisAdjustment != output.cppThis.end() || memberPointer != output.cppMembers.end();
         if (!selected.record.empty() && selected.record != record) return reject("conflicting C++ declarations");
@@ -1274,7 +1282,7 @@ void generate(int argc, char** argv) {
         return cAttachImportOrdinal(entry.symbol) || entry.record.rfind("cppvc", 0) == 0 ||
             (entry.cpp && entry.record.size() >= 4 && entry.record.compare(entry.record.size() - 4, 4, " ...") == 0);
     });
-    const int version = (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

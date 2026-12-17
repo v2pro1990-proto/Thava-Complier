@@ -25,9 +25,10 @@ struct CAttachThisAdjustment {
     std::int32_t offset = 0;
     std::int32_t vbptr = -1;
     std::int32_t vbtable = 0;
+    std::int32_t vtable = 0;
 };
 
-enum class CAttachMemberPointer { None, Single, Multiple, Virtual, General };
+enum class CAttachMemberPointer { None, Single, Multiple, Virtual, General, Itanium };
 
 inline bool cAttachParseInt(std::string_view value, std::int32_t& out) {
     if (value.empty()) return false;
@@ -44,6 +45,13 @@ inline std::optional<CAttachThisAdjustment> cAttachParseThis(std::string_view va
         return std::nullopt;
     }
     const auto last = value.find(':', first + 1);
+    if (value.substr(0, first) == "vtable") {
+        if (last == std::string_view::npos ||
+            !cAttachParseInt(value.substr(first + 1, last - first - 1), result.vtable) ||
+            result.vtable >= -16 || result.vtable % 8 != 0 ||
+            !cAttachParseInt(value.substr(last + 1), result.offset)) return std::nullopt;
+        return result;
+    }
     if (last == std::string_view::npos ||
         !cAttachParseInt(value.substr(0, first), result.vbptr) || result.vbptr < 0 ||
         !cAttachParseInt(value.substr(first + 1, last - first - 1), result.vbtable) ||
@@ -56,6 +64,7 @@ inline CAttachMemberPointer cAttachParseMember(std::string_view name, std::int32
     vbptr = 0;
     if (name == "single") return CAttachMemberPointer::Single;
     if (name == "multiple") return CAttachMemberPointer::Multiple;
+    if (name == "itanium") return CAttachMemberPointer::Itanium;
     if (name == "general") return CAttachMemberPointer::General;
     if (name.substr(0, 8) == "virtual:" && cAttachParseInt(name.substr(8), vbptr) && vbptr >= 0)
         return CAttachMemberPointer::Virtual;

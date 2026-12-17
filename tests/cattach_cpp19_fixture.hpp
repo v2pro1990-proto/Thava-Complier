@@ -23,6 +23,8 @@ private:
 CPP19_API Tracked make(int value) noexcept;
 CPP19_API int consume(Tracked item) noexcept;
 CPP19_API int counts() noexcept;
+using TrackedPM = int (Tracked::*)() const noexcept;
+CPP19_API const TrackedPM& tracked_pointer() noexcept;
 
 struct CPP19_API Left {
     virtual int left(int arg) const noexcept;

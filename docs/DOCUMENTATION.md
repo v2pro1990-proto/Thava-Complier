@@ -1235,9 +1235,24 @@ the size and alignment of the object, including its virtual bases. Use
 `--cpp-this ALIAS=OFFSET` for a constant secondary-base adjustment and
 `--cpp-virtual ALIAS=SLOT:SYMBOL` for a method slot counted from that
 subobject's vtable address point. Use a complete destructor for destruction
-in place. The current MinGW modes cover scalar, pointer, reference and supported
-trivial-record signatures. Nontrivial by-value signatures and member pointers
-require their own GNU ABI handling.
+in place. Version 21 adds these GNU C++ ABI modes:
+
+- `--cpp-this ALIAS=vtable:ENTRY:OFFSET` reads a signed virtual-base offset
+  from `ENTRY` bytes before the current vtable address point, then applies
+  the final `OFFSET`. Supply the negative, eight-byte-aligned entry from
+  the class layout that matches the DLL. When dispatching through a virtual
+  base, the method slot is relative to that base's address point.
+- `--cpp-member ALIAS=itanium` calls a MinGW-w64 x64 member function pointer.
+  Pass the object address followed by the address of the member pointer
+  representation. The representation supplies the receiver adjustment and
+  the code address or virtual slot.
+- `--cpp-value ALIAS` supports indirect GNU by-value parameters and results.
+  Construct each argument temporary in aligned storage before calling.
+  The **caller** destroys the temporary and releases its storage after the
+  call. Result storage comes first for free or static functions and immediately
+  after the receiver in the Thava call to an instance method. The caller
+  destroys the returned object. Use the DLL's toolchain and standard-library
+  configuration for types such as `std::string`.
 
 To catch C++ exceptions, export a fixed-signature `extern "C" int ... noexcept`
 wrapper from the DLL and select it with `--cpp-guard NAME`. The header

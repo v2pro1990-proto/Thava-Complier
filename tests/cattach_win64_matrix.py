@@ -174,6 +174,37 @@ def verify_cpp20(compiler, converter, work):
                         reference, mode], cwd=work, check=True)
 
 
+def mingw_header_flags(work):
+    search = subprocess.run(["g++", "-E", "-x", "c++", "-v", "-"], cwd=work, input="",
+                            text=True, capture_output=True, check=True).stderr
+    _, marker, includes = search.partition("#include <...> search starts here:")
+    paths, end, _ = includes.partition("End of search list.")
+    if not marker or not end or not paths.strip():
+        raise RuntimeError("Could not read the MinGW C++ include paths.")
+    return [flag for path in paths.splitlines() if path.strip() for flag in ("-isystem", path.strip())]
+
+
+def verify_cpp21(compiler, converter, work):
+    source = TESTS / "cattach_cpp19_fixture.cpp"
+    metadata = TESTS / "cattach_cpp21_fixture.thdmeta"
+    dll = work / "cpp19_fixture.dll"
+    import_lib = work / "libcpp21_fixture.dll.a"
+    reference = work / "cpp21-reference.exe"
+    flags = ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-static-libstdc++", "-static-libgcc"]
+    run([*flags, "-shared", source, "-Xlinker", "--out-implib", "-Xlinker", import_lib,
+         "-o", dll], work)
+    run([*flags, "-DTHAVA_CPP19_REFERENCE", source, import_lib, "-o", reference], work)
+    if converter:
+        generated = work / metadata.name
+        run([converter, "win-x64", source.with_suffix(".hpp"), dll, generated, "--mingw",
+             *cpp19_converter_args(metadata), "--", *mingw_header_flags(work)], work)
+        if generated.read_text(encoding="utf-8") != metadata.read_text(encoding="utf-8"):
+            raise RuntimeError("MinGW v21 metadata differs from the checked-in sidecar.")
+        metadata = generated
+    subprocess.run([sys.executable, TESTS / "cattach_cpp19_verify.py", compiler, metadata,
+                    dll, reference, "--mingw"], cwd=work, check=True)
+
+
 def audit_dll(compiler, converter, name, header, dll, includes, link_lib, signatures, work, report):
     local_dll = work / dll.name
     if name == "sdl3":
@@ -253,6 +284,7 @@ def main():
         if not args.real_only:
             verify_fixtures(compiler, converter, args.require_avx, work)
             verify_cpp20(compiler, converter, work)
+            verify_cpp21(compiler, converter, work)
 
         summaries = []
         if converter:

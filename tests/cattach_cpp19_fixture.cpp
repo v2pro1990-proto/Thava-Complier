@@ -23,7 +23,7 @@ int main() {
         const int moveResult = consume(std::move(source));
         std::printf("%d %d %d\n", moveResult, source.get(), counts());
         Tracked result = make(11);
-        std::printf("%d %d\n", result.get(), counts());
+        std::printf("%d %d\n", (result.*tracked_pointer())(), counts());
         Tracked changed = both.transform(result, 3);
         std::printf("%d %d\n", changed.get(), counts());
     }
@@ -51,6 +51,10 @@ Tracked::Tracked(const Tracked& other) noexcept : value(other.value) { ++copied;
 Tracked::Tracked(Tracked&& other) noexcept : value(std::exchange(other.value, -1)) { ++moved; ++alive; }
 Tracked::~Tracked() noexcept { ++dropped; --alive; }
 int Tracked::get() const noexcept { return value; }
+const TrackedPM& tracked_pointer() noexcept {
+    static const TrackedPM member = &Tracked::get;
+    return member;
+}
 Tracked make(int value) noexcept { return Tracked(value); }
 int consume(Tracked item) noexcept { return item.get() * 2; }
 int counts() noexcept { return 10000 * constructed + 1000 * copied + 100 * moved + 10 * dropped + alive; }
