@@ -1,0 +1,39 @@
+thava-c-abi 24
+target win-x64
+library msvc24_fixture.dll
+record Point 8 4 x i32 0 y i32 4
+record __m128 16 16 x f32 0 y f32 4 z f32 8 w f32 12
+record VectorPair 32 16 first record:__m128 0 second record:__m128 16
+fn abi24_array_input abi24_array_input ptr
+fn abi24_array_sum abi24_array_sum i32 ptr
+fn abi24_const_slots abi24_const_slots ptr
+fn abi24_copies abi24_copies i32
+fn abi24_fields abi24_fields ptr
+fn abi24_general_field abi24_general_field ptr i32
+fn abi24_general_owner abi24_general_owner ptr
+fn abi24_owner abi24_owner ptr
+fn abi24_point abi24_point ptr
+fn abi24_slots abi24_slots ptr
+fn abi24_small_get abi24_small_get i32 ptr
+fn abi24_value abi24_value ptr
+fn abi24_variadic abi24_variadic ptr
+fn abi24_vector abi24_vector ptr
+fn abi24_virtual_field abi24_virtual_field ptr i32
+fn abi24_virtual_owner abi24_virtual_owner ptr
+cppvcmethod invoke_value ?value@Owner@msvc24@@QEBQ?AUSmall@2@UVectorPair@2@U32@T__m128@@N@Z void pmf:single ptr ptr obj:4 hva:VectorPair obj:4 vec:__m128 f64
+cppmethod invoke_variadic ?variadic@Owner@msvc24@@QEBAHHZZ i32 pmf:single ptr ptr i32 ...
+cppvcmethod invoke_vector ?vector@Owner@msvc24@@QEBQHT__m128@@HNH@Z i32 pmf:single ptr ptr vec:__m128 i32 f64 i32
+cppmethod small_copy ??0Small@msvc24@@QEAA@AEBU01@@Z void ptr ptr
+cppfn small_in ?small_in@msvc24@@YAHUSmall@1@@Z i32 obj:4
+cppfn small_out ?small_out@msvc24@@YA?AUSmall@1@H@Z void obj:4 i32
+cppdata const_slots ms-offset arraybytes:12 ro
+cppdata general_field ms-general i32 rw
+cppdata point ms-offset record:Point rw
+cppdata slots ms-offset arraybytes:12 rw
+cppdata virtual_field ms-virtual:8 i32 rw
+const invoke_value_result_align 4
+const invoke_value_result_size 4
+const small_copy_align 4
+const small_copy_size 4
+const small_out_result_align 4
+const small_out_result_size 4

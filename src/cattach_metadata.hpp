@@ -27,7 +27,7 @@ struct CAttachType {
     }
 };
 
-enum class CAttachDataMember { None, Itanium, Microsoft };
+enum class CAttachDataMember { None, Itanium, Microsoft, MicrosoftVirtual, MicrosoftGeneral };
 
 struct CAttachFunction {
     std::string dll;
@@ -46,6 +46,7 @@ struct CAttachFunction {
     int cppMemberVbptr = 0;
     int cppStructorFlag = -1;
     CAttachDataMember cppData = CAttachDataMember::None;
+    int cppDataArrayBytes = 0;
 
     bool acceptsArgumentCount(size_t count) const {
         return count <= cAttachMaxCallArgs && (variadic ? count >= params.size() : count == params.size());
@@ -313,7 +314,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool combinedCpp = line == "thava-c-abi 23";
+    const bool msvcExtras = line == "thava-c-abi 24";
+    const bool combinedCpp = msvcExtras || line == "thava-c-abi 23";
     const bool dataMembers = combinedCpp || line == "thava-c-abi 22";
     const bool gnuObjects = dataMembers || line == "thava-c-abi 21";
     const bool cppInterop = gnuObjects || line == "thava-c-abi 20";
@@ -335,7 +337,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 23.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 24.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -485,18 +487,42 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             if (!(record >> name >> mode >> result >> access) || !cAttachIdentifier(name) ||
                 (access != "ro" && access != "rw") || (record >> extra))
                 error("invalid C++ data member record.");
-            const auto model = mode == "itanium" ? CAttachDataMember::Itanium :
+            auto model = mode == "itanium" ? CAttachDataMember::Itanium :
                 mode == "ms-offset" ? CAttachDataMember::Microsoft : CAttachDataMember::None;
+            const auto number = [&](const std::string& str, const char* message) {
+                if (str.empty() || str.size() > 9 || str.find_first_not_of("0123456789") != std::string::npos)
+                    error(message);
+                return std::stoi(str);
+            };
+            int vbptr = 0;
+            if (msvcExtras && mode.rfind("ms-virtual:", 0) == 0) {
+                model = CAttachDataMember::MicrosoftVirtual;
+                vbptr = number(mode.substr(11), "invalid C++ data member virtual base pointer offset.");
+                if (vbptr % 8 != 0) error("invalid C++ data member virtual base pointer alignment.");
+            }
+            if (msvcExtras && mode == "ms-general") model = CAttachDataMember::MicrosoftGeneral;
             if (model == CAttachDataMember::None) error("invalid C++ data member representation.");
-            const auto field = parseCAttachType(result, true, input.span, false);
-            if (field.type == ThavaType::VOID) error("invalid C++ data member type.");
+            const bool aggregates = msvcExtras && model != CAttachDataMember::Itanium;
             const CAttachType handle{ThavaType::INT, 64};
+            int arrayBytes = 0;
+            CAttachType field;
+            if (aggregates && result.rfind("arraybytes:", 0) == 0) {
+                arrayBytes = number(result.substr(11), "invalid C++ data member array size.");
+                if (arrayBytes <= 0 || arrayBytes > cAttachMaxRecordSize)
+                    error("invalid C++ data member array size.");
+                field = handle;
+            } else {
+                field = parseCAttachType(result, true, input.span, false, aggregates ? &declaredRecords : nullptr);
+            }
+            if (field.type == ThavaType::VOID) error("invalid C++ data member type.");
             const auto add = [&](const std::string& suffix, CAttachType returned,
                                  std::vector<CAttachType> parameters) {
                 const auto key = cAttachImportKey(input.path, name + suffix);
                 if (cAttachImportExists(key)) error("duplicate C++ data member accessor " + name + suffix + ".");
                 CAttachFunction accessor{dll, {}, returned, std::move(parameters)};
                 accessor.cppData = model;
+                accessor.cppMemberVbptr = vbptr;
+                accessor.cppDataArrayBytes = arrayBytes;
                 g_cMetadataFunctions.emplace(key, std::move(accessor));
             };
             add("_get", field, {handle, handle});
@@ -559,7 +585,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                     continue;
                 }
                 if (param.rfind("pmf:", 0) == 0) {
-                    if (signature.cppMember != CAttachMemberPointer::None || cppVirtual || vectorcall)
+                    if (signature.cppMember != CAttachMemberPointer::None || cppVirtual || (vectorcall && !msvcExtras))
                         error("invalid C++ member pointer dispatch.");
                     signature.cppMember = cAttachParseMember(std::string_view(param).substr(4), signature.cppMemberVbptr);
                     if (signature.cppMember == CAttachMemberPointer::None ||
@@ -582,7 +608,9 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 }
             }
             if (variadicSignatures && !vectorcall && !cppGuard && (!cpp || specialCpp) && param == "...") {
-                if (signature.params.size() <= static_cast<size_t>(cppReceiver) || (record >> param))
+                const size_t implicit = static_cast<size_t>(cppReceiver) +
+                    (signature.cppMember != CAttachMemberPointer::None);
+                if (signature.params.size() <= implicit || (record >> param))
                     error("expected ... after the fixed C parameters.");
                 signature.variadic = true;
                 break;
@@ -610,7 +638,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             error("invalid C++ receiver signature.");
         if (signature.cppMember != CAttachMemberPointer::None &&
             (signature.params.size() < 2 || !signature.params[1].isPointerHandle() ||
-             signature.variadic || signature.cppStructorFlag >= 0 || hasThis))
+             (signature.variadic && (!msvcExtras || mingw)) || signature.cppStructorFlag >= 0 || hasThis))
             error("invalid C++ member pointer parameters.");
         if (signature.gnuMemberResult) {
             const bool memberPointer = signature.cppMember != CAttachMemberPointer::None;

@@ -1291,12 +1291,20 @@ declared pointer owner. C++ can convert a base member pointer to a derived
 owner before publishing it, including when the member belongs to a secondary
 base. Thava applies the offset and reads or writes the field in Native code.
 
-Supported values are scalar fields. The converter supports the GNU x64 offset
-representation and the four-byte MSVC representation for single or multiple
-inheritance. The MSVC and MinGW-w64 GCC configurations in the fixture use
-a signed offset of -1 for a null member pointer. MSVC representations with
-virtual-base adjustment fields require additional layout support. Thava checks the object pointer, the address of
-the member pointer and the encoded C++ null value before accessing the field.
+Version 22 supports scalar fields in the GNU x64 offset representation and
+the four-byte MSVC representation for single or multiple inheritance.
+Version 24 adds the MSVC virtual and general representations. For the
+eight-byte virtual representation, supply the byte offset of the owner's
+virtual base pointer with `--cpp-data ALIAS=TYPEDEF@VBPTR`. The twelve-byte
+general representation carries this offset in the member-pointer bytes.
+Thava checks the object pointer, the storage address and the encoded null
+value before accessing the field.
+
+Version 24 also supports MSVC pointers to fixed-layout C-compatible record
+fields and fixed-size scalar array fields within the metadata size limits.
+Record getters return a copy. Array getters return a borrowed address that
+is valid while the field storage is alive. An array setter copies the full
+field size from a readable source address. A const field has only a getter.
 
 #### Combined C++ signatures on Windows x64
 
@@ -1314,11 +1322,18 @@ Metadata version 23 adds support for these combinations:
   pointer. SIMD and homogeneous vector aggregate parameters keep their
   `__vectorcall` register mapping.
 
-Construct argument temporaries in aligned storage. MSVC destroys the
-parameter temporary inside the DLL, and MinGW requires the caller to destroy
-it after return. The caller invokes the destructor of the returned object
-when finished with the result. Member pointers that themselves use
-`__vectorcall` are outside these combinations.
+Version 24 accepts MSVC member function pointers with `__vectorcall` or
+the default variadic convention. The Thava-only pointer storage argument
+does not occupy a machine argument slot. For a variadic method the declared
+method must have a fixed parameter before `...`. The backend applies C
+default argument promotions to the extra arguments.
+
+Version 24 also accepts indirect 1-, 2-, 4- and 8-byte MSVC C++ values with
+a user-provided copy or move constructor and a trivial destructor.
+Construct argument temporaries in aligned storage. For nontrivial
+destructors, the MSVC callee destroys the parameter temporary and MinGW
+requires the caller to destroy it after return. The caller destroys any
+returned object that requires destruction.
 
 #### C++ exceptions crossing Native Win64 frames
 

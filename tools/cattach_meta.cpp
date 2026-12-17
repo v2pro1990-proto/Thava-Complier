@@ -401,11 +401,14 @@ struct ParseResult {
     bool mingw = false;
     bool gnuObjects = false;
     bool combinedCpp = false;
+    bool msvcExtras = false;
     std::set<std::string> cppGuards;
     struct DataMemberAlias {
         std::string declaration;
         std::string record;
         bool readOnly = false;
+        int vbptr = -1;
+        std::map<std::string, std::string> layouts{};
     };
     std::map<std::string, DataMemberAlias> cppData;
     const std::set<std::string>* listCppExports = nullptr;
@@ -565,9 +568,9 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         if (thisAdjustment != output.cppThis.end() && (!member || constructor))
             return reject("--cpp-this requires an instance method or destructor");
         if (memberPointer != output.cppMembers.end() &&
-            (!method || !member || vectorcall || variadic || selected.virtualSlot != -1 ||
-             thisAdjustment != output.cppThis.end()))
-            return reject("--cpp-member requires a fixed instance method signature and no separate receiver adjustment");
+            (!method || !member || (output.mingw && (vectorcall || variadic)) ||
+             selected.virtualSlot != -1 || thisAdjustment != output.cppThis.end()))
+            return reject("--cpp-member requires an instance method and no separate receiver adjustment");
         if (selected.virtualSlot != -1 && ((!method && !destructor) || !clang_CXXMethod_isVirtual(cursor)))
             return reject("--cpp-virtual requires a virtual C++ method or destructor declaration");
         if (virtualDestructor && (selected.virtualSlot == -2 || vectorcall))
@@ -617,14 +620,25 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
                 const auto alignment = clang_Type_getAlignOf(value);
                 if (bytes <= 0 || alignment <= 0 || alignment > (1 << 20)) return std::string{};
                 if (bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8) {
-                    // Small non-POD values can still have a register ABI. Require
-                    // a user-provided destructor before treating one as indirect.
+                    // A small non-POD value can still travel in a register.
+                    // Inspect the special members that affect the call ABI.
                     const auto definition = clang_getCursorDefinition(clang_getTypeDeclaration(value));
-                    const bool indirect = clang_visitChildren(definition, [](CXCursor child, CXCursor, CXClientData) {
+                    const bool destructor = clang_visitChildren(definition, [](CXCursor child, CXCursor, CXClientData) {
                         return clang_getCursorKind(child) == CXCursor_Destructor &&
                             !clang_CXXMethod_isDefaulted(child) ? CXChildVisit_Break : CXChildVisit_Continue;
                     }, nullptr);
-                    if (!indirect) return std::string{};
+                    if (!destructor) {
+                        const bool indirect = !output.mingw && clang_visitChildren(definition,
+                            [](CXCursor child, CXCursor, CXClientData) {
+                                return clang_getCursorKind(child) == CXCursor_Constructor &&
+                                    (clang_CXXConstructor_isCopyConstructor(child) ||
+                                     clang_CXXConstructor_isMoveConstructor(child)) &&
+                                    !clang_CXXMethod_isDefaulted(child) && !clang_CXXMethod_isDeleted(child) ?
+                                    CXChildVisit_Break : CXChildVisit_Continue;
+                            }, nullptr);
+                        if (!indirect) return std::string{};
+                        output.msvcExtras = true;
+                    }
                 }
                 objectStorage = true;
                 if (result) {
@@ -663,6 +677,7 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         if (count + member + extra > cAttachMaxCallArgs) return reject("too many C++ ABI parameters");
         if (explicitValues && !objectStorage) return reject("--cpp-value found no supported nontrivial by-value object");
         if (variadic) record += " ...";
+        output.msvcExtras |= memberPointer != output.cppMembers.end() && (vectorcall || variadic);
         output.combinedCpp |= (vectorcall && objectStorage) ||
             (memberPointer != output.cppMembers.end() && objectResult);
         output.gnuObjects |= output.mingw && (objectStorage || adjustment.vtable ||
@@ -694,20 +709,46 @@ CXChildVisitResult visitDataMemberAlias(CXCursor cursor, ParseResult& output) {
         const auto type = clang_getCanonicalType(clang_getCursorType(cursor));
         if (type.kind != CXType_MemberPointer) return reject("expected a C++ data member pointer alias");
         const auto field = clang_getCanonicalType(clang_getPointeeType(type));
-        const auto scalar = abiType(field, true);
-        if (scalar.empty() || scalar == "void")
-            return reject("expected a scalar C++ data member pointer");
+        auto encoding = abiType(field, true);
+        if (!output.mingw && encoding.empty()) {
+            encoding = abiRecord(field, entry.layouts, false, &output.pointerTypes);
+            if (field.kind == CXType_ConstantArray) {
+                const auto element = clang_getCanonicalType(clang_getArrayElementType(field));
+                const auto bytes = clang_Type_getSizeOf(field);
+                if (!abiType(element, true).empty() && bytes > 0 && bytes <= cAttachMaxRecordSize) {
+                    encoding = "arraybytes:" + std::to_string(bytes);
+                    entry.readOnly = clang_isConstQualifiedType(element);
+                }
+            }
+            if (!encoding.empty()) output.msvcExtras = true;
+        }
+        if (encoding.empty() || encoding == "void")
+            return reject("unsupported C++ data member type");
         const auto width = clang_Type_getSizeOf(type);
-        if (width != (output.mingw ? 8 : 4))
-            return reject("unsupported C++ data member pointer representation");
         const auto owner = clang_getTypeDeclaration(clang_Type_getClassType(type));
         const auto definition = clang_getCursorDefinition(owner);
         if (clang_Cursor_isNull(definition))
             return reject("expected a complete C++ data member pointer owner");
-        const char* mode = output.mingw ? "itanium" : "ms-offset";
-        entry.readOnly = clang_isConstQualifiedType(field);
+        std::string mode;
+        if (output.mingw && width == 8 && entry.vbptr < 0) {
+            mode = "itanium";
+        } else if (!output.mingw && width == 4 && entry.vbptr < 0) {
+            mode = "ms-offset";
+        } else if (!output.mingw && width == 8) {
+            if (entry.vbptr < 0 || entry.vbptr % 8 != 0 ||
+                entry.vbptr + 8 > clang_Type_getSizeOf(clang_getCursorType(definition)))
+                return reject("MSVC virtual data member pointer requires TYPEDEF@VBPTR byte offset");
+            mode = "ms-virtual:" + std::to_string(entry.vbptr);
+            output.msvcExtras = true;
+        } else if (!output.mingw && width == 12 && entry.vbptr < 0) {
+            mode = "ms-general";
+            output.msvcExtras = true;
+        } else {
+            return reject("unsupported C++ data member pointer representation");
+        }
+        entry.readOnly = entry.readOnly || clang_isConstQualifiedType(field);
         const char* access = entry.readOnly ? "ro" : "rw";
-        entry.record = "cppdata " + alias + " " + mode + " " + scalar + " " + access;
+        entry.record = "cppdata " + alias + " " + mode + " " + encoding + " " + access;
     }
     return CXChildVisit_Continue;
 }
@@ -1029,7 +1070,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-data ALIAS=TYPEDEF]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-data ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -1080,6 +1121,15 @@ void generate(int argc, char** argv) {
             if (equal == std::string::npos || !identifier(alias))
                 throw std::runtime_error("expected ALIAS=TYPEDEF for --cpp-data");
             auto declaration = value.substr(equal + 1);
+            int vbptr = -1;
+            if (const auto at = declaration.find('@'); at != std::string::npos) {
+                const auto offset = declaration.substr(at + 1);
+                if (offset.empty() || offset.size() > 9 ||
+                    offset.find_first_not_of("0123456789") != std::string::npos)
+                    throw std::runtime_error("--cpp-data requires a decimal VBPTR byte offset");
+                vbptr = std::stoi(offset);
+                declaration.erase(at);
+            }
             if (declaration.rfind("::", 0) == 0) declaration.erase(0, 2);
             std::size_t start = 0;
             for (;;) {
@@ -1089,7 +1139,7 @@ void generate(int argc, char** argv) {
                 if (end == std::string::npos) break;
                 start = end + 2;
             }
-            if (!result.cppData.emplace(alias, ParseResult::DataMemberAlias{declaration, {}}).second)
+            if (!result.cppData.emplace(alias, ParseResult::DataMemberAlias{declaration, {}, false, vbptr}).second)
                 throw std::runtime_error("duplicate --cpp-data alias " + alias);
             continue;
         }
@@ -1301,6 +1351,11 @@ void generate(int argc, char** argv) {
     for (const auto& [alias, entry] : result.cppData) {
         if (entry.record.empty())
             throw std::runtime_error("C++ data member pointer alias not found: " + entry.declaration);
+        for (const auto& [typeName, layout] : entry.layouts) {
+            const auto [previous, fresh] = recordLayouts.emplace(typeName, layout);
+            if (!fresh && previous->second != layout)
+                throw std::runtime_error("conflicting C record layouts for " + typeName);
+        }
         for (const auto* suffix : {"_get", "_set"}) {
             if (entry.readOnly && std::string_view(suffix) == "_set") continue;
             const auto name = alias + suffix;
@@ -1368,7 +1423,7 @@ void generate(int argc, char** argv) {
         return cAttachImportOrdinal(entry.symbol) || entry.record.rfind("cppvc", 0) == 0 ||
             (entry.cpp && entry.record.size() >= 4 && entry.record.compare(entry.record.size() - 4, 4, " ...") == 0);
     });
-    const int version = result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

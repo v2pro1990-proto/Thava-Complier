@@ -6793,19 +6793,25 @@ public:
 
     static std::vector<std::vector<x86::Xmm>> vectorcallRegisters(const CAttachFunction& info) {
         if (!info.vectorcall) return {};
-        std::vector<std::vector<x86::Xmm>> args(info.params.size());
+        const bool memberPointer = info.cppMember != CAttachMemberPointer::None;
+        const auto parameter = [&](size_t index) -> const CAttachType& {
+            return info.params[index + (memberPointer && index >= 1)];
+        };
+        const auto count = info.params.size() - memberPointer;
+        std::vector<std::vector<x86::Xmm>> args(count);
         bool used[6]{};
         // Reserve positional SIMD registers before assigning any HVA.
-        for (size_t i = 0; i < std::min<size_t>(6, info.params.size()); ++i) {
-            const auto& param = info.params[i];
+        // The address of a member pointer is a Thava-only argument.
+        for (size_t i = 0; i < std::min<size_t>(6, count); ++i) {
+            const auto& param = parameter(i);
             if (param.type == ThavaType::FLOAT || param.type == ThavaType::DOUBLE) used[i] = true;
             else if (param.vectorCount && !param.homogeneousVectors) {
                 args[i].push_back(static_cast<x86::Xmm>(i));
                 used[i] = true;
             }
         }
-        for (size_t i = 0; i < info.params.size(); ++i) {
-            const auto& param = info.params[i];
+        for (size_t i = 0; i < count; ++i) {
+            const auto& param = parameter(i);
             if (!param.homogeneousVectors || static_cast<unsigned>(std::count(used, used + 6, false)) < param.vectorCount)
                 continue;
             for (size_t reg = 0; reg < 6 && args[i].size() < param.vectorCount; ++reg) {
@@ -6901,15 +6907,60 @@ public:
         enc.mov_rm_rbp(R10, storage);
         requireCAttachAddress(R10, "C++ data member pointer storage cannot be null.");
         const bool itanium = info.cppData == CAttachDataMember::Itanium;
-        readCWord(RAX, R10, 0, itanium ? 8 : 4, true);
+        const bool general = info.cppData == CAttachDataMember::MicrosoftGeneral;
+        const bool usesVbtable = general || info.cppData == CAttachDataMember::MicrosoftVirtual;
         const auto valid = enc.createLabel();
-        enc.cmp_ri32(RAX, -1);
+        if (usesVbtable) {
+            enc.mov_rr(RAX, R11);
+            readCWord(R11, R10, general ? 8 : 4, 4, true);
+            enc.cmp_ri32(R11, -1);
+        } else {
+            readCWord(RAX, R10, 0, itanium ? 8 : 4, true);
+            enc.cmp_ri32(RAX, -1);
+        }
         enc.jne(valid);
         emitThrowCall(nullptr, nullptr, "Cannot use a null C++ data member pointer.");
         enc.bindLabel(valid);
+        if (usesVbtable) {
+            const auto adjusted = enc.createLabel();
+            if (general) {
+                enc.test_rr(R11, R11);
+                enc.je(adjusted);
+                readCWord(R10, R10, 4, 4, true);
+            } else {
+                enc.mov_ri64(R10, info.cppMemberVbptr);
+            }
+            adjustCppVirtualBase();
+            enc.bindLabel(adjusted);
+            enc.mov_rr(R11, RAX);
+            enc.mov_rm_rbp(R10, storage);
+            readCWord(RAX, R10, 0, 4, true);
+        }
         enc.add_rr(R11, RAX);
 
-        if (floating(field.type)) {
+        const bool isRecord = !field.recordName.empty();
+        if (isRecord || info.cppDataArrayBytes) {
+            if (!write && !isRecord) {
+                enc.mov_rr(RAX, R11);
+            } else {
+                const int bytes = isRecord ? g_cRecordLayouts.at(field.recordName).totalSize : info.cppDataArrayBytes;
+                pe.addImport("msvcrt.dll", "memmove");
+                if (write) {
+                    enc.mov_rm_rbp(RDX, value);
+                    requireCAttachAddress(RDX, "C++ data member source cannot be null.");
+                    enc.mov_rr(RCX, R11);
+                } else {
+                    enc.mov_mr_rbp(receiver, R11);
+                    enc.mov_ri64(RCX, bytes);
+                    enc.call_iat_func("malloc");
+                    requireCAttachAddress(RAX, "Could not allocate C++ data member result.");
+                    enc.mov_rr(RCX, RAX);
+                    enc.mov_rm_rbp(RDX, receiver);
+                }
+                enc.mov_ri64(R8, bytes);
+                enc.call_iat_func("memmove");
+            }
+        } else if (floating(field.type)) {
             if (write) {
                 enc.movsd_rm_rbp(XMM0, value);
                 if (field.type == ThavaType::FLOAT) {
@@ -7123,7 +7174,7 @@ public:
         for (size_t i = 0; i < slots.size(); ++i) {
             if (i < vectorArgs.size() && !vectorArgs[i].empty()) {
                 enc.mov_rm_rbp(RAX, slots[i].offset);
-                const int width = info.params[i].vectorBytes;
+                const int width = info.params[i + (memberPointerSlot && i >= 1)].vectorBytes;
                 for (size_t lane = 0; lane < vectorArgs[i].size(); ++lane)
                     enc.movups_rm(vectorArgs[i][lane], RAX, static_cast<int32_t>(lane * width), width == 32);
             } else if (slots[i].floating && i < simdLimit) {

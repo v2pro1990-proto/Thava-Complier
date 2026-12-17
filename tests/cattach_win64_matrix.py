@@ -16,6 +16,7 @@ from cattach_cpp19_verify import cpp19_converter_args
 from cattach_cpp20_verify import converter_args as cpp20_converter_args
 from cattach_cpp22_verify import converter_args as cpp22_converter_args
 from cattach_cpp23_verify import converter_args as cpp23_converter_args
+from cattach_msvc24_verify import converter_args as msvc24_converter_args, verify as verify_msvc24_calls
 
 
 TESTS = Path(__file__).resolve().parent
@@ -236,11 +237,35 @@ def verify_cpp22(compiler, converter, work):
                 raise RuntimeError(f"{basename} metadata differs from the checked-in sidecar.")
             invalid = run([*command, work / f"{basename}-invalid.thdmeta", *options,
                            "--cpp-data", "method=field_test::Method"], work, check=False)
-            if invalid.returncode == 0 or "expected a scalar C++ data member pointer" not in invalid.stderr:
+            if invalid.returncode == 0 or "unsupported C++ data member type" not in invalid.stderr:
                 raise RuntimeError(f"Member-function pointer accepted as data: {invalid}")
             metadata = generated
         subprocess.run([sys.executable, TESTS / "cattach_cpp22_verify.py", compiler, metadata, dll, reference],
                        cwd=work, check=True)
+
+
+def verify_msvc24(compiler, converter, work):
+    source = TESTS / "cattach_msvc24_fixture.cpp"
+    dll = work / "msvc24_fixture.dll"
+    reference = work / "msvc24_fixture-reference.exe"
+    metadata = source.with_suffix(".thdmeta")
+    msvc = [flag for flag in MSVC if flag != "/std:c17"] + ["/std:c++17", "/EHsc"]
+    run([*msvc, "/LD", source, f"/Fe:{dll.name}"], work)
+    run([*msvc, "/DTHAVA_MSVC24_REFERENCE", source, dll.with_suffix(".lib"), f"/Fe:{reference.name}"], work)
+    if converter:
+        generated = work / metadata.name
+        base = [converter, "win-x64", source.with_suffix(".hpp"), dll, generated]
+        flags = ["--", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]
+        options = msvc24_converter_args(metadata)
+        run([*base, *options, *flags], work)
+        if generated.read_text(encoding="utf-8") != metadata.read_text(encoding="utf-8"):
+            raise RuntimeError("MSVC v24 metadata differs from the checked-in sidecar.")
+        metadata = generated
+        bad_options = [arg.replace("msvc24::VirtualField@8", "msvc24::VirtualField") for arg in options]
+        rejected = run([*base[:-1], work / "invalid-msvc24.thdmeta", *bad_options, *flags], work, check=False)
+        if rejected.returncode == 0 or "TYPEDEF@VBPTR" not in rejected.stderr:
+            raise RuntimeError(f"MSVC virtual data member accepted without a vbptr offset: {rejected}")
+    verify_msvc24_calls(compiler, metadata, dll, reference)
 
 
 def verify_cpp23(compiler, converter, work):
@@ -387,6 +412,7 @@ def main():
             verify_cpp21(compiler, converter, work)
             verify_cpp22(compiler, converter, work)
             verify_cpp23(compiler, converter, work)
+            verify_msvc24(compiler, converter, work)
             verify_unwind(compiler, converter, work)
 
         summaries = []
