@@ -5370,11 +5370,9 @@ public:
             if (flexible) {
                 emitAllocateCFlexibleRecord(sinfo, capacitySlot);
             } else if (temporaryCRecord) {
-                const auto area = allocateCRecordTemp(sinfo.totalSize, sinst->span);
-                enc.lea_rm_rbp(x86::RAX, area);
+                emitCRecordTemp(x86::RAX, sinfo.totalSize, sinfo.cAlignment, sinst->span);
             } else {
-                enc.mov_ri64(x86::RCX, sinfo.totalSize);
-                enc.call_iat_func("malloc");
+                emitCRecordAllocation(sinfo.totalSize, sinfo.cAlignment);
             }
             currentFrameOffset -= 8;
             if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
@@ -6582,6 +6580,28 @@ public:
         return currentFrameOffset;
     }
 
+    void emitCRecordTemp(x86::Reg dest, int size, int alignment, SourceSpan span) {
+        const int padding = std::max(0, alignment - 16);
+        const auto area = allocateCRecordTemp(size + padding, span);
+        enc.lea_rm_rbp(dest, area + padding);
+        if (padding) enc.and_ri(dest, -alignment);
+    }
+
+    void emitCRecordAllocation(int size, int alignment) {
+        using namespace x86;
+        enc.mov_ri64(RCX, size);
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            if (alignment > 16) {
+                pe.addImport("msvcrt.dll", "_aligned_malloc");
+                enc.mov_ri64(RDX, alignment);
+                enc.call_iat_func("_aligned_malloc");
+                requireCAttachAddress(RAX, "Could not allocate aligned C record storage.");
+                return;
+            }
+        }
+        enc.call_iat_func("malloc");
+    }
+
     static bool cCallbackTypeMatches(const CAttachType& type, ThavaType actual, const std::string& width) {
         if (type.type != actual) return false;
         if (actual == ThavaType::CUSTOM) return (type.pointerName.empty() ? type.recordName : type.pointerName) == width;
@@ -6951,8 +6971,9 @@ public:
     ThavaType emitCAttachCallback(ASTNode* argument, const std::vector<CAttachType>& signature,
                                   const CAttachFunction* namedSignature = nullptr) {
         using namespace x86;
-        if (namedSignature && namedSignature->variadic)
-            diag::fail("A variadic C function pointer must come from C or an address.", argument->span);
+        const bool variadic = namedSignature && namedSignature->variadic;
+        if (variadic && signature.size() - 1 > cAttachMaxCallArgs)
+            diag::fail("Too many parameters to adapt a variadic Win64 callback.", argument->span);
         const auto* name = dynamic_cast<const VarNode*>(argument);
         const auto fn = name ? functions.find(name->getName()) : functions.end();
         if (fn == functions.end() || !fn->second.declaration)
@@ -6973,7 +6994,8 @@ public:
             return type.vectorBytes == 32;
         });
         if (usesAvx) emitRequireCAttachAvx();
-        std::string abiKey = vectorcall ? "vector:" : "";
+        const bool objectResult = namedSignature && namedSignature->cppCallbackObjectResult;
+        std::string abiKey = vectorcall ? "vector:" : variadic ? "variadic:" : objectResult ? "cpp-object:" : "";
         for (const auto& type : signature) {
             abiKey += std::to_string(static_cast<int>(type.type)) + ":" + std::to_string(type.bits) +
                       (type.signedInteger ? "s:" : type.unsigned64 ? "u:" : ":") + type.recordName +
@@ -6999,6 +7021,8 @@ public:
         const auto count = signature.size() - 1;
         const auto* namedSignature = thunk.namedSignature;
         const bool vectorcall = namedSignature && namedSignature->vectorcall;
+        const bool variadic = namedSignature && namedSignature->variadic;
+        const bool objectResult = namedSignature && namedSignature->cppCallbackObjectResult;
         const auto fp = [](ThavaType type) { return type == ThavaType::FLOAT || type == ThavaType::DOUBLE; };
         const bool usesAvx = std::any_of(signature.begin(), signature.end(), [](const CAttachType& type) {
             return type.vectorBytes == 32;
@@ -7029,17 +7053,28 @@ public:
         prologue.allocationEnd = static_cast<uint8_t>(enc.code.size() - prologue.begin);
         constexpr int resultSlot = -savedBytes - 8;
         const auto paramSlot = [first = resultSlot - 8](size_t index) { return first - static_cast<int32_t>(index * 8); };
-        if (indirectResult) enc.mov_mr_rbp(resultSlot, RCX);
+        if (indirectResult || objectResult) enc.mov_mr_rbp(resultSlot, RCX);
 
         constexpr Reg gp[] = {RCX, RDX, R8, R9};
         constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
         const size_t simdLimit = vectorcall ? 6 : 4;
+        // Home the variadic register arguments next to the caller's stack arguments.
+        // Win64 duplicates variadic floating-point arguments in the matching GP registers.
+        const auto argumentOffset = [](size_t ordinal) { return static_cast<int32_t>(16 + ordinal * 8); };
+        const size_t firstVariadic = variadic ? count - 1 + static_cast<size_t>(indirectResult) : 0;
+        if (variadic)
+            for (size_t i = firstVariadic; i < 4; ++i)
+                enc.mov_mr_rbp(argumentOffset(i), gp[i]);
+
         // Capture the incoming ABI slots before malloc or memmove can clobber them.
         for (size_t i = 0; i < count; ++i) {
             const auto& param = signature[i + 1];
-            const size_t incoming = i + (indirectResult ? 1 : 0);
+            const size_t incoming = i + static_cast<size_t>(indirectResult);
             const auto slot = paramSlot(i);
-            if (vectorSlots[i]) {
+            if (variadic && i + 1 == count) {
+                enc.lea_rm_rbp(RAX, argumentOffset(firstVariadic));
+                enc.mov_mr_rbp(slot, RAX);
+            } else if (vectorSlots[i]) {
                 const auto& registers = vectorRegisters[i];
                 for (size_t lane = 0; lane < registers.size(); ++lane) {
                     const auto offset = static_cast<int32_t>(lane * param.vectorBytes);
@@ -7052,7 +7087,7 @@ public:
             } else if (incoming < 4) {
                 enc.mov_mr_rbp(slot, gp[incoming]);
             } else {
-                enc.mov_rm_rbp(RAX, static_cast<int32_t>(16 + incoming * 8));
+                enc.mov_rm_rbp(RAX, argumentOffset(incoming));
                 enc.mov_mr_rbp(slot, RAX);
             }
         }
@@ -7111,6 +7146,8 @@ public:
         } else if (indirectResult) {
             enc.mov_rm_rbp(R11, resultSlot);
             copyCRecord(resultSize);
+        } else if (objectResult) {
+            enc.mov_rm_rbp(RAX, resultSlot);
         } else if (resultSize) {
             readCWord(RAX, RAX, 0, resultSize);
         } else if (result.type == ThavaType::FLOAT) {
@@ -7219,15 +7256,18 @@ public:
         const auto& field = write ? info.params.back() : info.result;
         const auto floating = [](ThavaType type) { return type == ThavaType::FLOAT || type == ThavaType::DOUBLE; };
         const auto receiver = allocateFrameSlot();
-        const auto storage = allocateFrameSlot();
+        const bool fixed = info.cppData == CAttachDataMember::Fixed;
+        const auto storage = fixed ? 0 : allocateFrameSlot();
         emitExpr(call.args[0].get(), ThavaType::INT);
         enc.mov_mr_rbp(receiver, RAX);
-        emitExpr(call.args[1].get(), ThavaType::INT);
-        enc.mov_mr_rbp(storage, RAX);
+        if (!fixed) {
+            emitExpr(call.args[1].get(), ThavaType::INT);
+            enc.mov_mr_rbp(storage, RAX);
+        }
         int value = 0;
         if (write) {
             value = allocateFrameSlot();
-            const auto actual = emitExpr(call.args[2].get(), field.type);
+            const auto actual = emitExpr(call.args[fixed ? 1 : 2].get(), field.type);
             if (floating(field.type)) {
                 if (!floating(actual)) enc.cvtsi2sd(XMM0, RAX);
                 enc.movsd_mr(RBP, value, XMM0);
@@ -7238,42 +7278,48 @@ public:
 
         enc.mov_rm_rbp(R11, receiver);
         requireCAttachAddress(R11, "C++ data member object cannot be null.");
-        enc.mov_rm_rbp(R10, storage);
-        requireCAttachAddress(R10, "C++ data member pointer storage cannot be null.");
-        const bool itanium = info.cppData == CAttachDataMember::Itanium;
-        const bool general = info.cppData == CAttachDataMember::MicrosoftGeneral;
-        const bool usesVbtable = general || info.cppData == CAttachDataMember::MicrosoftVirtual;
-        const auto valid = enc.createLabel();
-        if (usesVbtable) {
-            enc.mov_rr(RAX, R11);
-            readCWord(R11, R10, general ? 8 : 4, 4, true);
-            enc.cmp_ri32(R11, -1);
+        if (fixed) {
+            if (info.cppDataOffset) enc.add_ri32(R11, info.cppDataOffset);
         } else {
-            readCWord(RAX, R10, 0, itanium ? 8 : 4, true);
-            enc.cmp_ri32(RAX, -1);
-        }
-        enc.jne(valid);
-        emitThrowCall(nullptr, nullptr, "Cannot use a null C++ data member pointer.");
-        enc.bindLabel(valid);
-        if (usesVbtable) {
-            const auto adjusted = enc.createLabel();
-            if (general) {
-                enc.test_rr(R11, R11);
-                enc.je(adjusted);
-                readCWord(R10, R10, 4, 4, true);
-            } else {
-                enc.mov_ri64(R10, info.cppMemberVbptr);
-            }
-            adjustCppVirtualBase();
-            enc.bindLabel(adjusted);
-            enc.mov_rr(R11, RAX);
             enc.mov_rm_rbp(R10, storage);
-            readCWord(RAX, R10, 0, 4, true);
+            requireCAttachAddress(R10, "C++ data member pointer storage cannot be null.");
+            const bool itanium = info.cppData == CAttachDataMember::Itanium;
+            const bool general = info.cppData == CAttachDataMember::MicrosoftGeneral;
+            const bool usesVbtable = general || info.cppData == CAttachDataMember::MicrosoftVirtual;
+            const auto valid = enc.createLabel();
+            if (usesVbtable) {
+                enc.mov_rr(RAX, R11);
+                readCWord(R11, R10, general ? 8 : 4, 4, true);
+                enc.cmp_ri32(R11, -1);
+            } else {
+                readCWord(RAX, R10, 0, itanium ? 8 : 4, true);
+                enc.cmp_ri32(RAX, -1);
+            }
+            enc.jne(valid);
+            emitThrowCall(nullptr, nullptr, "Cannot use a null C++ data member pointer.");
+            enc.bindLabel(valid);
+            if (usesVbtable) {
+                const auto adjusted = enc.createLabel();
+                if (general) {
+                    enc.test_rr(R11, R11);
+                    enc.je(adjusted);
+                    readCWord(R10, R10, 4, 4, true);
+                } else {
+                    enc.mov_ri64(R10, info.cppMemberVbptr);
+                }
+                adjustCppVirtualBase();
+                enc.bindLabel(adjusted);
+                enc.mov_rr(R11, RAX);
+                enc.mov_rm_rbp(R10, storage);
+                readCWord(RAX, R10, 0, 4, true);
+            }
+            enc.add_rr(R11, RAX);
         }
-        enc.add_rr(R11, RAX);
 
         const bool isRecord = !field.recordName.empty();
-        if (isRecord || info.cppDataArrayBytes) {
+        if (info.cppDataBorrowed) {
+            enc.mov_rr(RAX, R11);
+        } else if (isRecord || info.cppDataArrayBytes) {
             if (!write && !isRecord) {
                 enc.mov_rr(RAX, R11);
             } else {
@@ -7285,8 +7331,7 @@ public:
                     enc.mov_rr(RCX, R11);
                 } else {
                     enc.mov_mr_rbp(receiver, R11);
-                    enc.mov_ri64(RCX, bytes);
-                    enc.call_iat_func("malloc");
+                    emitCRecordAllocation(bytes, g_cRecordLayouts.at(field.recordName).cAlignment);
                     requireCAttachAddress(RAX, "Could not allocate C++ data member result.");
                     enc.mov_rr(RCX, RAX);
                     enc.mov_rm_rbp(RDX, receiver);
@@ -7339,20 +7384,16 @@ public:
                 return param.vectorBytes == 32;
             });
         if (usesAvx) emitRequireCAttachAvx();
-        const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
+        const auto* resultLayout = result.recordName.empty() ? nullptr : &g_cRecordLayouts.at(result.recordName);
+        const int resultSize = resultLayout ? resultLayout->totalSize : 0;
         const bool microsoftReceiver = info.cppReceiver && !info.mingw;
         const bool indirectResult = resultSize && !result.vectorCount &&
             (microsoftReceiver || !cRecordInRegister(resultSize));
         int32_t resultSlot = 0;
         int32_t memberPointerSlot = 0;
         if (indirectResult || result.vectorCount) {
-            if (materialize) {
-                enc.mov_ri64(RCX, resultSize);
-                enc.call_iat_func("malloc");
-            } else {
-                const auto area = allocateCRecordTemp(resultSize, call.span);
-                enc.lea_rm_rbp(RAX, area);
-            }
+            if (materialize) emitCRecordAllocation(resultSize, resultLayout->cAlignment);
+            else emitCRecordTemp(RAX, resultSize, resultLayout->cAlignment, call.span);
             resultSlot = allocateFrameSlot();
             if (indirectResult && !microsoftReceiver) slots.push_back({resultSlot, false});
             enc.mov_mr_rbp(resultSlot, RAX);
@@ -7394,11 +7435,7 @@ public:
             if (bytes && cRecordInRegister(bytes) && (!directRecord || (inner->metadata()->cppReceiver && !inner->metadata()->mingw)))
                 readCWord(RAX, RAX, 0, bytes);
             if (bytes && !cRecordInRegister(bytes)) {
-                const bool align32 = param.vectorBytes == 32;
-                // RBP and the temporary are 16-byte aligned. Leave room to round up to 32.
-                const auto area = allocateCRecordTemp(bytes + (align32 ? 16 : 0), call.span);
-                enc.lea_rm_rbp(R11, area + (align32 ? 16 : 0));
-                if (align32) enc.and_ri(R11, -32);
+                emitCRecordTemp(R11, bytes, g_cRecordLayouts.at(record).cAlignment, call.span);
                 copyCRecord(bytes);
             }
             const auto slot = allocateFrameSlot();

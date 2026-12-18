@@ -1255,6 +1255,46 @@ the DLL.
   static member function signatures. For example, the argument `__m128` is
   passed by address to a copy and a return value of that type arrives in XMM0.
 
+- Version 27 supports fixed-layout POD records up to 1,024 bytes with alignment
+  up to 64 bytes in native Windows x64 C++ by-value arguments and returns.
+  Win64 copies indirect arguments into aligned temporary storage and reserves
+  an aligned return buffer when required. A single expression is still subject
+  to the native frame limit for simultaneous stack temporaries.
+
+#### Base subobjects, C++ fields and callbacks on Windows x64
+
+- Use `--cpp-base ALIAS` with a decorated constructor or destructor export to
+  operate on an existing base subobject. On MSVC the converter clears the
+  hidden complete-object flag for a constructor with virtual bases. On MinGW
+  use `--list-cpp --mingw HEADER DLL --cpp-base` to find the C2 and D2 exports.
+  For a GNU base with virtual bases, pass the appropriate sub-VTT pointer
+  immediately after `this`. The most-derived object owns its virtual bases.
+- C++ functions can pass and return supported pointers to members by value.
+  Narrow representations use unsigned integers and wider ones use records
+  with opaque words. Import an incomplete MSVC layout with
+  `--cpp-member-value NAMESPACE::TYPEDEF` so Clang evaluates its size.
+- `--cpp-field ALIAS=CLASS::FIELD` emits `ALIAS_get(object)` and, for a mutable
+  field, `ALIAS_set(object, value)` for a public scalar or POD field of a
+  non-POD class. Supply a pointer to the declaring class subobject.
+- `--cpp-data-object ALIAS=TYPEDEF` computes a borrowed address to a mutable
+  nontrivial field through a data-member pointer. The address is valid while
+  the owner and field are alive. Use the exported C++ copy constructor and
+  assignment operator for object copies and assignments.
+- A locally defined callback for a named variadic function-pointer type takes
+  its fixed parameters followed by an `<int64>` handle to the first variadic
+  slot. Win64 uses 8-byte slots and applies the usual C promotions. Read a
+  promoted integer with `clib.peek32`. Read the IEEE binary64 bits of a
+  promoted float with `clib.peek64`. The handle is valid during the callback.
+- A fixed-signature named callback that returns a supported nontrivial C++
+  object maps to a Thava function with no return value. Its first parameter is
+  the caller's result address as `<int64>`. Construct the object there using
+  its exported constructor. The C++ caller owns destruction.
+- The [Win64 v28 ABI tests](../tests/cattach_cpp28_verify.py) also exercise
+  RTTI, downcasts, crosscasts and a typed C++ throw from Native Thava. These
+  examples use the matching C++ runtime entry points and type descriptors.
+  The MSVC cast needs the vfptr location for the source subobject. The GNU
+  throw uses allocation and type information from the same runtime.
+
 #### MinGW-w64 C++ DLLs and guarded exceptions
 
 Version 20 supports Win64 DLLs compiled with MinGW-w64 GCC. Select the GNU
@@ -1569,7 +1609,7 @@ Where supported, `clib` loads shared libraries (`.dll` on Windows, `.so` on Linu
 * `clib.peek_u8(<int> ptr, <int> offset) -> <int>`: Reads an 8-bit unsigned byte.
 * `clib.peek32(<int> ptr, <int> offset) -> <int>`: Reads a 32-bit signed integer.
 * `clib.peek64(<int> ptr, <int> offset) -> <int>`: Reads a 64-bit signed integer.
-* `clib.peek_f(<int> ptr, <int> offset) -> <dbl>`: Reads a 64-bit floating-point number.
+* `clib.peek_f(<int> ptr, <int> offset) -> <dbl>`: Reads a 32-bit C float and returns it as a Thava double.
 * `clib.poke32(<int> ptr, <int> offset, <int> val) -> <void>`: Writes a 32-bit integer into memory.
 * `clib.poke64(<int> ptr, <int> offset, <int> val) -> <void>`: Writes a 64-bit integer into memory.
 * `clib.poke_f(<int> ptr, <int> offset, <dbl> val) -> <void>`: Writes a 64-bit float into memory.

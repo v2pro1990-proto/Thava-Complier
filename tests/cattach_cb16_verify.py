@@ -80,7 +80,7 @@ def verify(compiler, metadata, dll, reference):
         for expression, diagnostic in [
             ("abi.cb16_get_factory().call(22, 2)", "Expected C function pointer <LeafFn>"),
             ("<LeafFn> wrong = LeafFn(abi.cb16_get_pair())", "requires an address"),
-            ("<dbl> func fixed(<int> x) { return 1.0 }\n<VariadicFn> bad = VariadicFn(fixed)", "must come from C"),
+            ("<dbl> func fixed(<int> x) { return 1.0 }\n<VariadicFn> bad = VariadicFn(fixed)", "signature does not match"),
             ("abi.cb16_get_sum().call()", "Wrong argument count"),
             ("<dbl> func bad(<int64> x) { return 1.0 }\n<LeafFn> wrong = LeafFn(bad)", "signature does not match"),
         ]:

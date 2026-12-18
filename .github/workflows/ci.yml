@@ -95,6 +95,10 @@ jobs:
           python tests/cattach_cpp26_verify.py ./thavac.exe ./cattach-meta.exe --clang-resource-dir $resourceDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/cattach_cpp26_verify.py ./thavac.exe ./cattach-meta.exe --clang-resource-dir $resourceDir --mingw
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cattach_cpp28_verify.py ./thavac.exe ./cattach-meta.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cattach_cpp28_verify.py ./thavac.exe ./cattach-meta.exe --mingw
 
       - name: Set up MSVC for i686
         uses: ilammy/msvc-dev-cmd@v1

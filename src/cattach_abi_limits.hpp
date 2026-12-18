@@ -8,6 +8,8 @@
 inline constexpr int cAttachMaxCallArgs = 64;
 inline constexpr int cAttachMaxRecordSize = 512;
 inline constexpr int cAttachMaxArrayElements = 64;
+inline constexpr int cAttachMaxExtendedRecordSize = 1024;
+inline constexpr int cAttachMaxExtendedRecordAlignment = 64;
 inline constexpr int cAttachMaxVirtualSlot = 511;
 
 // A canonical "#N" import key uses the 16-bit PE ordinal instead of a name.

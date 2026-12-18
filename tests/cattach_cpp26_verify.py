@@ -323,6 +323,65 @@ def verify_lifetime(work, compiler, converter, mingw):
            "abi.drop(abi.create())\ncons.out(abi.trace())\n", "123")
 
 
+def verify_extended_records(work, compiler, converter, mingw):
+    (work / "records.hpp").write_text("""#pragma once
+#ifdef _MSC_VER
+#pragma warning(disable: 4324)
+#endif
+namespace wide {
+struct Large { unsigned char bytes[640]; };
+struct alignas(64) Aligned { int value; };
+static_assert(sizeof(Large) == 640 && alignof(Aligned) == 64, "unexpected ABI");
+__declspec(dllexport) Large make_large(unsigned char value);
+__declspec(dllexport) int read_large(Large value);
+__declspec(dllexport) Aligned make_aligned(int value);
+__declspec(dllexport) int read_aligned(Aligned value);
+}
+""", encoding="utf-8")
+    (work / "records.cpp").write_text("""#include "records.hpp"
+wide::Large wide::make_large(unsigned char value) {
+    Large result{};
+    result.bytes[5] = 3;
+    result.bytes[639] = value;
+    return result;
+}
+int wide::read_large(Large value) { return value.bytes[5] * 100 + value.bytes[639]; }
+wide::Aligned wide::make_aligned(int value) { return {value}; }
+int wide::read_aligned(Aligned value) {
+    volatile auto address = reinterpret_cast<unsigned long long>(&value);
+    return (address & 63) == 0 ? value.value : -1;
+}
+""", encoding="utf-8")
+    if mingw:
+        run(work, "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-shared", "records.cpp", "-o", "records.dll")
+    else:
+        run(work, "cl", "/nologo", "/std:c++17", "/O2", "/W4", "/WX", "/LD",
+            "records.cpp", "/Fe:records.dll")
+    profile = ["--mingw"] if mingw else []
+    listed = output(work, converter, "--list-cpp", *profile, "records.hpp", "./records.dll")
+    exports = dict(line.split("\t", 1) for line in listed.splitlines())
+    aliases = [f"{declaration.split('::')[1].split('(')[0]}={symbol}"
+               for declaration, symbol in exports.items()]
+    run(work, converter, "win-x64", "records.hpp", "./records.dll", "abi.thdmeta", *profile, *aliases)
+    assert (work / "abi.thdmeta").read_text(encoding="utf-8").startswith("thava-c-abi 27\n")
+    (work / "records.thv").write_text("""@cattach "abi.thdmeta" as "abi"
+<uint8> tail = 227
+<Large> large = abi.make_large(tail)
+<Aligned> aligned = abi.make_aligned(21)
+cons.out(large.bytes[639], abi.read_large(large))
+cons.out(aligned.value, abi.read_aligned(aligned))
+cons.out(abi.make_aligned(12).value, abi.read_aligned(Aligned(33)))
+cons.out(abi.read_aligned(abi.make_aligned(42)))
+""", encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"extended-records-{opt[1:]}.exe"
+        compile_thava(work, compiler, "records.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
+        assert actual == "227 527\n21 21\n12 33\n42", (opt, actual)
+    print("B19 extended record size and alignment PASS -O0/-O3", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -335,7 +394,7 @@ def main():
     resource = args.clang_resource_dir.resolve(strict=True) if args.clang_resource_dir else None
     with tempfile.TemporaryDirectory(prefix="thava-abi-win64-") as directory:
         root = Path(directory)
-        for test in (verify_scalars, verify_alias, verify_simd, verify_lifetime):
+        for test in (verify_scalars, verify_alias, verify_simd, verify_lifetime, verify_extended_records):
             work = root / test.__name__
             work.mkdir()
             extra = (resource,) if test is verify_simd else ()
