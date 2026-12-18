@@ -20,6 +20,7 @@ struct CAttachPEExports {
     std::set<std::string> writableData;
     std::map<std::string, std::pair<std::int32_t, std::uint32_t>> staticTls;
     bool importsGnuTlsResolver = false;
+    std::uint32_t timestamp = 0, imageSize = 0, catchBegin = 0, catchEnd = 0;
     std::set<unsigned> functionOrdinals;
     std::map<std::string, std::uint32_t> functions;
     std::map<std::string, std::vector<std::uint32_t>> virtualTables;
@@ -117,9 +118,45 @@ class CAttachPE {
         return false;
     }
 
+    void readPrivateCatch(std::size_t pe, CAttachPEExports& exports) const {
+        const auto symbols = std::size_t(read(pe + 12, 4));
+        const auto entries = std::size_t(read(pe + 16, 4));
+        if (!symbols || !entries) return;
+        if (symbols > bytes.size() || entries > (bytes.size() - symbols) / 18) invalid();
+        const auto strings = symbols + 18 * entries;
+        const auto stringSize = read(strings, 4);
+        if (stringSize < 4) invalid();
+        check(strings, stringSize);
+        for (std::size_t i = 0; i < entries;) {
+            const auto entry = symbols + i * 18;
+            const auto aux = read(entry + 17, 1);
+            if (aux >= entries - i) invalid();
+            i += 1 + aux;
+            const auto section = read(entry + 12, 2);
+            if (!section || section > count || read(entry + 14, 2) != 0x20 || read(entry, 4)) continue;
+            const auto offset = read(entry + 4, 4);
+            if (offset < 4 || offset >= stringSize) invalid();
+            const auto* text = reinterpret_cast<const char*>(bytes.data() + strings + offset);
+            std::string_view name(text, stringSize - offset);
+            const auto nul = name.find('\0');
+            if (nul == std::string_view::npos) invalid();
+            name = name.substr(0, nul);
+            if (name != "__cxa_begin_catch" && name != "__cxa_end_catch") continue;
+            const auto header = sections + (section - 1) * 40;
+            const auto address = read(header + 12, 4);
+            const auto displacement = read(entry + 8, 4);
+            if (address >= exports.imageSize || displacement >= exports.imageSize - address ||
+                displacement >= std::max(read(header + 8, 4), read(header + 16, 4)) ||
+                !(read(header + 36, 4) & 0x20000000)) invalid();
+            auto& target = name == "__cxa_begin_catch" ? exports.catchBegin : exports.catchEnd;
+            if (target && target != address + displacement) invalid();
+            target = address + displacement;
+        }
+    }
+
 public:
     CAttachPEExports readExports(const std::filesystem::path& dll, bool arm64, bool inspectVirtualTables = false,
-                                 bool inspectTls = false) {
+                                 bool inspectTls = false, bool inspectPrivateCatch = false) {
         std::ifstream stream(dll, std::ios::binary);
         if (!stream) throw std::runtime_error("cannot open DLL");
         bytes.assign(std::istreambuf_iterator<char>(stream), {});
@@ -153,6 +190,11 @@ public:
         const auto nameTable = names ? table(read(directory + 32, 4), names, 4) : 0;
         const auto ordinalTable = names ? table(read(directory + 36, 4), names, 2) : 0;
         CAttachPEExports exports;
+        if (inspectPrivateCatch) {
+            exports.timestamp = read(pe + 8, 4);
+            exports.imageSize = read(opt + 56, 4);
+            readPrivateCatch(pe, exports);
+        }
         constexpr std::uint32_t readable = 0x40000000;
         constexpr std::uint32_t writable = 0x80000000;
         constexpr std::uint32_t executable = 0x20000000;
@@ -228,7 +270,7 @@ public:
                         entries.push_back(rva);
                     }
                 }
-            } else if (inspectVirtualTables && (flags & executable)) {
+            } else if ((inspectVirtualTables || inspectPrivateCatch) && (flags & executable)) {
                 exports.functions.emplace(name, address);
             }
         }

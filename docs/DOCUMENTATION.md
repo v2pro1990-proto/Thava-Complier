@@ -1386,8 +1386,12 @@ in place. Version 21 adds these GNU C++ ABI modes:
   The **caller** destroys the temporary and releases its storage after the
   call. Result storage comes first for free or static functions and immediately
   after the receiver in the Thava call to an instance method. The caller
-  destroys the returned object. Use the DLL's toolchain and standard-library
-  configuration for types such as `std::string`.
+  destroys the returned object. Match the DLL's standard-library configuration.
+  For legacy libstdc++ `std::string`, pass `-- -D_GLIBCXX_USE_CXX11_ABI=0`
+  to the converter, along with any header search flags.
+- Version 34 supports GNU `sysv_abi` for fixed `noexcept` free and static
+  C++ functions with scalar and pointer signatures. Pass `--mingw` and
+  select the decorated export as usual.
 
 To catch C++ exceptions, export a fixed-signature `extern "C" int ... noexcept`
 wrapper from the DLL and select it with `--cpp-guard NAME`. The header
@@ -1429,8 +1433,10 @@ base. Thava applies the offset and reads or writes the field in Native code.
 Version 22 supports scalar fields in the GNU x64 offset representation and
 the four-byte MSVC representation for single or multiple inheritance.
 Version 24 adds the MSVC virtual and general representations. For the
-eight-byte virtual representation, supply the byte offset of the owner's
-virtual base pointer with `--cpp-data ALIAS=TYPEDEF@VBPTR`. The twelve-byte
+eight-byte virtual representation, the converter infers the virtual base
+pointer offset for simple owners without a vftable whose nonvirtual bases
+are nonempty POD classes with pointer-sized multiples and alignment at most
+eight bytes. Other layouts require `--cpp-data ALIAS=TYPEDEF@VBPTR`. The twelve-byte
 general representation carries this offset in the member-pointer bytes.
 Thava checks the object pointer, the storage address and the encoded null
 value before accessing the field.
@@ -1504,10 +1510,13 @@ MinGW-w64 x64 DLLs using GCC's SEH exception runtime also translate
 directly to `RuntimeError`, with the same destructor and defer behavior.
 Thava uses `__cxa_begin_catch` and `__cxa_end_catch` from the module that
 owns the exception. These entries are provided by shared libstdc++.
-A DLL with a statically linked C++ runtime can export those two entries
-from a module-definition file. If they are private, the exception continues
-searching for a handler, and the DLL can use `--cpp-guard` to translate it
-for Thava.
+A DLL with a statically linked C++ runtime can export those entries using a
+module-definition file. If they are private, generate version 35 metadata with
+`--mingw --cpp-private-eh` and the matching unstripped DLL. Thava verifies the
+loaded DLL's timestamp, image size, and an export's relative address before
+calling its private catch routines. Regenerate the sidecar after relinking the
+DLL. For a stripped DLL without the corresponding symbol information, export
+the catch routines or use `--cpp-guard`.
 
 Windows hardware exceptions are outside this translation. The Win64
 unwind records are independent of the `.thdmeta` version.

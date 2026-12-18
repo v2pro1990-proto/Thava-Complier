@@ -115,7 +115,7 @@ def stl_flags(work, mingw, resource_dir):
     return ["--", *flags] if flags else []
 
 
-def string_lifetime(work, compiler, converter, mingw, resource_dir, debug_msvc=False):
+def string_lifetime(work, compiler, converter, mingw, resource_dir, debug_msvc=False, legacy_gnu=False):
     work.mkdir()
     header = """#include <string>
 namespace probe {
@@ -125,6 +125,8 @@ __declspec(dllexport) const char* data(const std::string& p);
 }
 """
     layout = ""
+    if legacy_gnu:
+        layout = "static_assert(_GLIBCXX_USE_CXX11_ABI == 0 && sizeof(std::string) == 8);\n"
     if debug_msvc:
         layout = "static_assert(_ITERATOR_DEBUG_LEVEL == 2 && sizeof(std::string) == 40);\n"
         # Older libclang may parse the newer MSVC debug STL without this builtin.
@@ -152,6 +154,8 @@ const char* data(const std::string& p) { return p.c_str(); }
         if not clang_flags:
             clang_flags = ["--"]
         clang_flags.extend(["-D_DEBUG", "-D_DLL", "-D_MT", "-D_ITERATOR_DEBUG_LEVEL=2"])
+    if legacy_gnu:
+        clang_flags.append("-D_GLIBCXX_USE_CXX11_ABI=0")
     lifetime_dll = "./fixture.dll"
     if mingw:
         gxx = shutil.which("g++")
@@ -159,6 +163,7 @@ const char* data(const std::string& p) { return p.c_str(); }
         lifetime_dll = str(Path(gxx).resolve().with_name("libstdc++-6.dll"))
         assert Path(lifetime_dll).is_file(), lifetime_dll
         run(work, "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+            *(["-D_GLIBCXX_USE_CXX11_ABI=0"] if legacy_gnu else []),
             "-shared", "fixture.cpp", "-o", "fixture.dll")
     else:
         run(work, "cl", "/nologo", "/std:c++17", "/O2", "/W4", "/WX", "/wd4251", "/MDd" if debug_msvc else "/MD",
@@ -212,7 +217,7 @@ verify("long enough to force heap allocation")
         compile_thava(work, compiler, "main.thv", "--target", "win-x64", "--native", opt, "-o", exe)
         actual = output(work, str(work / exe))
         assert actual == "5 115 116 0\n36 108 110 0", (opt, actual)
-    case = "F19 MSVC debug STL" if debug_msvc else "C20"
+    case = "F18 legacy GNU STL" if legacy_gnu else "F19 MSVC debug STL" if debug_msvc else "C20"
     print(f"{case} std::string copy and destruction PASS -O0/-O3", flush=True)
 
 
@@ -411,6 +416,94 @@ cons.out(abi.during_lifetime(call), abi.reference())
     print("F20 MSVC vtordisp in construction and destruction PASS -O0/-O3", flush=True)
 
 
+def gnu_hidden_catch(work, compiler, converter):
+    work.mkdir()
+    (work / "fixture.hpp").write_text("""using Action = int (*)();
+extern "C" {
+__declspec(dllexport) int hidden_origin();
+__declspec(dllexport) void mark() noexcept;
+__declspec(dllexport) int run_action(Action callback) noexcept;
+__declspec(dllexport) int state() noexcept;
+}
+""", encoding="utf-8")
+    (work / "fixture.cpp").write_text("""#include "fixture.hpp"
+#include <exception>
+static int trace;
+struct Local { ~Local() { trace = trace * 10 + 1; } };
+int hidden_origin() { Local local; throw 24; }
+void mark() noexcept { trace = trace * 10 + 2; }
+int run_action(Action callback) noexcept {
+    trace = 0;
+    try { return callback(); }
+    catch (int value) { return value; }
+}
+int state() noexcept { return trace * 10 + std::uncaught_exceptions(); }
+""", encoding="utf-8")
+    run(work, "g++", "-shared", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-static-libstdc++", "-static-libgcc", "fixture.cpp", "-o", "fixture.dll")
+    run(work, converter, "win-x64", "fixture.hpp", "./fixture.dll", "hidden.thdmeta",
+        "--mingw", "--cpp-private-eh", "hidden_origin", "mark", "run_action", "state")
+    metadata = (work / "hidden.thdmeta").read_text(encoding="utf-8")
+    private = next(line for line in metadata.splitlines() if line.startswith("gnu-private-eh "))
+    stale = private.split()
+    stale[3] = str(int(stale[3]) ^ 1)
+    (work / "stale.thdmeta").write_text(metadata.replace(private, " ".join(stale)), encoding="utf-8")
+    source = """@cattach "METADATA.thdmeta" as "abi"
+<int> func leaf() {
+    defer abi.mark()
+    return abi.hidden_origin()
+}
+<int> func catch_native() {
+    try {
+        return leaf()
+    } except RuntimeError {
+        return -1
+    }
+}
+cons.out(abi.run_action(catch_native), abi.state())
+"""
+    for sidecar, expected in (("hidden", "-1 120"), ("stale", "24 120")):
+        (work / "main.thv").write_text(source.replace("METADATA", sidecar), encoding="utf-8")
+        for opt in ("-O0", "-O3"):
+            exe = f"{sidecar}-{opt[1:]}.exe"
+            compile_thava(work, compiler, "main.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+            actual = output(work, str(work / exe))
+            assert actual == expected, (sidecar, opt, actual)
+    print("F14 static GNU catch, native defer and stale DLL protection PASS -O0/-O3", flush=True)
+
+
+def gnu_sysv(work, compiler, converter):
+    work.mkdir()
+    # Interleave argument classes and exhaust both independent register banks.
+    pairs = [("int", f"a{i}") for i in range(8)] + [("double", f"d{i}") for i in range(10)]
+    pairs = [item for group in zip(pairs[:8], pairs[8:16]) for item in group] + pairs[16:]
+    args = ", ".join(f"{kind} {name}" for kind, name in pairs)
+    decl = "__declspec(dllexport) double __attribute__((sysv_abi)) mix"
+    (work / "fixture.hpp").write_text(f"namespace probe {{ {decl}({args}) noexcept; }}\n", encoding="utf-8")
+    body = " + ".join(f"{i + 1} * {name}" for i, (_, name) in enumerate(pairs))
+    (work / "fixture.cpp").write_text(
+        f'#include "fixture.hpp"\nnamespace probe {{ {decl}({args}) noexcept {{ return {body}; }} }}\n',
+        encoding="utf-8")
+    run(work, "g++", "-shared", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+        "fixture.cpp", "-o", "fixture.dll")
+    listed = output(work, converter, "--list-cpp", "--mingw", "fixture.hpp", "./fixture.dll")
+    symbol, = [line.split("\t", 1)[1] for line in listed.splitlines() if line.startswith("probe::mix(")]
+    run(work, converter, "win-x64", "fixture.hpp", "./fixture.dll", "sysv.thdmeta", "--mingw", f"mix={symbol}")
+    metadata = (work / "sysv.thdmeta").read_text(encoding="utf-8")
+    assert f"gnusysvfn mix {symbol} f64 " in metadata, metadata
+    values = [i + (0.25 if kind == "double" else 0) for i, (kind, _) in enumerate(pairs, 1)]
+    expected = str(sum(i * value for i, value in enumerate(values, 1)))
+    (work / "sysv.thv").write_text(
+        '@cattach "sysv.thdmeta" as "probe"\ncons.out(probe.mix(' + ", ".join(map(str, values)) + "))\n",
+        encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"sysv-{opt[1:]}.exe"
+        compile_thava(work, compiler, "sysv.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
+        assert float(actual) == float(expected), (opt, actual, expected)
+    print("F17 GNU sysv_abi register banks and overflow PASS -O0/-O3", flush=True)
+
+
 def gnu_virtuals(work, compiler, converter):
     work.mkdir()
     (work / "fixture.hpp").write_text("""namespace special {
@@ -546,7 +639,13 @@ def main():
         string_lifetime(Path(temp) / "string", compiler, converter, args.mingw, args.clang_resource_dir)
         if args.mingw:
             gnu_virtuals(Path(temp) / "gnu-virtuals", compiler, converter)
+            gnu_sysv(Path(temp) / "gnu-sysv", compiler, converter)
+            gnu_hidden_catch(Path(temp) / "gnu-hidden", compiler, converter)
+            string_lifetime(Path(temp) / "string-legacy", compiler, converter, True,
+                            args.clang_resource_dir, legacy_gnu=True)
         else:
+            from cattach_win64_matrix import verify_msvc24
+            verify_msvc24(compiler, converter, Path(temp))
             msvc_avx_lifetime(Path(temp) / "avx-lifetime", compiler, converter, args.clang_resource_dir)
             msvc_general_member(Path(temp) / "general-member", compiler, converter)
             msvc_vtordisp(Path(temp) / "vtordisp", compiler, converter)

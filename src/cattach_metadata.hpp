@@ -37,6 +37,11 @@ struct CAttachTemporary {
 
 enum class CAttachDataMember { None, Itanium, Microsoft, MicrosoftVirtual, MicrosoftGeneral, Fixed };
 
+struct CAttachPrivateGnuCatch {
+    std::string anchor;
+    uint32_t anchorRva, timestamp, imageSize, begin, end;
+};
+
 struct CAttachFunction {
     std::string dll;
     std::string symbol;
@@ -46,6 +51,8 @@ struct CAttachFunction {
     bool vectorcall = false;
     bool cppReceiver = false;
     bool mingw = false;
+    bool sysv = false;
+    std::optional<CAttachPrivateGnuCatch> privateGnuCatch{};
     bool cppGuard = false;
     bool cppCallbackObjectResult = false;
     bool gnuMemberResult = false;
@@ -353,7 +360,9 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool cppObserve = line == "thava-c-abi 33";
+    const bool privateGnuCatch = line == "thava-c-abi 35";
+    const bool sysvCalls = privateGnuCatch || line == "thava-c-abi 34";
+    const bool cppObserve = sysvCalls || line == "thava-c-abi 33";
     const bool cppCapture = cppObserve || line == "thava-c-abi 32";
     const bool cppTemporaries = cppCapture || line == "thava-c-abi 31";
     const bool cppArrays = cppTemporaries || line == "thava-c-abi 30";
@@ -385,7 +394,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 29.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 35.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -403,6 +412,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         error("expected a DLL basename ending in .dll.");
 
     size_t count = 0;
+    std::optional<CAttachPrivateGnuCatch> privateCatch;
     std::set<std::string> declaredRecords;
     std::set<std::string> declaredPointers;
     std::map<std::string, CAttachTemporary> temporaries;
@@ -411,6 +421,18 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         std::istringstream record(line);
         std::string keyword, name, symbol, result;
         if (!(record >> keyword)) continue;
+        if (keyword == "gnu-private-eh" && privateGnuCatch) {
+            CAttachPrivateGnuCatch value{};
+            std::string extra;
+            if (count || privateCatch || !(record >> value.anchor >> value.anchorRva >> value.timestamp >>
+                  value.imageSize >> value.begin >> value.end) || (record >> extra) ||
+                (!cAttachIdentifier(value.anchor) && !cAttachItaniumSymbol(value.anchor)) ||
+                !value.anchorRva || !value.begin || !value.end || value.imageSize > INT32_MAX ||
+                std::max({value.anchorRva, value.begin, value.end}) >= value.imageSize)
+                error("invalid private GNU exception runtime record.");
+            privateCatch = value;
+            continue;
+        }
         if (keyword == "cpp-observe" && cppObserve) {
             std::string what, extra;
             if (!(record >> name >> symbol >> what) || (record >> extra) || !cAttachIdentifier(name) ||
@@ -651,8 +673,9 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         const bool cppVectorcall = specialCpp &&
             (keyword == "cppvcfn" || keyword == "cppvcmethod" || keyword == "cppvcvirtual");
         const bool vectorcall = cppVectorcall || (keyword == "vcfn" && vectorcallSignatures);
-        const bool mingw = cppInterop &&
-            (keyword == "gnucppfn" || keyword == "gnucppmethod" || keyword == "gnucppvirtual");
+        const bool sysv = sysvCalls && keyword == "gnusysvfn";
+        const bool mingw = sysv || (cppInterop &&
+            (keyword == "gnucppfn" || keyword == "gnucppmethod" || keyword == "gnucppvirtual"));
         const bool cppGuard = cppInterop && keyword == "cppguard";
         const bool cppVirtual = (mingw && keyword == "gnucppvirtual") || (cppFunctions && keyword == "cppvirtual") ||
             (cppVectorcall && keyword == "cppvcvirtual");
@@ -700,6 +723,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         signature.vectorcall = vectorcall;
         signature.cppReceiver = cppReceiver;
         signature.mingw = mingw;
+        signature.sysv = sysv;
+        signature.privateGnuCatch = privateCatch;
         signature.cppGuard = cppGuard;
         signature.cppVirtualSlot = virtualSlot;
         std::string param;
@@ -798,6 +823,19 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 parseCAttachVectorcallType(param, false, input.span, declaredRecords, vectors, wideVectors) :
                 parseCAttachParameter(param, input.span, colors, declaredRecords, foreignReferences, extendedRecords,
                                       declaredPointers));
+        }
+        if (sysv) {
+            const auto scalar = [](const CAttachType& type) {
+                if (type.cppObjectAlignment || type.cppArrayExtent || !type.recordName.empty() ||
+                    type.byReference || type.pointee || !type.callback.empty()) return false;
+                return type.type == ThavaType::INT || type.type == ThavaType::BOOL ||
+                       type.type == ThavaType::FLOAT || type.type == ThavaType::DOUBLE ||
+                       type.type == ThavaType::STRING;
+            };
+            if ((signature.result.type != ThavaType::VOID && !scalar(signature.result)) ||
+                !std::all_of(signature.params.begin(), signature.params.end(), scalar) ||
+                signature.variadic || signature.cppReceiver || !signature.cppCaptureRtti.empty())
+                error("expected a fixed scalar sysv_abi signature.");
         }
         const auto key = cAttachImportKey(input.path, name);
         if (cppReceiver && (signature.params.empty() || !signature.params.front().isPointerHandle()))

@@ -262,10 +262,20 @@ def verify_msvc24(compiler, converter, work):
         if generated.read_text(encoding="utf-8") != metadata.read_text(encoding="utf-8"):
             raise RuntimeError("MSVC v24 metadata differs from the checked-in sidecar.")
         metadata = generated
-        bad_options = [arg.replace("msvc24::VirtualField@8", "msvc24::VirtualField") for arg in options]
-        rejected = run([*base[:-1], work / "invalid-msvc24.thdmeta", *bad_options, *flags], work, check=False)
+        explicit_options = [arg.replace("msvc24::VirtualField", "msvc24::VirtualField@8")
+                            for arg in options]
+        explicit = work / "explicit-msvc24.thdmeta"
+        run([*base[:-1], explicit, *explicit_options, *flags], work)
+        assert explicit.read_text(encoding="utf-8") == generated.read_text(encoding="utf-8")
+        unsupported = work / "complex-vbptr.hpp"
+        unsupported.write_text(
+            "struct Root { int value; }; struct Prefix { int gap; }; "
+            "struct Owner : Prefix, virtual Root { int member; }; using PMD = int Owner::*;\n",
+            encoding="ascii")
+        rejected = run([converter, "win-x64", unsupported, dll, work / "invalid-msvc24.thdmeta",
+                        "--cpp-data", "field=PMD"], work, check=False)
         if rejected.returncode == 0 or "TYPEDEF@VBPTR" not in rejected.stderr:
-            raise RuntimeError(f"MSVC virtual data member accepted without a vbptr offset: {rejected}")
+            raise RuntimeError(f"unsupported vbptr layout was not diagnosed: {rejected}")
     verify_msvc24_calls(compiler, metadata, dll, reference)
 
 

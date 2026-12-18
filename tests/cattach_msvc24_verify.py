@@ -54,7 +54,7 @@ cons.out(abi.abi24_array_sum(abi.slots_get(fields, slots)))
 """
 
 DATA_OPTIONS = [
-    ("virtual_field", "msvc24::VirtualField@8"),
+    ("virtual_field", "msvc24::VirtualField"),
     ("general_field", "msvc24::GeneralField"),
     ("point", "msvc24::PointField"),
     ("slots", "msvc24::SlotsField"),

@@ -6398,6 +6398,7 @@ public:
     }
 
     std::set<std::pair<std::string, std::string>> qualifiedPEImports;
+    std::map<std::pair<std::string, std::string>, CAttachPrivateGnuCatch> privateGnuCatches;
 
     void emitIntegerDivision(x86::Reg divisor, bool remainder = false, bool unsignedOperands = false) {
         const auto nonzero = enc.createLabel();
@@ -6898,10 +6899,13 @@ public:
         enc.test_rr(RAX, RAX);
         enc.je(done);
         enc.mov_rm(RCX, RSP, moduleSlot);
+        const auto privateCatch = enc.createLabel();
+        const auto resolved = enc.createLabel();
+        const bool hasPrivate = !observer && !privateGnuCatches.empty();
         enc.lea_rip_rdata(RDX, pe.addStringLiteralOffset("__cxa_begin_catch"));
         enc.call_iat_func("GetProcAddress");
         enc.test_rr(RAX, RAX);
-        enc.je(done);
+        enc.je(hasPrivate ? privateCatch : done);
         if (observer) {
             const std::string dll = "libstdc++-6.dll";
             const std::string begin = "__cxa_begin_catch";
@@ -6916,7 +6920,40 @@ public:
         enc.lea_rip_rdata(RDX, pe.addStringLiteralOffset("__cxa_end_catch"));
         enc.call_iat_func("GetProcAddress");
         enc.test_rr(RAX, RAX);
-        enc.je(done);
+        enc.je(hasPrivate ? privateCatch : done);
+        enc.jmp(resolved);
+        enc.bindLabel(privateCatch);
+        if (hasPrivate) {
+            // Match the actual module owning the exception, the export RVA and
+            // the loaded PE header before using any offsets from its sidecar.
+            for (const auto& [import, runtime] : privateGnuCatches) {
+                const auto mismatch = enc.createLabel();
+                enc.mov_rm(R11, RSP, moduleSlot);
+                enc.load_iat_func(R10, import.first + ":" + import.second);
+                enc.sub_rr(R10, R11);
+                enc.mov_ri64(RAX, runtime.anchorRva);
+                enc.cmp_rr(R10, RAX);
+                enc.jne(mismatch);
+                enc.mov_rm32(R10, R11, 0x3c);
+                enc.add_rr(R10, R11);
+                enc.mov_rm32(RAX, R10, 8);
+                enc.mov_ri64(RDX, runtime.timestamp);
+                enc.cmp_rr(RAX, RDX);
+                enc.jne(mismatch);
+                enc.mov_rm32(RAX, R10, 24 + 56);
+                enc.cmp_ri32(RAX, runtime.imageSize);
+                enc.jne(mismatch);
+                enc.mov_ri64(RAX, runtime.begin);
+                enc.add_rr(RAX, R11);
+                enc.mov_mr_rsp(beginSlot, RAX);
+                enc.mov_ri64(RAX, runtime.end);
+                enc.add_rr(RAX, R11);
+                enc.jmp(resolved);
+                enc.bindLabel(mismatch);
+            }
+        }
+        enc.jmp(done);
+        enc.bindLabel(resolved);
         readCWord(R10, R13, Data::gnuTryRecord, 4, true);
         enc.add_rr(R10, RSI);
         enc.mov_mr(R10, 56, RAX);
@@ -7905,6 +7942,12 @@ public:
     }
 
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
+        if (info.privateGnuCatch) {
+            const auto& runtime = *info.privateGnuCatch;
+            pe.addImport(info.dll, runtime.anchor);
+            qualifiedPEImports.emplace(info.dll, runtime.anchor);
+            privateGnuCatches.emplace(std::pair{info.dll, runtime.anchor}, runtime);
+        }
         if (!info.cppObserveRtti.empty()) return emitCAttachObserveCall(call, info);
         if (!info.cppCaptureRtti.empty()) return emitCAttachCapturedFunction(call, info);
         if (info.temporary) return emitCAttachTemporaryCall(call, info);
@@ -8085,27 +8128,56 @@ public:
             }
             enc.mov_mr_rbp(receiver, RAX);
         }
-        constexpr Reg gp[] = {RCX, RDX, R8, R9};
-        constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
-        const size_t simdLimit = info.vectorcall ? 6 : 4;
-        const auto vectorArgs = vectorcallRegisters(info);
-        const auto frame = static_cast<int32_t>((std::max<size_t>(4, slots.size()) * 8 + 15) & ~size_t(15));
-        enc.sub_ri32(RSP, frame);
-        for (size_t i = 0; i < slots.size(); ++i) {
-            if (i < vectorArgs.size() && !vectorArgs[i].empty()) {
-                enc.mov_rm_rbp(RAX, slots[i].offset);
-                const int width = info.params[i + (memberPointerSlot && i >= 1)].vectorBytes;
-                for (size_t lane = 0; lane < vectorArgs[i].size(); ++lane)
-                    enc.movups_rm(vectorArgs[i][lane], RAX, static_cast<int32_t>(lane * width), width == 32);
-            } else if (slots[i].floating && i < simdLimit) {
-                enc.movsd_rm_rbp(simd[i], slots[i].offset);
-                // Ordinary C variadic calls also pass floating register arguments in GP registers.
-                if (info.variadic) enc.mov_rm_rbp(gp[i], slots[i].offset);
-            } else if (!slots[i].floating && i < 4) {
-                enc.mov_rm_rbp(gp[i], slots[i].offset);
-            } else {
-                enc.mov_rm_rbp(R10, slots[i].offset);
-                enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
+        int32_t frame;
+        int32_t sysvPreserved = 0;
+        if (info.sysv) {
+            constexpr Reg gp[] = {RDI, RSI, RDX, RCX, R8, R9};
+            constexpr unsigned floatRegisters = 8;
+            unsigned integers = 0, floats = 0, spilled = 0;
+            for (const auto& slot : slots) {
+                if (slot.floating ? floats++ >= floatRegisters : integers++ >= std::size(gp)) ++spilled;
+            }
+            sysvPreserved = static_cast<int32_t>((spilled * 8 + 15) & ~15u);
+            frame = sysvPreserved + 16 + 16 * 10;
+            enc.sub_ri32(RSP, frame);
+            enc.mov_mr_rsp(sysvPreserved, RDI);
+            enc.mov_mr_rsp(sysvPreserved + 8, RSI);
+            for (unsigned i = 0; i < 10; ++i)
+                enc.movups_mr(RSP, sysvPreserved + 16 + i * 16, static_cast<Xmm>(i + 6), false);
+            integers = floats = spilled = 0;
+            for (const auto& slot : slots) {
+                if (slot.floating && floats < floatRegisters) {
+                    enc.movsd_rm_rbp(static_cast<Xmm>(floats++), slot.offset);
+                } else if (!slot.floating && integers < std::size(gp)) {
+                    enc.mov_rm_rbp(gp[integers++], slot.offset);
+                } else {
+                    enc.mov_rm_rbp(R10, slot.offset);
+                    enc.mov_mr_rsp(static_cast<int32_t>(spilled++ * 8), R10);
+                }
+            }
+        } else {
+            constexpr Reg gp[] = {RCX, RDX, R8, R9};
+            constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
+            const size_t simdLimit = info.vectorcall ? 6 : 4;
+            const auto vectorArgs = vectorcallRegisters(info);
+            frame = static_cast<int32_t>((std::max<size_t>(4, slots.size()) * 8 + 15) & ~size_t(15));
+            enc.sub_ri32(RSP, frame);
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (i < vectorArgs.size() && !vectorArgs[i].empty()) {
+                    enc.mov_rm_rbp(RAX, slots[i].offset);
+                    const int width = info.params[i + (memberPointerSlot && i >= 1)].vectorBytes;
+                    for (size_t lane = 0; lane < vectorArgs[i].size(); ++lane)
+                        enc.movups_rm(vectorArgs[i][lane], RAX, static_cast<int32_t>(lane * width), width == 32);
+                } else if (slots[i].floating && i < simdLimit) {
+                    enc.movsd_rm_rbp(simd[i], slots[i].offset);
+                    // Ordinary C variadic calls also pass floating register arguments in GP registers.
+                    if (info.variadic) enc.mov_rm_rbp(gp[i], slots[i].offset);
+                } else if (!slots[i].floating && i < 4) {
+                    enc.mov_rm_rbp(gp[i], slots[i].offset);
+                } else {
+                    enc.mov_rm_rbp(R10, slots[i].offset);
+                    enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
+                }
             }
         }
         if (info.cppVirtualSlot >= 0) {
@@ -8129,6 +8201,12 @@ public:
             pe.addImport(info.dll, info.symbol);
             qualifiedPEImports.emplace(info.dll, info.symbol);
             enc.call_iat_func(info.dll + ":" + info.symbol);
+        }
+        if (info.sysv) {
+            enc.mov_rm(RDI, RSP, sysvPreserved);
+            enc.mov_rm(RSI, RSP, sysvPreserved + 8);
+            for (unsigned i = 0; i < 10; ++i)
+                enc.movups_rm(static_cast<Xmm>(i + 6), RSP, sysvPreserved + 16 + i * 16, false);
         }
         enc.add_ri32(RSP, frame);
         if (info.cppGuard) {
