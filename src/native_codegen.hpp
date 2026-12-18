@@ -6407,15 +6407,56 @@ public:
         }
     }
 
+    void emitCAttachVariableAddress(const CAttachVariable& variable, x86::Reg dest) {
+        using namespace x86;
+        pe.addImport(variable.dll, variable.symbol);
+        qualifiedPEImports.emplace(variable.dll, variable.symbol);
+        if (variable.storage == CAttachVariableStorage::Process) {
+            enc.load_iat_func(dest, variable.dll + ":" + variable.symbol);
+            return;
+        }
+        enc.load_iat_func(RAX, variable.dll + ":" + variable.symbol);
+        if (variable.storage == CAttachVariableStorage::GnuTls) {
+            constexpr const char* library = "libgcc_s_seh-1.dll";
+            constexpr const char* resolver = "__emutls_get_address";
+            pe.addImport(library, resolver);
+            qualifiedPEImports.emplace(library, resolver);
+            enc.mov_rr(RCX, RAX);
+            enc.call_iat_func(std::string(library) + ":" + resolver);
+            requireCAttachAddress(RAX, "Could not resolve the MinGW TLS variable.");
+        } else {
+            enc.mov_rm32(R10, RAX, variable.tlsIndexDelta);
+            // mov r11, gs:[0x58] loads the Win64 TEB's ThreadLocalStoragePointer.
+            for (const uint8_t byte : {0x65, 0x4c, 0x8b, 0x1c, 0x25, 0x58, 0x00, 0x00, 0x00})
+                enc.code.push_back(byte);
+            enc.shl_ri(R10, 3);
+            enc.add_rr(R11, R10);
+            enc.mov_rm(RAX, R11, 0);
+            requireCAttachAddress(RAX, "Could not resolve the Win64 TLS variable.");
+            if (variable.tlsOffset) enc.add_ri32(RAX, variable.tlsOffset);
+        }
+        if (dest != RAX) enc.mov_rr(dest, RAX);
+    }
+
     ThavaType emitCAttachVariableStore(const CAttachVariable& variable, ASTNode* value) {
         using namespace x86;
         const auto type = variable.type.type;
         const auto actual = emitExpr(value, type);
-        pe.addImport(variable.dll, variable.symbol);
-        qualifiedPEImports.emplace(variable.dll, variable.symbol);
-        enc.load_iat_func(RCX, variable.dll + ":" + variable.symbol);
-        if (type == ThavaType::FLOAT || type == ThavaType::DOUBLE) {
-            if (actual == ThavaType::INT) enc.cvtsi2sd(XMM0, RAX);
+        const bool floating = type == ThavaType::FLOAT || type == ThavaType::DOUBLE;
+        if (floating && actual == ThavaType::INT) enc.cvtsi2sd(XMM0, RAX);
+        if (variable.storage == CAttachVariableStorage::Process) {
+            emitCAttachVariableAddress(variable, RCX);
+        } else {
+            const auto saved = currentFrameOffset;
+            const auto slot = allocateFrameSlot();
+            if (floating) enc.movsd_mr_rbp(slot, XMM0);
+            else enc.mov_mr_rbp(slot, RAX);
+            emitCAttachVariableAddress(variable, RCX);
+            if (floating) enc.movsd_rm_rbp(XMM0, slot);
+            else enc.mov_rm_rbp(RAX, slot);
+            currentFrameOffset = saved;
+        }
+        if (floating) {
             if (type == ThavaType::FLOAT) {
                 enc.cvtsd2ss(XMM0, XMM0);
                 enc.movss_mr(RCX, 0, XMM0);
@@ -6426,9 +6467,7 @@ public:
 
     ThavaType emitCAttachVariable(const CAttachVariable& variable) {
         using namespace x86;
-        pe.addImport(variable.dll, variable.symbol);
-        qualifiedPEImports.emplace(variable.dll, variable.symbol);
-        enc.load_iat_func(RAX, variable.dll + ":" + variable.symbol);
+        emitCAttachVariableAddress(variable, RAX);
         const auto& type = variable.type;
         if (type.type == ThavaType::FLOAT) {
             enc.movss_rm(XMM0, RAX, 0);

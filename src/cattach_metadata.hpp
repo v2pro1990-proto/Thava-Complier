@@ -56,11 +56,16 @@ struct CAttachFunction {
     }
 };
 
+enum class CAttachVariableStorage { Process, WindowsTls, GnuTls };
+
 struct CAttachVariable {
     std::string dll;
     std::string symbol;
     CAttachType type;
     bool writable = false;
+    CAttachVariableStorage storage = CAttachVariableStorage::Process;
+    int tlsIndexDelta = 0;
+    int tlsOffset = 0;
 };
 
 struct CAttachFile {
@@ -335,7 +340,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool cppLayoutExtensions = line == "thava-c-abi 28";
+    const bool tlsVariables = line == "thava-c-abi 29";
+    const bool cppLayoutExtensions = tlsVariables || line == "thava-c-abi 28";
     const bool extendedLayouts = cppLayoutExtensions || line == "thava-c-abi 27";
     const bool win64Extensions = extendedLayouts || line == "thava-c-abi 26";
     const bool gnuExtras = win64Extensions || line == "thava-c-abi 25";
@@ -362,7 +368,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 28.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 29.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -376,7 +382,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     if (metadataTarget != target) error("target is " + metadataTarget + ", expected " + target + ".");
     const auto dll = readField("library");
     if (dll.size() <= 4 || dll.substr(dll.size() - 4) != ".dll" ||
-        dll.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != std::string::npos)
+        dll.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-+") != std::string::npos)
         error("expected a DLL basename ending in .dll.");
 
     size_t count = 0;
@@ -483,19 +489,36 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             addCAttachRecord(std::move(layout), input.span);
             continue;
         }
-        if (keyword == "var" && dataExports) {
-            if (!(record >> name >> symbol >> result) || !cAttachIdentifier(name) ||
-                (!cAttachIdentifier(symbol) && !cAttachMicrosoftSymbol(symbol)))
+        if ((keyword == "var" && dataExports) || (keyword == "tlsvar" && tlsVariables)) {
+            if (!(record >> name >> symbol >> result) || !cAttachIdentifier(name))
                 error("invalid C variable record.");
-            std::string access, extra;
-            const bool writable = static_cast<bool>(record >> access);
-            if (writable && (!win64Extensions || access != "rw" || (record >> extra)))
-                error("invalid access mode for C variable.");
             const auto type = parseCAttachType(result, true, input.span, false);
             if (type.type == ThavaType::VOID) error("C variable cannot have void type.");
+            CAttachVariable variable{dll, symbol, type};
+            std::string access, extra;
+            if (keyword == "tlsvar") {
+                std::string mode;
+                if (!(record >> access >> mode) || (access != "ro" && access != "rw"))
+                    error("invalid C TLS variable record.");
+                if (mode == "static") {
+                    if (!(record >> variable.tlsIndexDelta >> variable.tlsOffset) || variable.tlsOffset < 0)
+                        error("invalid static C TLS layout.");
+                    variable.storage = CAttachVariableStorage::WindowsTls;
+                } else if (mode == "emulated" && symbol.rfind("__emutls_v.", 0) == 0 &&
+                           cAttachIdentifier(symbol.substr(11))) {
+                    variable.storage = CAttachVariableStorage::GnuTls;
+                } else error("invalid C TLS binding.");
+                variable.writable = access == "rw";
+            } else if (record >> access) {
+                if (!win64Extensions || access != "rw") error("invalid access mode for C variable.");
+                variable.writable = true;
+            }
+            if ((record >> extra) || (variable.storage != CAttachVariableStorage::GnuTls &&
+                !cAttachIdentifier(symbol) && !cAttachMicrosoftSymbol(symbol)))
+                error("invalid C variable record.");
             const auto key = cAttachImportKey(input.path, name);
             if (cAttachImportExists(key)) error("duplicate C import " + name + ".");
-            g_cMetadataVariables.emplace(key, CAttachVariable{dll, symbol, type, writable});
+            g_cMetadataVariables.emplace(key, std::move(variable));
             ++count;
             continue;
         }

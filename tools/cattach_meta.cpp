@@ -448,6 +448,8 @@ struct VariableImport {
     std::string symbol;
     std::string encoding;
     bool writable = false;
+    bool threadLocal = false;
+    std::string tlsBinding{};
 };
 
 struct ParseResult {
@@ -461,6 +463,8 @@ struct ParseResult {
     std::set<std::string> cppMemberValueLayouts;
     bool listBaseStructors = false;
     std::map<std::string, std::string> cppTemplateProbes;
+    std::vector<std::string> cppLifetimeTypes;
+    std::map<std::string, CXCursorKind> cppLifetimeProbes;
     std::map<std::string, std::string> cppRecordAliases;
     bool cppObjects = false;
     bool mingw = false;
@@ -993,6 +997,28 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         }
         return CXChildVisit_Continue;
     }
+    if (kind == CXCursor_VarDecl && !output.cppLifetimeProbes.empty()) {
+        const auto probe = output.cppLifetimeProbes.find(text(clang_getCursorSpelling(cursor)));
+        if (probe != output.cppLifetimeProbes.end()) {
+            struct LifetimeReference {
+                CXCursorKind kind;
+                CXCursor cursor;
+            } reference{probe->second, clang_getNullCursor()};
+            clang_visitChildren(cursor, [](CXCursor child, CXCursor, CXClientData data) {
+                auto& selected = *static_cast<LifetimeReference*>(data);
+                const auto declaration = clang_getCursorReferenced(child);
+                if (clang_getCursorKind(declaration) != selected.kind)
+                    return CXChildVisit_Recurse;
+                if (selected.kind == CXCursor_Constructor && !clang_CXXConstructor_isCopyConstructor(declaration))
+                    return CXChildVisit_Recurse;
+                selected.cursor = declaration;
+                return CXChildVisit_Break;
+            }, &reference);
+            if (!clang_Cursor_isNull(reference.cursor))
+                return visitCppFunction(reference.cursor, reference.kind, output);
+            return CXChildVisit_Continue;
+        }
+    }
     if (kind == CXCursor_VarDecl && !output.cppTemplateProbes.empty() &&
         output.cppTemplateProbes.count(text(clang_getCursorSpelling(cursor)))) {
         auto function = clang_getNullCursor();
@@ -1018,7 +1044,8 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
                                                   cAttachMicrosoftSymbol(variable.symbol);
             if (decorated ? symbol != variable.symbol : (name != alias || symbol != name)) continue;
             const auto encoding = abiType(type, true);
-            if (encoding.empty() || encoding == "void" || clang_getCursorTLSKind(cursor) != CXTLS_None) {
+            const bool hasThreadStorage = clang_getCursorTLSKind(cursor) != CXTLS_None;
+            if (encoding.empty() || encoding == "void" || hasThreadStorage != variable.threadLocal) {
                 output.error = alias + ": unsupported exported variable type " + text(clang_getTypeSpelling(type)) +
                                declarationLocation(cursor);
                 return CXChildVisit_Break;
@@ -1028,7 +1055,8 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
                 return CXChildVisit_Break;
             }
             variable.encoding = encoding;
-            variable.writable = decorated && !clang_isConstQualifiedType(clang_getCanonicalType(type));
+            variable.writable = (decorated || hasThreadStorage) &&
+                !clang_isConstQualifiedType(clang_getCanonicalType(type));
         }
         return CXChildVisit_Continue;
     }
@@ -1153,11 +1181,21 @@ void addCppTemplateProbe(ParseResult& output, std::string declaration) {
                                      std::move(declaration));
 }
 
+void addCppLifetimeType(ParseResult& output, std::string name) {
+    if (name.rfind("::", 0) == 0) name.erase(0, 2);
+    if (!qualifiedIdentifier(name))
+        throw std::runtime_error("--cpp-lifetime requires a qualified typedef or class name");
+    if (std::find(output.cppLifetimeTypes.begin(), output.cppLifetimeTypes.end(), name) != output.cppLifetimeTypes.end())
+        throw std::runtime_error("duplicate --cpp-lifetime type " + name);
+    output.cppLifetimeTypes.push_back(std::move(name));
+}
+
 void parseCppHeader(TranslationUnit& tu, const std::string& header, const std::vector<const char*>& options,
-                    const ParseResult& output) {
+                    ParseResult& output) {
     const bool memberLayouts = !output.mingw && std::any_of(output.cppData.begin(), output.cppData.end(),
         [](const auto& item) { return !item.second.namedField; });
-    if (!memberLayouts && output.cppTemplateProbes.empty() && output.cppMemberValueLayouts.empty()) {
+    if (!memberLayouts && output.cppTemplateProbes.empty() && output.cppMemberValueLayouts.empty() &&
+        output.cppLifetimeTypes.empty()) {
         parseHeader(tu, header, options);
         return;
     }
@@ -1173,6 +1211,19 @@ void parseCppHeader(TranslationUnit& tu, const std::string& header, const std::v
         contents += "\n\nstatic_assert(sizeof(::" + type + ") > 0);\n";
     for (const auto& [probe, declaration] : output.cppTemplateProbes)
         contents += "\n\nstatic auto " + probe + " = &::" + declaration + ";\n";
+    for (std::size_t i = 0; i < output.cppLifetimeTypes.size(); ++i) {
+        const auto stem = "__thava_lifetime_" + std::to_string(i);
+        const auto type = stem + "_type";
+        const auto input = stem + "_input";
+        const auto copy = stem + "_copy";
+        const auto drop = stem + "_drop";
+        output.cppLifetimeProbes.emplace(copy, CXCursor_Constructor);
+        output.cppLifetimeProbes.emplace(drop, CXCursor_Destructor);
+        contents += "\nusing " + type + " = ::" + output.cppLifetimeTypes[i] + ";\n";
+        contents += "extern " + type + "* " + input + "();\n";
+        contents += "static auto " + copy + " = new " + type + "(*static_cast<const " + type + "*>(" + input + "()));\n";
+        contents += "static auto " + drop + " = (" + input + "()->~" + type + "(), 0);\n";
+    }
     CXUnsavedFile source{header.c_str(), contents.c_str(), static_cast<unsigned long>(contents.size())};
     parseHeader(tu, header, options, &source, "could not resolve the requested C++ declarations");
 }
@@ -1311,7 +1362,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-data ALIAS=TYPEDEF[@VBPTR]]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-data ALIAS=TYPEDEF[@VBPTR]]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -1324,7 +1375,7 @@ void generate(int argc, char** argv) {
         target == "win-x64" ? "x86_64-pc-windows-msvc" : "aarch64-pc-windows-msvc";
     if (target != "win-x64" && target != "win-arm64") throw std::runtime_error("unsupported target " + target);
     if (dll.size() <= 4 || dll.substr(dll.size() - 4) != ".dll" ||
-        dll.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != std::string::npos)
+        dll.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-+") != std::string::npos)
         throw std::runtime_error("expected a DLL basename ending in .dll");
     if (output.extension() != ".thdmeta") throw std::runtime_error("output must end in .thdmeta");
     if (std::filesystem::exists(output)) throw std::runtime_error("output already exists");
@@ -1411,6 +1462,12 @@ void generate(int argc, char** argv) {
             }
             continue;
         }
+        if (optionName == "--cpp-lifetime") {
+            if (!result.allowColor || ++i == argc)
+                throw std::runtime_error("--cpp-lifetime requires a C++ type on Windows x64");
+            addCppLifetimeType(result, argv[i]);
+            continue;
+        }
         if (optionName == "--cpp-member-value") {
             if (!result.allowColor || ++i == argc)
                 throw std::runtime_error("--cpp-member-value requires a pointer-to-member typedef on Windows x64");
@@ -1454,7 +1511,8 @@ void generate(int argc, char** argv) {
         }
         const bool constant = std::string(argv[i]) == "--constant";
         const bool color = std::string(argv[i]) == "--color";
-        const bool variable = std::string(argv[i]) == "--variable";
+        const bool threadLocal = optionName == "--tls-variable";
+        const bool variable = optionName == "--variable" || threadLocal;
         const bool functionType = std::string(argv[i]) == "--function-type";
         const bool virtualMethod = std::string(argv[i]) == "--cpp-virtual";
         if ((color || variable || functionType || virtualMethod) && !result.allowColor)
@@ -1510,7 +1568,11 @@ void generate(int argc, char** argv) {
             const bool decorated = suffix != std::string::npos && identifier(symbol.substr(0, suffix));
             if (ordinalKey.empty() && !identifier(symbol) && !cpp && (variable || !decorated))
                 throw std::runtime_error("invalid export name for " + name + ": " + symbol);
-            if (variable) result.variables.emplace(name, VariableImport{symbol, ""});
+            if (variable) {
+                VariableImport import{symbol, ""};
+                import.threadLocal = threadLocal;
+                result.variables.emplace(name, std::move(import));
+            }
             else {
                 result.functions.emplace(name, FunctionImport{ordinalKey.empty() ? symbol : ordinalKey, "", true, {},
                     separator != std::string::npos, cpp, virtualSlot});
@@ -1533,12 +1595,14 @@ void generate(int argc, char** argv) {
         throw std::runtime_error("select at least one function, variable, constant, or function-pointer typedef");
     if (allExports && !verifyDll) throw std::runtime_error("--all-exports requires a local DLL");
     if (!result.variables.empty() && !verifyDll) throw std::runtime_error("--variable requires a local DLL");
+    const bool hasTlsVariables = std::any_of(result.variables.begin(), result.variables.end(),
+        [](const auto& entry) { return entry.second.threadLocal; });
     CAttachPEExports exports;
     if (verifyDll) {
         try {
             const bool inspectVirtualTables = std::any_of(result.functions.begin(), result.functions.end(),
                 [](const auto& entry) { return entry.second.virtualSlot != -1; });
-            exports = CAttachPE{}.readExports(dllPath, target == "win-arm64", inspectVirtualTables);
+            exports = CAttachPE{}.readExports(dllPath, target == "win-arm64", inspectVirtualTables, hasTlsVariables);
             if (inspectVirtualTables) result.cppPE = &exports;
         } catch (const std::runtime_error& error) {
             throw std::runtime_error(dllPath.string() + ": " + error.what());
@@ -1623,9 +1687,23 @@ void generate(int argc, char** argv) {
         }
     }
     for (auto& [name, variable] : result.variables) {
-        variable.writable = variable.writable && exports.writableData.count(variable.symbol);
         if (variable.encoding.empty())
             throw std::runtime_error("external variable declaration not found: " + name + " (" + variable.symbol + ")");
+        if (variable.threadLocal) {
+            const auto tls = exports.staticTls.find(variable.symbol);
+            if (tls != exports.staticTls.end()) {
+                variable.tlsBinding = "static " + std::to_string(tls->second.first) + " " + std::to_string(tls->second.second);
+            } else {
+                const auto descriptor = "__emutls_v." + variable.symbol;
+                if (!mingw || !exports.importsGnuTlsResolver || !exports.data.count(descriptor))
+                    throw std::runtime_error(name + ": expected a PE TLS export or a descriptor with the DLL's shared MinGW TLS runtime");
+                variable.symbol = descriptor;
+                variable.tlsBinding = "emulated";
+            }
+        }
+        // A PE TLS export points into the initial image, copied to writable storage per thread.
+        if (!exports.staticTls.count(variable.symbol))
+            variable.writable = variable.writable && exports.writableData.count(variable.symbol);
         if (!exports.data.count(variable.symbol))
             throw std::runtime_error(dllPath.string() + ": expected a named data export " + variable.symbol);
     }
@@ -1712,7 +1790,7 @@ void generate(int argc, char** argv) {
     const bool objectCallbacks = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& entry) {
         return entry.second.rfind("fntype ", 0) == 0 && entry.second.find(" fnobj:") != std::string::npos;
     });
-    const int version = (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
@@ -1745,9 +1823,12 @@ void generate(int argc, char** argv) {
     for (const auto& [name, layout] : recordLayouts) writeLayout(writeLayout, name);
     for (const auto& [name, entry] : result.functions) file << entry.record << '\n';
     for (const auto& [alias, entry] : result.cppData) file << entry.record << '\n';
-    for (const auto& [name, entry] : result.variables)
-        file << "var " << name << ' ' << entry.symbol << ' ' << entry.encoding
-             << (entry.writable ? " rw" : "") << '\n';
+    for (const auto& [name, entry] : result.variables) {
+        file << (entry.threadLocal ? "tlsvar " : "var ") << name << ' ' << entry.symbol << ' ' << entry.encoding;
+        if (entry.threadLocal) file << (entry.writable ? " rw " : " ro ") << entry.tlsBinding;
+        else if (entry.writable) file << " rw";
+        file << '\n';
+    }
     for (const auto& [name, value] : result.constants) file << "const " << name << ' ' << value << '\n';
     for (const auto& [name, value] : colors) file << "color " << name << ' ' << value << '\n';
     file.close();
@@ -1761,7 +1842,7 @@ void listCppExports(int argc, char** argv) {
     const bool mingw = argc > 2 && std::string_view(argv[2]) == "--mingw";
     const int header = mingw ? 3 : 2;
     const auto usage = "usage: cattach-meta --list-cpp [--mingw] HEADER DLL "
-                       "[--cpp-base] [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [-- CLANG_FLAGS...]";
+                       "[--cpp-base] [--cpp-lifetime TYPE]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [-- CLANG_FLAGS...]";
     if (argc <= header + 1) throw std::runtime_error(usage);
     ParseResult result;
     result.mingw = mingw;
@@ -1769,6 +1850,11 @@ void listCppExports(int argc, char** argv) {
     for (; i < argc && std::string_view(argv[i]) != "--"; ++i) {
         if (std::string_view(argv[i]) == "--cpp-base" && mingw) {
             result.listBaseStructors = true;
+            continue;
+        }
+        if (std::string_view(argv[i]) == "--cpp-lifetime") {
+            if (++i == argc) throw std::runtime_error(usage);
+            addCppLifetimeType(result, argv[i]);
             continue;
         }
         if (std::string_view(argv[i]) != "--cpp-template" || ++i == argc) throw std::runtime_error(usage);

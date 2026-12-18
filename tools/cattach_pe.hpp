@@ -18,6 +18,8 @@ struct CAttachPEExports {
     std::set<std::string> names;
     std::set<std::string> data;
     std::set<std::string> writableData;
+    std::map<std::string, std::pair<std::int32_t, std::uint32_t>> staticTls;
+    bool importsGnuTlsResolver = false;
     std::set<unsigned> functionOrdinals;
     std::map<std::string, std::uint32_t> functions;
     std::map<std::string, std::vector<std::uint32_t>> virtualTables;
@@ -43,6 +45,10 @@ class CAttachPE {
         for (unsigned i = 0; i < width; ++i)
             value |= std::uint32_t(bytes[pos + i]) << (8 * i);
         return value;
+    }
+
+    std::uint64_t read64(std::size_t pos) const {
+        return read(pos, 4) | (std::uint64_t(read(pos + 4, 4)) << 32);
     }
 
     // Resolve an RVA to a file offset and the available contiguous file bytes.
@@ -80,8 +86,40 @@ class CAttachPE {
         return 0;
     }
 
+    std::string_view stringAt(std::uint32_t rva, std::size_t prefix = 0) const {
+        const auto [pos, available] = region(rva);
+        if (prefix >= available) invalid();
+        const auto* data = reinterpret_cast<const char*>(bytes.data() + pos + prefix);
+        const std::string_view field(data, available - prefix);
+        const auto zero = field.find('\0');
+        if (zero == std::string_view::npos) invalid();
+        return field.substr(0, zero);
+    }
+
+    bool importsGnuTlsResolver(std::uint32_t importRva, std::uint32_t importSize) const {
+        if (!importRva || importSize < 20) return false;
+        const auto imports = table(importRva, importSize, 1);
+        for (std::size_t offset = 0; offset <= importSize - 20; offset += 20) {
+            const auto entry = imports + offset;
+            const auto name = read(entry + 12, 4);
+            if (!name) break;
+            if (stringAt(name) != "libgcc_s_seh-1.dll") continue;
+            auto lookup = read(entry, 4);
+            if (!lookup) lookup = read(entry + 16, 4);
+            const auto [start, available] = region(lookup);
+            for (std::size_t i = 0; i < available / 8; ++i) {
+                const auto thunk = read64(start + 8 * i);
+                if (!thunk) break;
+                if (thunk <= UINT32_MAX && stringAt(static_cast<std::uint32_t>(thunk), 2) == "__emutls_get_address")
+                    return true;
+            }
+        }
+        return false;
+    }
+
 public:
-    CAttachPEExports readExports(const std::filesystem::path& dll, bool arm64, bool inspectVirtualTables = false) {
+    CAttachPEExports readExports(const std::filesystem::path& dll, bool arm64, bool inspectVirtualTables = false,
+                                 bool inspectTls = false) {
         std::ifstream stream(dll, std::ios::binary);
         if (!stream) throw std::runtime_error("cannot open DLL");
         bytes.assign(std::istreambuf_iterator<char>(stream), {});
@@ -118,7 +156,25 @@ public:
         constexpr std::uint32_t readable = 0x40000000;
         constexpr std::uint32_t writable = 0x80000000;
         constexpr std::uint32_t executable = 0x20000000;
-        const auto imageBase = std::uint64_t(read(opt + 24, 4)) | (std::uint64_t(read(opt + 28, 4)) << 32);
+        const auto imageBase = read64(opt + 24);
+        std::uint64_t tlsStart = 0, tlsSize = 0, tlsIndex = 0;
+        const auto directoryCount = read(opt + 108, 4);
+        if (inspectTls && directoryCount > 1 && optSize >= 128)
+            exports.importsGnuTlsResolver = importsGnuTlsResolver(read(opt + 120, 4), read(opt + 124, 4));
+        if (inspectTls && directoryCount > 9 && optSize >= 192 && read(opt + 188, 4) >= 40) {
+            const auto tls = table(read(opt + 184, 4), 40, 1);
+            const auto rawStart = read64(tls);
+            const auto rawEnd = read64(tls + 8);
+            const auto index = read64(tls + 16);
+            if (rawStart < imageBase || rawStart - imageBase > UINT32_MAX || rawEnd < rawStart ||
+                rawEnd - rawStart > UINT32_MAX || index < imageBase || index - imageBase > UINT32_MAX)
+                invalid();
+            tlsStart = rawStart - imageBase;
+            tlsSize = rawEnd - rawStart + read(tls + 32, 4);
+            tlsIndex = index - imageBase;
+            if (tlsSize > UINT32_MAX || !(sectionFlags(static_cast<std::uint32_t>(tlsIndex)) & writable))
+                invalid();
+        }
         const auto ordinalBase = read(directory + 16, 4);
         if (ordinalBase <= 0xffff) {
             const auto slots = std::min(addresses, 0x10000u - ordinalBase);
@@ -147,6 +203,12 @@ public:
             if ((flags & (readable | executable)) == readable) {
                 exports.data.insert(name);
                 if (flags & writable) exports.writableData.insert(name);
+                if (address >= tlsStart && address - tlsStart < tlsSize && address - tlsStart <= INT32_MAX) {
+                    const auto delta = static_cast<std::int64_t>(tlsIndex) - address;
+                    if (delta < INT32_MIN || delta > INT32_MAX) invalid();
+                    exports.staticTls.emplace(name, std::pair{static_cast<std::int32_t>(delta),
+                                                             static_cast<std::uint32_t>(address - tlsStart)});
+                }
                 if (inspectVirtualTables && name.rfind("??_7", 0) == 0) {
                     const auto [start, available] = region(address);
                     const auto slots = std::min(available / 8, static_cast<std::size_t>(cAttachMaxVirtualSlot + 1));

@@ -1006,7 +1006,16 @@ To select a C++ variable or static data member, pass
 `--variable ALIAS=DECORATED_EXPORT`. With metadata version 26, a mutable C++
 declaration in a writable PE section supports plain assignment such as
 `vendor.counter = 10`. A const declaration or a read-only section permits reads
-only. Thread-local variables require separate support.
+only.
+
+For a constant-initialized C++ thread-local scalar on Windows x64, pass
+`--tls-variable ALIAS=DECORATED_EXPORT` instead. The converter verifies the
+local DLL and emits metadata version 29. MSVC can publish the TLS symbol
+as a DATA export in a module definition file. For MinGW-w64 emulated TLS,
+publish the `__emutls_v.` descriptor with DATA and link against the shared
+`libgcc_s_seh-1.dll`. Pass the decorated name of the C++ declaration to the
+converter. Each access resolves the calling thread's storage. A mutable
+declaration allows assignment, and a const declaration allows reads.
 
 Windows x64 metadata version 9 supports C `__vectorcall` exports with
 fixed scalar and pointer signatures. Version 10 adds 128-bit SIMD values and
@@ -1163,6 +1172,16 @@ releasing caller-owned storage. Use the DLL's own release API for objects the
 DLL owns. C++ references are passed as address handles. Trivial C-compatible
 records can pass by value, and an instance method returning one uses the MSVC
 return buffer after the object pointer.
+
+For a class template specialization such as `std::string`, add
+`--cpp-lifetime std::string` to both `--list-cpp` and the conversion command.
+The tool locates the copy constructor and destructor for the instantiated
+type. Select the exported symbols using `ALIAS=EXPORT`. MSVC DLL authors
+can export an explicit instantiation. For MinGW-w64, use the matching
+`libstdc++-6.dll` where it exports the relevant members. The collector needs
+the matching standard-library headers. Allocate the storage from the
+generated size and alignment constants, copy into it and destroy each
+constructed object before freeing its storage.
 
 An ordinary import calls the named implementation directly. Use
 `--cpp-virtual ALIAS=SYMBOL` for dynamic dispatch when the tool can verify
