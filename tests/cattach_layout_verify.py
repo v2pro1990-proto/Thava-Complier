@@ -154,7 +154,7 @@ cons.out(abi.check_packed_probe(packed))
             ("abi.call_probe(1, 0)", "Expected a named Thava function"),
             ("abi.probe_variadic(1.5)", "Wrong argument count"),
             ("abi.probe_variadic(1.5, 0, [1])", "Invalid variadic C argument 3"),
-            ("abi.probe_variadic(1.5, 0" + ", 1" * 31 + ")", "Wrong argument count"),
+            ("abi.probe_variadic(1.5, 0" + ", 1" * 63 + ")", "Wrong argument count"),
             ("<int> func wrong() { return 0 }\nabi.call_probe(wrong, 0)", "C callback signature does not match"),
         ):
             source.write_text(attach + program + "\n", encoding="utf-8")
