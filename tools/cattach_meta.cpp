@@ -467,6 +467,8 @@ struct ParseResult {
     std::map<std::string, CXCursorKind> cppLifetimeProbes;
     std::map<std::string, std::string> cppRecordAliases;
     bool cppObjects = false;
+    bool cppArrays = false;
+    bool marshalledArray = false;
     bool mingw = false;
     bool gnuObjects = false;
     bool combinedCpp = false;
@@ -547,6 +549,34 @@ bool isSmallConstructorOnlyClass(CXType value) {
             abiType(clang_getCursorType(child), true).empty())) return CXChildVisit_Break;
         return CXChildVisit_Continue;
     }, nullptr);
+}
+
+int cppIntArrayExtent(CXType canonical) {
+    if (canonical.kind != CXType_Record) return 0;
+    const auto primary = clang_getSpecializedCursorTemplate(clang_getTypeDeclaration(canonical));
+    if (clang_Cursor_isNull(primary) || text(clang_getCursorSpelling(primary)) != "array") return 0;
+    const auto owner = clang_getCursorSemanticParent(primary);
+    if (clang_getCursorKind(owner) != CXCursor_Namespace || text(clang_getCursorSpelling(owner)) != "std" ||
+        clang_getCursorKind(clang_getCursorSemanticParent(owner)) != CXCursor_TranslationUnit) return 0;
+
+    auto name = text(clang_getTypeSpelling(canonical));
+    name.erase(std::remove(name.begin(), name.end(), ' '), name.end());
+    constexpr std::string_view prefix = "std::array<int,";
+    if (name.rfind(prefix, 0) != 0 || name.back() != '>') return 0;
+    const auto count = std::string_view(name).substr(prefix.size(), name.size() - prefix.size() - 1);
+    std::int32_t extent = 0;
+    if (!cAttachParseInt(count, extent) || extent < 1 || extent > 64) return 0;
+    return extent;
+}
+
+std::string cppArrayType(CXType type) {
+    const auto canonical = clang_getCanonicalType(type);
+    const auto extent = cppIntArrayExtent(canonical);
+    // std::array is contiguous. Require a trivial layout with no extra
+    // storage beyond the signed 32-bit elements on this target.
+    if (!extent || !clang_isPODType(canonical) || clang_Type_getSizeOf(canonical) != 4 * extent ||
+        clang_Type_getAlignOf(canonical) != 4) return {};
+    return "array32:" + std::to_string(extent);
 }
 
 std::string cppValueType(CXType type, bool result,
@@ -792,6 +822,12 @@ CXChildVisitResult visitCppSymbol(CXCursor cursor, CXCursorKind kind, ParseResul
                 return std::string("obj:") + std::to_string(alignment);
             }
             if (vectorcall && clang_getCanonicalType(value).kind == CXType_Record) return std::string{};
+            if (output.cppArrays && !vectorcall) {
+                if (auto array = cppArrayType(value); !array.empty()) {
+                    output.marshalledArray = true;
+                    return array;
+                }
+            }
             return cppValueType(value, result, layouts, output);
         };
         const auto result = constructor || destructor ? "void" : encode(resultType, true);
@@ -1190,12 +1226,37 @@ void addCppLifetimeType(ParseResult& output, std::string name) {
     output.cppLifetimeTypes.push_back(std::move(name));
 }
 
+struct CppArrayProbes {
+    const ParseResult& imports;
+    std::set<int> extents;
+};
+
+CXChildVisitResult collectCppArrays(CXCursor cursor, CXCursor, CXClientData data) {
+    const auto kind = clang_getCursorKind(cursor);
+    if (kind == CXCursor_Namespace || kind == CXCursor_LinkageSpec ||
+        kind == CXCursor_ClassDecl || kind == CXCursor_StructDecl || kind == CXCursor_UnexposedDecl)
+        return CXChildVisit_Recurse;
+    if (kind != CXCursor_FunctionDecl && kind != CXCursor_CXXMethod && kind != CXCursor_Constructor)
+        return CXChildVisit_Continue;
+    auto& probes = *static_cast<CppArrayProbes*>(data);
+    if (!probes.imports.cppAliases.count(cppFunctionSymbol(cursor, kind, probes.imports.mingw)))
+        return CXChildVisit_Continue;
+    const auto add = [&](CXType type) {
+        if (const auto extent = cppIntArrayExtent(clang_getCanonicalType(type)))
+            probes.extents.insert(extent);
+    };
+    add(clang_getCursorResultType(cursor));
+    const auto signature = clang_getCursorType(cursor);
+    for (int i = 0; i < clang_getNumArgTypes(signature); ++i) add(clang_getArgType(signature, i));
+    return CXChildVisit_Continue;
+}
+
 void parseCppHeader(TranslationUnit& tu, const std::string& header, const std::vector<const char*>& options,
                     ParseResult& output) {
     const bool memberLayouts = !output.mingw && std::any_of(output.cppData.begin(), output.cppData.end(),
         [](const auto& item) { return !item.second.namedField; });
     if (!memberLayouts && output.cppTemplateProbes.empty() && output.cppMemberValueLayouts.empty() &&
-        output.cppLifetimeTypes.empty()) {
+        output.cppLifetimeTypes.empty() && !output.cppArrays) {
         parseHeader(tu, header, options);
         return;
     }
@@ -1226,6 +1287,21 @@ void parseCppHeader(TranslationUnit& tu, const std::string& header, const std::v
     }
     CXUnsavedFile source{header.c_str(), contents.c_str(), static_cast<unsigned long>(contents.size())};
     parseHeader(tu, header, options, &source, "could not resolve the requested C++ declarations");
+    if (!output.cppArrays) return;
+
+    CppArrayProbes probes{output, {}};
+    clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), collectCppArrays, &probes);
+    if (probes.extents.empty()) return;
+    for (const auto extent : probes.extents)
+        contents += "\nstatic_assert(sizeof(::std::array<int, " + std::to_string(extent) + ">) > 0);\n";
+
+    // Force the selected specializations to have a layout, even when the
+    // header only declares functions that take or return the array by value.
+    clang_disposeTranslationUnit(tu.unit);
+    tu.unit = nullptr;
+    source.Contents = contents.c_str();
+    source.Length = static_cast<unsigned long>(contents.size());
+    parseHeader(tu, header, options, &source, "could not determine the requested C++ array layouts");
 }
 
 CXChildVisitResult visitMacroValue(CXCursor cursor, CXCursor, CXClientData data) {
@@ -1362,7 +1438,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-data ALIAS=TYPEDEF[@VBPTR]]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-array] [--cpp-data ALIAS=TYPEDEF[@VBPTR]]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -1398,6 +1474,12 @@ void generate(int argc, char** argv) {
             continue;
         }
         const std::string_view optionName = argv[i];
+        if (optionName == "--cpp-array") {
+            if (!result.allowColor || result.cppArrays)
+                throw std::runtime_error("--cpp-array is a Windows x64 option and may only be specified once");
+            result.cppArrays = true;
+            continue;
+        }
         if (optionName == "--cpp-guard") {
             if (!result.allowColor || ++i == argc || !identifier(argv[i]) ||
                 !result.cppGuards.insert(argv[i]).second)
@@ -1790,7 +1872,9 @@ void generate(int argc, char** argv) {
     const bool objectCallbacks = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& entry) {
         return entry.second.rfind("fntype ", 0) == 0 && entry.second.find(" fnobj:") != std::string::npos;
     });
-    const int version = hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    if (result.cppArrays && !result.marshalledArray)
+        throw std::runtime_error("--cpp-array requires a selected C++ function with a supported std::array<int, N> argument or result");
+    const int version = result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;

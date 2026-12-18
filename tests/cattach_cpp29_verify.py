@@ -81,6 +81,25 @@ cons.out(abi.value, abi.observed())
     print("A08 thread-local variable PASS -O0/-O3", flush=True)
 
 
+def stl_flags(work, mingw, resource_dir):
+    flags = []
+    if resource_dir:
+        flags.append(f"-resource-dir={resource_dir}")
+    elif not mingw:
+        flags.append("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
+    if mingw:
+        gxx = shutil.which("g++")
+        assert gxx, "MinGW-w64 g++ not found"
+        settings = subprocess.run([gxx, "-v", "-E", "-x", "c++", "-"], cwd=work,
+                                  input="", capture_output=True, text=True, check=True)
+        includes = settings.stderr.split("#include <...> search starts here:\n", 1)[1]
+        for entry in includes.split("End of search list.", 1)[0].splitlines():
+            path = Path(entry.strip()).resolve()
+            option = "-idirafter" if "/lib/gcc/" in path.as_posix() else "-isystem"
+            flags.extend((option, str(path)))
+    return ["--", *flags] if flags else []
+
+
 def string_lifetime(work, compiler, converter, mingw, resource_dir):
     work.mkdir()
     (work / "fixture.hpp").write_text("""#include <string>
@@ -102,9 +121,7 @@ const char* data(const std::string& p) { return p.c_str(); }
 """, encoding="utf-8")
 
     profile = ["--mingw"] if mingw else []
-    flags = []
-    if resource_dir:
-        flags.append(f"-resource-dir={resource_dir}")
+    clang_flags = stl_flags(work, mingw, resource_dir)
     lifetime_dll = "./fixture.dll"
     if mingw:
         gxx = shutil.which("g++")
@@ -113,20 +130,10 @@ const char* data(const std::string& p) { return p.c_str(); }
         assert Path(lifetime_dll).is_file(), lifetime_dll
         run(work, "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
             "-shared", "fixture.cpp", "-o", "fixture.dll")
-        settings = subprocess.run([gxx, "-v", "-E", "-x", "c++", "-"], cwd=work,
-                                  input="", capture_output=True, text=True, check=True)
-        includes = settings.stderr.split("#include <...> search starts here:\n", 1)[1]
-        for entry in includes.split("End of search list.", 1)[0].splitlines():
-            path = Path(entry.strip()).resolve()
-            option = "-idirafter" if "/lib/gcc/" in path.as_posix() else "-isystem"
-            flags.extend((option, str(path)))
     else:
-        if not resource_dir:
-            flags.append("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
         run(work, "cl", "/nologo", "/std:c++17", "/O2", "/W4", "/WX", "/wd4251", "/MD",
             "/EHsc", "/LD", "fixture.cpp", "/Fe:fixture.dll")
 
-    clang_flags = ["--", *flags] if flags else []
     listed = output(work, converter, "--list-cpp", *profile, "fixture.hpp", "./fixture.dll", *clang_flags)
     selectors = []
     for line in listed.splitlines():
@@ -178,6 +185,72 @@ verify("long enough to force heap allocation")
     print("C20 std::string copy and destruction PASS -O0/-O3", flush=True)
 
 
+def array_lists(work, compiler, converter, mingw, resource_dir):
+    work.mkdir()
+    flags = stl_flags(work, mingw, resource_dir)
+    (work / "fixture.hpp").write_text("""#include <array>
+namespace seq {
+__declspec(dllexport) std::array<int, 1> increment(std::array<int, 1>);
+__declspec(dllexport) std::array<int, 2> reverse(std::array<int, 2>);
+__declspec(dllexport) std::array<int, 3> rotate(std::array<int, 3>);
+}
+""", encoding="utf-8")
+    (work / "fixture.cpp").write_text("""#include "fixture.hpp"
+namespace seq {
+std::array<int, 1> increment(std::array<int, 1> a) { return {a[0] + 1}; }
+std::array<int, 2> reverse(std::array<int, 2> a) { return {a[1], a[0]}; }
+std::array<int, 3> rotate(std::array<int, 3> a) { return {a[2], a[0], a[1]}; }
+}
+""", encoding="utf-8")
+    if mingw:
+        run(work, "g++", "-shared", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+            "fixture.cpp", "-o", "fixture.dll")
+    else:
+        run(work, "cl", "/nologo", "/std:c++17", "/O2", "/W4", "/WX", "/MD", "/EHsc",
+            "/LD", "fixture.cpp", "/Fe:fixture.dll")
+    profile = ["--mingw"] if mingw else []
+    listed = output(work, converter, "--list-cpp", *profile, "fixture.hpp", "./fixture.dll", *flags)
+    selectors = []
+    for line in listed.splitlines():
+        name, export = line.split("\t", 1)
+        if name.startswith("seq::"):
+            alias = name.split("::", 1)[1].split("(", 1)[0]
+            selectors.append(f"{alias}={export}")
+    assert len(selectors) == 3, listed
+    run(work, converter, "win-x64", "fixture.hpp", "./fixture.dll", "array.thdmeta",
+        *profile, "--cpp-array", *selectors, *flags)
+    metadata = (work / "array.thdmeta").read_text(encoding="utf-8")
+    assert metadata.startswith("thava-c-abi 30\n"), metadata
+    for i in (1, 2, 3):
+        assert f"array32:{i} array32:{i}" in metadata, metadata
+
+    (work / "main.thv").write_text("""@cattach "array.thdmeta" as "seq"
+<lst> first = seq.increment([-2])
+<lst> second = seq.reverse([12, -44])
+<lst> source = [17, -3, 80]
+<lst> third = seq.rotate(source)
+<lst> nested = seq.rotate(seq.rotate(source))
+cons.out(first[0], second[0], second[1], third[0], third[1], third[2])
+cons.out(nested[0], nested[1], nested[2])
+try {
+    seq.rotate([1, 2])
+} except RuntimeError {
+    cons.out("length caught")
+}
+try {
+    seq.increment([2147483648])
+} except RuntimeError {
+    cons.out("range caught")
+}
+""", encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"array-{opt[1:]}.exe"
+        compile_thava(work, compiler, "main.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
+        assert actual == "-1 -44 12 80 17 -3\n-3 80 17\nlength caught\nrange caught", (opt, actual)
+    print("C21 std::array<int, N> list round trips PASS -O0/-O3", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -190,6 +263,7 @@ def main():
         compiler, converter = args.compiler.resolve(), args.converter.resolve()
         verify(Path(temp), compiler, converter, args.mingw)
         string_lifetime(Path(temp) / "string", compiler, converter, args.mingw, args.clang_resource_dir)
+        array_lists(Path(temp) / "array", compiler, converter, args.mingw, args.clang_resource_dir)
 
 
 if __name__ == "__main__":

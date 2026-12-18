@@ -2312,6 +2312,10 @@ public:
     // Element type of `base[i]`: known from the list variable's declaration, or
     // inferred from a list literal such as `[1.5, 2.5][i]`.
     ThavaType elemTypeOfIndexedList(ASTNode* base) {
+        if (const auto* call = dynamic_cast<const CCallNode*>(base)) {
+            const auto* info = call->metadata();
+            if (info && info->result.cppArrayExtent) return ThavaType::INT;
+        }
         if (auto v = dynamic_cast<VarNode*>(base)) {
             auto it = listElemTypes.find(v->getName());
             if (it != listElemTypes.end()) return it->second;
@@ -7399,6 +7403,60 @@ public:
         return info.result.type;
     }
 
+    void emitCAttachArrayArgument(ASTNode* argument, int extent) {
+        using namespace x86;
+        if (!dynamic_cast<CollectionNode*>(argument) && elemTypeOfIndexedList(argument) != ThavaType::INT) {
+            diag::fail("A C++ std::array<int, N> requires a list with known integer elements.", argument->span);
+        }
+
+        emitExpr(argument, ThavaType::LIST);
+        requireCAttachAddress(RAX, "C++ std::array source list is null.");
+        const auto correct = enc.createLabel();
+        enc.mov_rm(R10, RAX, 0);
+        enc.cmp_ri32(R10, extent);
+        enc.je(correct);
+        emitThrowCall(nullptr, nullptr, "Wrong list length for C++ std::array.");
+        enc.bindLabel(correct);
+        enc.mov_rr(RDX, RAX);
+        emitCRecordTemp(RAX, extent * 4, 4, argument->span);
+        const auto rangeError = enc.createLabel();
+        const auto done = enc.createLabel();
+        for (int i = 0; i < extent; ++i) {
+            enc.mov_rm(R10, RDX, 8 + i * 8);
+            enc.mov_rr(R11, R10);
+            enc.shl_ri(R11, 32);
+            enc.sar_ri(R11, 32);
+            enc.cmp_rr(R10, R11);
+            enc.jne(rangeError);
+            enc.mov_mr32(RAX, i * 4, R10);
+        }
+        if (cRecordInRegister(extent * 4)) readCWord(RAX, RAX, 0, extent * 4);
+        enc.jmp(done);
+        enc.bindLabel(rangeError);
+        emitThrowCall(nullptr, nullptr, "Integer list element is out of range for C++ std::array.");
+        enc.bindLabel(done);
+    }
+
+    void emitCAttachArrayResult(int extent, int32_t indirectSlot) {
+        using namespace x86;
+        const auto saved = currentFrameOffset;
+        const auto slot = indirectSlot ? indirectSlot : allocateFrameSlot();
+        if (!indirectSlot) enc.mov_mr_rbp(slot, RAX);
+        enc.mov_ri64(RCX, (extent + 1) * 8);
+        enc.call_iat_func("malloc");
+        requireCAttachAddress(RAX, "Could not allocate the C++ std::array result list.");
+        enc.mov_ri64(R10, extent);
+        enc.mov_mr(RAX, 0, R10);
+        if (indirectSlot) enc.mov_rm_rbp(RDX, slot);
+        else enc.lea_rm_rbp(RDX, slot);
+        for (int i = 0; i < extent; ++i) {
+            readCWord(R10, RDX, i * 4, 4, true);
+            enc.mov_mr(RAX, 8 + i * 8, R10);
+        }
+        currentFrameOffset = saved;
+        lastCollectionElemType = ThavaType::INT;
+    }
+
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
         if (info.cppData != CAttachDataMember::None) return emitCAttachDataMember(call, info);
         using namespace x86;
@@ -7424,15 +7482,15 @@ public:
             });
         if (usesAvx) emitRequireCAttachAvx();
         const auto* resultLayout = result.recordName.empty() ? nullptr : &g_cRecordLayouts.at(result.recordName);
-        const int resultSize = resultLayout ? resultLayout->totalSize : 0;
+        const int resultSize = resultLayout ? resultLayout->totalSize : result.cppArrayExtent * 4;
         const bool microsoftReceiver = info.cppReceiver && !info.mingw;
         const bool indirectResult = resultSize && !result.vectorCount &&
             (microsoftReceiver || !cRecordInRegister(resultSize));
         int32_t resultSlot = 0;
         int32_t memberPointerSlot = 0;
         if (indirectResult || result.vectorCount) {
-            if (materialize) emitCRecordAllocation(resultSize, resultLayout->cAlignment);
-            else emitCRecordTemp(RAX, resultSize, resultLayout->cAlignment, call.span);
+            if (materialize && resultLayout) emitCRecordAllocation(resultSize, resultLayout->cAlignment);
+            else emitCRecordTemp(RAX, resultSize, resultLayout ? resultLayout->cAlignment : 4, call.span);
             resultSlot = allocateFrameSlot();
             if (indirectResult && !microsoftReceiver) slots.push_back({resultSlot, false});
             enc.mov_mr_rbp(resultSlot, RAX);
@@ -7452,7 +7510,9 @@ public:
             const bool forwardPointer = i < call.forwardCallbackPointer.size() && call.forwardCallbackPointer[i];
             const bool callback = !param.callback.empty() && !forwardPointer &&
                 (!literal || literal->getLitType() != ThavaType::NONE);
-            const auto actual = callback ? emitCAttachCallback(argument, param.callback, param.pointee.get()) :
+            if (param.cppArrayExtent) emitCAttachArrayArgument(argument, param.cppArrayExtent);
+            const auto actual = param.cppArrayExtent ? ThavaType::LIST :
+                callback ? emitCAttachCallback(argument, param.callback, param.pointee.get()) :
                 directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
                 bytes && constructor ? emitExprRaw(argument, expected, true) :
                 emitExpr(argument, expected);
@@ -7634,6 +7694,11 @@ public:
             enc.bindLabel(unknown);
             emitThrowCall(nullptr, nullptr, "C++ DLL reported an unknown exception.");
             enc.bindLabel(ok);
+        }
+        if (result.cppArrayExtent) {
+            emitCAttachArrayResult(result.cppArrayExtent, indirectResult ? resultSlot : 0);
+            currentFrameOffset = saved;
+            return result.type;
         }
         if (indirectResult && info.cppReceiver) enc.mov_rm_rbp(RAX, resultSlot);
         currentFrameOffset = saved;

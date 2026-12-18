@@ -1183,6 +1183,13 @@ the matching standard-library headers. Allocate the storage from the
 generated size and alignment constants, copy into it and destroy each
 constructed object before freeing its storage.
 
+Add `--cpp-array` when converting a Windows x64 C++ function that takes or
+returns `std::array<int, N>` by value. Native Thava accepts a list of signed
+32-bit integers in that argument and returns an ordinary `<lst>` for the C++
+array result. The current binding accepts extents from 1 through 64. It checks
+the list length and integer ranges before calling the DLL. The converter
+verifies the C++ layout and writes metadata version 30.
+
 An ordinary import calls the named implementation directly. Use
 `--cpp-virtual ALIAS=SYMBOL` for dynamic dispatch when the tool can verify
 the slot against the declaring class's exported MSVC vtable. Otherwise use

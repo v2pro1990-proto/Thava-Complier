@@ -4858,6 +4858,14 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                     continue;
                 }
                 const auto& param = info->params[i];
+                if (param.cppArrayExtent) {
+                    if (auto* list = dynamic_cast<CollectionNode*>(arg)) {
+                        for (const auto& element : list->getElements()) {
+                            if (element->getType(env) != ThavaType::INT)
+                                diag::fail("A C++ std::array<int, N> requires integer list elements.", element->span);
+                        }
+                    }
+                }
                 if (!param.callback.empty()) {
                     if (actual == ThavaType::NONE) continue;
                     if (actual == ThavaType::CUSTOM && !param.pointerName.empty() &&

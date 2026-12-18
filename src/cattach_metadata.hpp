@@ -21,6 +21,7 @@ struct CAttachType {
     bool opaqueFunctionPointer = false;
     std::string pointerName{};
     int cppObjectAlignment = 0;
+    int cppArrayExtent = 0;
 
     bool isPointerHandle() const {
         return type == ThavaType::INT && bits == 64 && !signedInteger && !unsigned64;
@@ -340,7 +341,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool tlsVariables = line == "thava-c-abi 29";
+    const bool cppArrays = line == "thava-c-abi 30";
+    const bool tlsVariables = cppArrays || line == "thava-c-abi 29";
     const bool cppLayoutExtensions = tlsVariables || line == "thava-c-abi 28";
     const bool extendedLayouts = cppLayoutExtensions || line == "thava-c-abi 27";
     const bool win64Extensions = extendedLayouts || line == "thava-c-abi 26";
@@ -639,7 +641,17 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         };
         const bool defaultVectorResult = win64Extensions && cpp && !cppReceiver && !vectorcall &&
             result.rfind("vec:", 0) == 0;
+        const auto arrayType = [&](const std::string& encoding) {
+            std::int32_t extent = 0;
+            if (!cppArrays || !cpp || vectorcall ||
+                !cAttachParseInt(std::string_view(encoding).substr(8), extent) || extent < 1 || extent > 64)
+                error("invalid C++ array list encoding.");
+            CAttachType type{ThavaType::LIST};
+            type.cppArrayExtent = extent;
+            return type;
+        };
         CAttachFunction signature{dll, symbol,
+            result.rfind("array32:", 0) == 0 ? arrayType(result) :
             (vectorType(result) || defaultVectorResult) ?
                          parseCAttachVectorcallType(result, true, input.span, declaredRecords, vectors,
                                                     wideVectors && !defaultVectorResult) :
@@ -722,6 +734,10 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 CAttachType storage{ThavaType::INT, 64};
                 storage.cppObjectAlignment = alignment;
                 signature.params.push_back(std::move(storage));
+                continue;
+            }
+            if (param.rfind("array32:", 0) == 0) {
+                signature.params.push_back(arrayType(param));
                 continue;
             }
             signature.params.push_back(vectorType(param) ?
