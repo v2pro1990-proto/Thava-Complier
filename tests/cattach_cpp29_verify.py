@@ -115,15 +115,26 @@ def stl_flags(work, mingw, resource_dir):
     return ["--", *flags] if flags else []
 
 
-def string_lifetime(work, compiler, converter, mingw, resource_dir):
+def string_lifetime(work, compiler, converter, mingw, resource_dir, debug_msvc=False):
     work.mkdir()
-    (work / "fixture.hpp").write_text("""#include <string>
+    header = """#include <string>
 namespace probe {
 __declspec(dllexport) std::string make(const char* p);
 __declspec(dllexport) unsigned length(const std::string& p);
 __declspec(dllexport) const char* data(const std::string& p);
 }
-""", encoding="utf-8")
+"""
+    layout = ""
+    if debug_msvc:
+        layout = "static_assert(_ITERATOR_DEBUG_LEVEL == 2 && sizeof(std::string) == 40);\n"
+        # Older libclang may parse the newer MSVC debug STL without this builtin.
+        header = """#ifdef __clang__
+#if !__has_builtin(__builtin_verbose_trap)
+#define __builtin_verbose_trap(...) __builtin_trap()
+#endif
+#endif
+""" + header
+    (work / "fixture.hpp").write_text(header + layout, encoding="utf-8")
     (work / "fixture.cpp").write_text("""#include "fixture.hpp"
 #ifdef _MSC_VER
 template class __declspec(dllexport) std::basic_string<char>;
@@ -137,6 +148,10 @@ const char* data(const std::string& p) { return p.c_str(); }
 
     profile = ["--mingw"] if mingw else []
     clang_flags = stl_flags(work, mingw, resource_dir)
+    if debug_msvc:
+        if not clang_flags:
+            clang_flags = ["--"]
+        clang_flags.extend(["-D_DEBUG", "-D_DLL", "-D_MT", "-D_ITERATOR_DEBUG_LEVEL=2"])
     lifetime_dll = "./fixture.dll"
     if mingw:
         gxx = shutil.which("g++")
@@ -146,7 +161,7 @@ const char* data(const std::string& p) { return p.c_str(); }
         run(work, "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
             "-shared", "fixture.cpp", "-o", "fixture.dll")
     else:
-        run(work, "cl", "/nologo", "/std:c++17", "/O2", "/W4", "/WX", "/wd4251", "/MD",
+        run(work, "cl", "/nologo", "/std:c++17", "/O2", "/W4", "/WX", "/wd4251", "/MDd" if debug_msvc else "/MD",
             "/EHsc", "/LD", "fixture.cpp", "/Fe:fixture.dll")
 
     listed = output(work, converter, "--list-cpp", *profile, "fixture.hpp", "./fixture.dll", *clang_flags)
@@ -197,7 +212,258 @@ verify("long enough to force heap allocation")
         compile_thava(work, compiler, "main.thv", "--target", "win-x64", "--native", opt, "-o", exe)
         actual = output(work, str(work / exe))
         assert actual == "5 115 116 0\n36 108 110 0", (opt, actual)
-    print("C20 std::string copy and destruction PASS -O0/-O3", flush=True)
+    case = "F19 MSVC debug STL" if debug_msvc else "C20"
+    print(f"{case} std::string copy and destruction PASS -O0/-O3", flush=True)
+
+
+def msvc_avx_lifetime(work, compiler, converter, resource_dir):
+    work.mkdir()
+    (work / "fixture.hpp").write_text("""#include <immintrin.h>
+namespace avx_lifetime {
+struct WidePair { __m256 first, second; };
+struct Ticket {
+    int value;
+    explicit Ticket(int n) : value(n) {}
+    __declspec(dllexport) ~Ticket();
+};
+__declspec(dllexport) Ticket __vectorcall create(int tag, WidePair pair);
+__declspec(dllexport) int value(const Ticket& ticket);
+__declspec(dllexport) int destroyed();
+}
+""", encoding="utf-8")
+    (work / "fixture.cpp").write_text("""#include "fixture.hpp"
+namespace avx_lifetime {
+static int last_destroyed;
+Ticket::~Ticket() { last_destroyed = value; }
+Ticket __vectorcall create(int tag, WidePair pair) {
+    float first[8], second[8];
+    _mm256_storeu_ps(first, pair.first);
+    _mm256_storeu_ps(second, pair.second);
+    last_destroyed = 0;
+    return Ticket(tag + 2 * static_cast<int>(first[7]) + 3 * static_cast<int>(second[6]));
+}
+int value(const Ticket& ticket) { return ticket.value; }
+int destroyed() { return last_destroyed; }
+}
+""", encoding="utf-8")
+    run(work, "cl", "/nologo", "/std:c++17", "/arch:AVX", "/O2", "/W4", "/WX",
+        "/MD", "/EHsc", "/LD", "fixture.cpp", "/Fe:fixture.dll")
+    flags = stl_flags(work, False, resource_dir)
+    listed = output(work, converter, "--list-cpp", "fixture.hpp", "./fixture.dll", *flags)
+    symbols = dict(line.split("\t", 1) for line in listed.splitlines())
+    selectors = []
+    for name, symbol in symbols.items():
+        for prefix, alias in (("create(", "create"), ("value(", "value"),
+                              ("destroyed(", "destroyed"), ("Ticket::~Ticket(", "drop")):
+            if name.startswith("avx_lifetime::" + prefix):
+                selectors.append(f"{alias}={symbol}")
+    assert len(selectors) == 4, listed
+    run(work, converter, "win-x64", "fixture.hpp", "./fixture.dll", "wide.thdmeta",
+        "--cpp-value", "create", *selectors, *flags)
+    (work / "wide.thv").write_text("""@cattach "wide.thdmeta" as "wide"
+<__m256> a = __m256(1, 2, 3, 4, 5, 6, 7, 8)
+<__m256> b = __m256(10, 20, 30, 40, 50, 60, 70, 80)
+<WidePair> pair = WidePair(a, b)
+<int64> ticket = clib.alloc(wide.create_result_size)
+wide.create(ticket, 5, pair)
+cons.out(wide.value(ticket), wide.destroyed())
+wide.drop(ticket)
+cons.out(wide.destroyed())
+clib.free(ticket)
+""", encoding="utf-8")
+    avx = bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(39))
+    for opt in ("-O0", "-O3"):
+        exe = f"wide-{opt[1:]}.exe"
+        compile_thava(work, compiler, "wide.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        if avx:
+            actual = output(work, str(work / exe))
+            assert actual == "231 0\n231", (opt, actual)
+        else:
+            guarded = subprocess.run([str(work / exe)], cwd=work, text=True, capture_output=True)
+            assert guarded.returncode == 1 and "requires AVX support" in guarded.stdout, guarded
+    print("F06 MSVC HVA-256 and C++ lifetime " + ("PASS -O0/-O3" if avx else "AVX guard only"), flush=True)
+
+
+def msvc_general_member(work, compiler, converter):
+    work.mkdir()
+    (work / "fixture.hpp").write_text("""struct Root { int value; int score(int n) const; };
+struct Prefix { long long prefix; };
+struct General;
+using Member = int (General::*)(int) const;
+static_assert(sizeof(Member) == 24);
+struct General : Prefix, virtual Root {
+    int own;
+    __declspec(dllexport) int score(int n) const;
+};
+extern "C" __declspec(dllexport) const General* owner();
+extern "C" __declspec(dllexport) const void* member(int use_base);
+extern "C" __declspec(dllexport) int reference(int use_base, int n);
+""", encoding="utf-8")
+    (work / "fixture.cpp").write_text("""#include "fixture.hpp"
+#include <cstring>
+#include <cstddef>
+struct MemberWords {
+    int (Root::*target)(int) const;
+    int offset, vbptr, vdisp;
+};
+static_assert(sizeof(MemberWords) == sizeof(Member) && sizeof(MemberWords::target) == 8);
+static_assert(offsetof(MemberWords, vbptr) == 12 && offsetof(MemberWords, vdisp) == 16);
+int Root::score(int n) const { return value * 10 + n; }
+int General::score(int n) const { return own * 10 + n; }
+const General* owner() {
+    static const General g = [] { General item{}; item.own = 3; item.value = 7; return item; }();
+    return &g;
+}
+const void* member(int use_base) {
+    static const Member direct = &General::score;
+    // MSVC does not express a conversion through a virtual base in C++.
+    // Compare against the C++ typed call using the MSVC general representation.
+    static const Member virtual_base = [] {
+        const MemberWords words{&Root::score, 0, sizeof(Prefix), 4};
+        Member result;
+        std::memcpy(&result, &words, sizeof(result));
+        return result;
+    }();
+    return use_base ? &virtual_base : &direct;
+}
+int reference(int use_base, int n) {
+    return (owner()->**static_cast<const Member*>(member(use_base)))(n);
+}
+""", encoding="utf-8")
+    run(work, "cl", "/nologo", "/std:c++17", "/O2", "/W4", "/WX", "/MD",
+        "/EHsc", "/LD", "fixture.cpp", "/Fe:fixture.dll")
+    listed = output(work, converter, "--list-cpp", "fixture.hpp", "./fixture.dll")
+    score, = [line.split("\t", 1)[1] for line in listed.splitlines() if line.startswith("General::score(")]
+    run(work, converter, "win-x64", "fixture.hpp", "./fixture.dll", "general.thdmeta",
+        "--cpp-member", "score=general", f"score={score}", "owner", "member", "reference")
+    (work / "general.thv").write_text("""@cattach "general.thdmeta" as "abi"
+<int64> obj = abi.owner()
+cons.out(abi.score(obj, abi.member(0), 1), abi.reference(0, 1))
+cons.out(abi.score(obj, abi.member(1), 2), abi.reference(1, 2))
+""", encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"general-{opt[1:]}.exe"
+        compile_thava(work, compiler, "general.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
+        assert actual == "31 31\n72 72", (opt, actual)
+    print("F07 MSVC general 24-byte PMF PASS -O0/-O3", flush=True)
+
+
+def msvc_vtordisp(work, compiler, converter):
+    work.mkdir()
+    (work / "fixture.hpp").write_text("""struct Virtual {
+    __declspec(dllexport) virtual int score() const;
+};
+using Callback = int (*)(const Virtual*);
+extern "C" __declspec(dllexport) int during_lifetime(Callback callback);
+extern "C" __declspec(dllexport) int reference();
+""", encoding="utf-8")
+    (work / "fixture.cpp").write_text("""#include "fixture.hpp"
+#include <cstring>
+static int during_construction, during_destruction;
+int Virtual::score() const { return -100; }
+static int get_vtordisp(const Virtual* base) {
+    int result;
+    std::memcpy(&result, reinterpret_cast<const char*>(base) - sizeof(result), sizeof(result));
+    return result;
+}
+struct Middle : virtual Virtual {
+    Callback cb;
+    int payload = 37;
+    explicit Middle(Callback callback) : cb(callback) {
+        during_construction = get_vtordisp(this) ? cb(this) : -1;
+    }
+    ~Middle() {
+        payload = 43;
+        during_destruction = get_vtordisp(this) ? cb(this) : -1;
+    }
+    int score() const override { return payload; }
+};
+struct Complete : Middle {
+    long long padding[8]{};
+    using Middle::Middle;
+    int score() const override { return -200; }
+};
+int during_lifetime(Callback callback) {
+    { Complete object(callback); }
+    return 100 * during_construction + during_destruction;
+}
+__declspec(noinline) static int call(const Virtual* base) { return base->score(); }
+int reference() { return during_lifetime(call); }
+""", encoding="utf-8")
+    run(work, "cl", "/nologo", "/std:c++17", "/O2", "/W4", "/WX", "/MD", "/vd2",
+        "/EHsc", "/LD", "fixture.cpp", "/Fe:fixture.dll")
+    listed = output(work, converter, "--list-cpp", "fixture.hpp", "./fixture.dll")
+    score, = [line.split("\t", 1)[1] for line in listed.splitlines() if line.startswith("Virtual::score(")]
+    run(work, converter, "win-x64", "fixture.hpp", "./fixture.dll", "lifetime.thdmeta",
+        "--cpp-virtual", f"score=0:{score}", "--function-type", "Callback", "during_lifetime", "reference")
+    (work / "lifetime.thv").write_text("""@cattach "lifetime.thdmeta" as "abi"
+<int> func call(<int64> base) {
+    return abi.score(base)
+}
+cons.out(abi.during_lifetime(call), abi.reference())
+""", encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"lifetime-{opt[1:]}.exe"
+        compile_thava(work, compiler, "lifetime.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
+        assert actual == "3743 3743", (opt, actual)
+    print("F20 MSVC vtordisp in construction and destruction PASS -O0/-O3", flush=True)
+
+
+def gnu_virtuals(work, compiler, converter):
+    work.mkdir()
+    (work / "fixture.hpp").write_text("""namespace special {
+struct __declspec(dllexport) Base {
+    virtual int score(int) const;
+    virtual ~Base();
+};
+__declspec(dllexport) Base* create(void* storage);
+__declspec(dllexport) int state();
+}
+""", encoding="utf-8")
+    (work / "fixture.cpp").write_text("""#include "fixture.hpp"
+#include <new>
+namespace special {
+int trail;
+int Base::score(int n) const { return n + 1; }
+Base::~Base() { trail = trail * 10 + 2; }
+struct Derived final : Base {
+    int score(int n) const override { return n + 41; }
+    ~Derived() override { trail = 1; }
+};
+static_assert(sizeof(Derived) <= 32 && alignof(Derived) <= 8);
+Base* create(void* storage) { trail = 0; return new (storage) Derived; }
+int state() { return trail; }
+}
+""", encoding="utf-8")
+    run(work, "g++", "-shared", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+        "fixture.cpp", "-o", "fixture.dll")
+    args = (converter, "win-x64", "fixture.hpp", "./fixture.dll")
+    score = "_ZNK7special4Base5scoreEi"
+    drop = "_ZN7special4BaseD1Ev"
+    run(work, *args, "virtual.thdmeta", "--mingw",
+        "--cpp-virtual", f"score={score}", "--cpp-virtual", f"drop=1:{drop}",
+        "create=_ZN7special6createEPv", "state=_ZN7special5stateEv")
+    metadata = (work / "virtual.thdmeta").read_text(encoding="utf-8")
+    assert f"gnucppvirtual score {score} 0 " in metadata and f"gnucppvirtual drop {drop} 1 " in metadata, metadata
+    wrong = subprocess.run([*args, "bad.thdmeta", "--mingw", "--cpp-virtual", f"score=1:{score}"],
+                           cwd=work, text=True, capture_output=True)
+    assert wrong.returncode and "vtable slot" in wrong.stderr, wrong
+    (work / "virtual.thv").write_text("""@cattach "virtual.thdmeta" as "abi"
+<int64> storage = clib.alloc(32)
+<int64> obj = abi.create(storage)
+cons.out(abi.score(obj, 1))
+abi.drop(obj)
+cons.out(abi.state())
+clib.free(storage)
+""", encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"virtual-{opt[1:]}.exe"
+        compile_thava(work, compiler, "virtual.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
+        assert actual == "42\n12", (opt, actual)
+    print("F15/F16 MinGW virtual destructor and inferred slot PASS -O0/-O3", flush=True)
 
 
 def array_lists(work, compiler, converter, mingw, resource_dir):
@@ -278,6 +544,14 @@ def main():
         compiler, converter = args.compiler.resolve(), args.converter.resolve()
         verify(Path(temp), compiler, converter, args.mingw)
         string_lifetime(Path(temp) / "string", compiler, converter, args.mingw, args.clang_resource_dir)
+        if args.mingw:
+            gnu_virtuals(Path(temp) / "gnu-virtuals", compiler, converter)
+        else:
+            msvc_avx_lifetime(Path(temp) / "avx-lifetime", compiler, converter, args.clang_resource_dir)
+            msvc_general_member(Path(temp) / "general-member", compiler, converter)
+            msvc_vtordisp(Path(temp) / "vtordisp", compiler, converter)
+            string_lifetime(Path(temp) / "string-alternate", compiler, converter, False,
+                            args.clang_resource_dir, debug_msvc=True)
         array_lists(Path(temp) / "array", compiler, converter, args.mingw, args.clang_resource_dir)
 
 

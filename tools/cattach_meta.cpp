@@ -630,29 +630,54 @@ std::string cppValueType(CXType type, bool result,
     return "";
 }
 
-int findCppVirtualSlot(const CAttachPEExports& image, CXCursor owner, const std::string& symbol) {
+std::string gnuVtableSymbol(CXCursor owner) {
+    const auto name = qualifiedName(owner, text(clang_getCursorSpelling(owner)));
+    if (!qualifiedIdentifier(name)) return {};
+    std::string encoding;
+    std::size_t start = 0;
+    for (;;) {
+        const auto separator = name.find("::", start);
+        const auto part = name.substr(start, separator == std::string::npos ? separator : separator - start);
+        encoding += std::to_string(part.size()) + part;
+        if (separator == std::string::npos) break;
+        start = separator + 2;
+    }
+    return start ? "_ZTVN" + encoding + "E" : "_ZTV" + encoding;
+}
+
+int findCppVirtualSlot(const CAttachPEExports& image, CXCursor owner, const std::string& symbol, bool mingw) {
     const auto function = image.functions.find(symbol);
-    const auto scope = symbol.find('@');
-    const auto scopeEnd = scope == std::string::npos ? scope : symbol.find("@@", scope);
-    if (function == image.functions.end() || scopeEnd == std::string::npos) return -1;
-    const auto vtable = image.virtualTables.find("??_7" + symbol.substr(scope + 1, scopeEnd + 1 - scope) + "6B@");
+    if (function == image.functions.end()) return -1;
+    std::string table;
+    if (mingw) {
+        table = gnuVtableSymbol(owner);
+    } else {
+        const auto scope = symbol.find('@');
+        const auto scopeEnd = scope == std::string::npos ? scope : symbol.find("@@", scope);
+        if (scopeEnd == std::string::npos) return -1;
+        table = "??_7" + symbol.substr(scope + 1, scopeEnd + 1 - scope) + "6B@";
+    }
+    const auto vtable = image.virtualTables.find(table);
     if (vtable == image.virtualTables.end()) return -1;
 
     const auto definition = clang_getCursorDefinition(owner);
     if (clang_Cursor_isNull(definition)) return -1;
-    unsigned count = 0;
+    struct VtableShape { bool mingw; unsigned slots = 0; } shape{mingw};
     const auto invalid = clang_visitChildren(definition, [](CXCursor child, CXCursor, CXClientData data) {
         const auto kind = clang_getCursorKind(child);
         if (kind == CXCursor_CXXBaseSpecifier) return CXChildVisit_Break;
         if ((kind == CXCursor_CXXMethod || kind == CXCursor_Destructor || kind == CXCursor_ConversionFunction) &&
-            clang_CXXMethod_isVirtual(child)) ++*static_cast<unsigned*>(data);
+            clang_CXXMethod_isVirtual(child)) {
+            auto& shape = *static_cast<VtableShape*>(data);
+            shape.slots += shape.mingw && kind == CXCursor_Destructor ? 2 : 1;
+        }
         return CXChildVisit_Continue;
-    }, &count);
-    if (invalid || count > vtable->second.size()) return -1;
+    }, &shape);
+    if (invalid || shape.slots > vtable->second.size()) return -1;
 
-    // A base-free class has one table and one slot per declared virtual.
+    // A base-free class has one primary table.
     // Search only those slots and reject folded methods with ambiguous addresses.
-    const auto end = vtable->second.begin() + count;
+    const auto end = vtable->second.begin() + shape.slots;
     const auto match = std::find(vtable->second.begin(), end, function->second);
     if (match == end || std::find(std::next(match), end, function->second) != end) return -1;
     return static_cast<int>(match - vtable->second.begin());
@@ -744,8 +769,6 @@ CXChildVisitResult visitCppSymbol(CXCursor cursor, CXCursorKind kind, ParseResul
         if (memberPointer != output.cppMembers.end() &&
             (output.mingw != (memberPointer->second == "itanium")))
             return reject("member pointer representation uses the wrong C++ ABI");
-        if (output.mingw && (selected.virtualSlot == -2 || (virtualDestructor && !deletingDestructor)))
-            return reject("MinGW virtual calls require an explicit method slot; use a complete destructor for lifetime");
         if (thisAdjustment != output.cppThis.end() && (!member || constructor))
             return reject("--cpp-this requires an instance method or destructor");
         if (memberPointer != output.cppMembers.end() &&
@@ -756,8 +779,8 @@ CXChildVisitResult visitCppSymbol(CXCursor cursor, CXCursorKind kind, ParseResul
             return reject("--cpp-virtual requires a virtual C++ method or destructor declaration");
         if (virtualDestructor && (selected.virtualSlot == -2 || vectorcall))
             return reject("a virtual destructor requires an explicit vtable slot and the default convention");
-        if (selected.virtualSlot != -1 && !virtualDestructor) {
-            const auto inferred = !output.mingw && output.cppPE ? findCppVirtualSlot(*output.cppPE, owner, symbol) : -1;
+        if (selected.virtualSlot != -1 && (!virtualDestructor || (output.mingw && !deletingDestructor))) {
+            const auto inferred = output.cppPE ? findCppVirtualSlot(*output.cppPE, owner, symbol, output.mingw) : -1;
             if (selected.virtualSlot == -2) {
                 if (inferred < 0) return reject("could not verify the vtable slot; use ALIAS=SLOT:EXPORT");
                 selected.virtualSlot = inferred;
@@ -874,7 +897,7 @@ CXChildVisitResult visitCppSymbol(CXCursor cursor, CXCursorKind kind, ParseResul
         if (completeConstructor) record += " complete-ctor";
         if (baseConstructorFlag) record += " base-ctor";
         if (deletingDestructor) record += " deleting-dtor";
-        else if (virtualDestructor) record += " virtual-dtor";
+        else if (virtualDestructor && !output.mingw) record += " virtual-dtor";
         if (output.mingw && member && objectResult) record += " gnu-result";
         if (member) record += " ptr";
         if (baseVttArgument) record += " ptr";

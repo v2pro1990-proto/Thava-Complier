@@ -209,12 +209,18 @@ public:
                     exports.staticTls.emplace(name, std::pair{static_cast<std::int32_t>(delta),
                                                              static_cast<std::uint32_t>(address - tlsStart)});
                 }
-                if (inspectVirtualTables && name.rfind("??_7", 0) == 0) {
+                const bool gnuVtable = name.rfind("_ZTV", 0) == 0;
+                if (inspectVirtualTables && (gnuVtable || name.rfind("??_7", 0) == 0)) {
                     const auto [start, available] = region(address);
-                    const auto slots = std::min(available / 8, static_cast<std::size_t>(cAttachMaxVirtualSlot + 1));
+                    // The Itanium export names the whole table. The primary
+                    // address point follows the offset-to-top and RTTI words.
+                    const std::size_t prefix = gnuVtable ? 16 : 0;
+                    if (available < prefix || (gnuVtable && read64(start) != 0)) continue;
+                    const auto slots = std::min((available - prefix) / 8,
+                                                static_cast<std::size_t>(cAttachMaxVirtualSlot + 1));
                     auto& entries = exports.virtualTables[name];
                     for (std::size_t slot = 0; slot < slots; ++slot) {
-                        const auto offset = start + slot * 8;
+                        const auto offset = start + prefix + slot * 8;
                         const auto va = std::uint64_t(read(offset, 4)) | (std::uint64_t(read(offset + 4, 4)) << 32);
                         if (va < imageBase || va - imageBase > UINT32_MAX) break;
                         const auto rva = static_cast<std::uint32_t>(va - imageBase);
