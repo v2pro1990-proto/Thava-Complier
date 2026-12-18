@@ -2697,6 +2697,7 @@ class CVarNode : public ASTNode {
 public:
     std::string varName;
     std::string displayName;
+    ASTPtr storedValue;
     CVarNode(std::string name, std::string display = "")
         : varName(std::move(name)), displayName(display.empty() ? "c." + varName : std::move(display)) {
         if (const auto* info = metadata(); info && info->type.unsigned64) unsignedBits = 64;
@@ -4989,6 +4990,18 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         return;
     }
 
+    if (auto* variable = dynamic_cast<CVarNode*>(expr); variable && variable->storedValue) {
+        auto* value = variable->storedValue.get();
+        checkExpr(value, env, currentClassName, currentBaseClassName);
+        const auto actual = value->getType(env);
+        const auto expected = variable->metadata()->type.type;
+        const bool real = expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE;
+        if (actual != expected && !(real && (actual == ThavaType::INT || actual == ThavaType::FLOAT ||
+                                             actual == ThavaType::DOUBLE)))
+            diag::fail("Incompatible value for imported C++ variable " + variable->displayName + ".", value->span);
+        return;
+    }
+
     if (auto mem = dynamic_cast<MemberAccessNode*>(expr)) {
         checkExpr(mem->target.get(), env, currentClassName, currentBaseClassName);
         std::string targetClass = resolveTargetClass(mem->target.get(), env, currentClassName, currentBaseClassName);
@@ -6423,12 +6436,29 @@ class Parser {
                     const auto& name = peekAt(2).lexeme;
                     const auto module = g_attachmentNamespaces.find(qualifier);
                     const bool legacyC = qualifier == "c" && !g_cNameIsVariable;
-                    if ((module != g_attachmentNamespaces.end() && module->second.kind == AttachmentKind::CMetadata &&
-                         g_cMetadataVariables.count(cAttachImportKey(module->second.path, name))) ||
-                        (legacyC && std::any_of(g_cMetadataFiles.begin(), g_cMetadataFiles.end(), [&](const auto& file) {
-                            return g_cMetadataVariables.count(cAttachImportKey(file.path, name));
-                        })))
-                        diag::fail("Imported C variable '" + qualifier + "." + name + "' is read-only.", peekAt(2).span);
+                    std::string key;
+                    if (legacyC) {
+                        for (const auto& file : g_cMetadataFiles) {
+                            const auto candidate = cAttachImportKey(file.path, name);
+                            if (!g_cMetadataVariables.count(candidate)) continue;
+                            if (!key.empty()) diag::fail("Ambiguous imported C variable 'c." + name + "'.", peekAt(2).span);
+                            key = candidate;
+                        }
+                    } else if (module != g_attachmentNamespaces.end() && module->second.kind == AttachmentKind::CMetadata) {
+                        key = cAttachImportKey(module->second.path, name);
+                    }
+                    if (const auto item = g_cMetadataVariables.find(key); item != g_cMetadataVariables.end()) {
+                        const auto label = qualifier + "." + name;
+                        const auto location = peekAt(2).span;
+                        if (!item->second.writable)
+                            diag::fail("Imported C variable '" + label + "' is read-only.", location);
+                        if (peekAt(3).lexeme != "=")
+                            diag::fail("Use '=' to assign an imported C++ variable.", peekAt(3).span);
+                        current += 4;
+                        auto target = std::make_unique<CVarNode>(item->first, label);
+                        target->storedValue = expression();
+                        return located(location, std::make_unique<ExpressionStatementNode>(located(location, std::move(target))));
+                    }
                 }
                 if (peek().type == TokenType::IDENTIFIER && g_enums.count(peek().lexeme)) {
                     std::cerr << "Parser Error: Cannot assign value to enum member '" << peek().lexeme << "' at line " << peek().line << "\n";

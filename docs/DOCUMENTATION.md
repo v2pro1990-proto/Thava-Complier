@@ -980,7 +980,8 @@ parameter. Call them with regular Thava syntax. Extra `<fl>` values are promoted
 C `double`, and booleans and narrow integers use the C integer promotions.
 Use `<int64>` or `<uint64>` when the C API expects 64-bit integers, `<str>` for
 C string pointers, and `none` for a null pointer. For printf-style functions,
-the arguments must match the format string. Calls can have up to 32 arguments.
+the arguments must match the format string. A metadata signature can use up to
+64 parameter slots, including any hidden parameters represented in the signature.
 
 Windows x64 metadata version 8 can import exported C variables for reading.
 Select each variable with `--variable NAME` or `--variable DECLARATION=EXPORT`.
@@ -998,8 +999,14 @@ thread-local and forwarded data exports remain outside this support.
 cons.out(vendor.vendor_counter)
 ```
 
-Each access reads the current value from the DLL. Use a DLL-provided function
-to change that value. Imported variables cannot be assigned in Thava.
+Each access reads the current value from the DLL. C variables remain read-only
+in Thava. Use a DLL-provided function to change a C variable.
+
+To select a C++ variable or static data member, pass
+`--variable ALIAS=DECORATED_EXPORT`. With metadata version 26, a mutable C++
+declaration in a writable PE section supports plain assignment such as
+`vendor.counter = 10`. A const declaration or a read-only section permits reads
+only. Thread-local variables require separate support.
 
 Windows x64 metadata version 9 supports C `__vectorcall` exports with
 fixed scalar and pointer signatures. Version 10 adds 128-bit SIMD values and
@@ -1216,6 +1223,37 @@ Use the exact headers, toolchain ABI and runtime configuration of the DLL for
 nontrivial types such as `std::string`. C++ exceptions must be handled inside
 the DLL.
 
+
+#### Additional Windows x64 C++ signatures
+
+- For an explicitly instantiated function template, pass a selector such as
+  `--cpp-template "math::twice<int>"` to both `--list-cpp` and the conversion
+  command. Select the decorated symbol listed for the instance with the usual
+  `ALIAS=EXPORT` argument. The converter checks that the DLL already exports it.
+- A small class with nontrivial copy or move through a member or base can use
+  `--cpp-value` and the same caller-supplied storage as other indirect objects.
+  For supported small classes with a user-provided ordinary constructor and
+  trivial copy and destruction, arguments use the native record representation.
+  An MSVC return that uses a hidden result buffer still requires `--cpp-value`.
+- Version 26 supports deleting destructors through a known vtable slot.
+  Use `--cpp-virtual ALIAS=SLOT:EXPORT --cpp-delete ALIAS` and select the
+  deleting slot for that DLL and compiler. The export identifies the virtual
+  destructor declaration. Call the alias on a DLL-owned object that can be
+  deleted through that receiver, and treat its address as invalid after the call.
+
+- The converter maps `wchar_t` and `char16_t` to `<uint16>`, `char8_t` to
+  `<uint8>`, and `char32_t` to `<uint32>`. Select `-- -std=c++20` for a header
+  that uses `char8_t`.
+- MSVC `long double` maps to `<dbl>`. MinGW-w64 x64 `long double` uses
+  `<Win64LongDouble>` to carry its 80-bit representation between DLL calls.
+  Use the DLL to compute with it or explicitly convert the result to `double`.
+  Thava preserves the payload and leaves the thread's x87 control word as it is.
+- If POD types in different C++ namespaces share a name, pass
+  `--record-alias first::Cell=FirstCell --record-alias second::Cell=SecondCell`
+  with the selected C++ exports. Use `<FirstCell>` and `<SecondCell>` in Thava.
+- Version 26 supports 128-bit SIMD in fixed, default-convention C++ free and
+  static member function signatures. For example, the argument `__m128` is
+  passed by address to a copy and a return value of that type arrives in XMM0.
 
 #### MinGW-w64 C++ DLLs and guarded exceptions
 

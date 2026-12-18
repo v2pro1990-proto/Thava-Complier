@@ -17,6 +17,7 @@
 struct CAttachPEExports {
     std::set<std::string> names;
     std::set<std::string> data;
+    std::set<std::string> writableData;
     std::set<unsigned> functionOrdinals;
     std::map<std::string, std::uint32_t> functions;
     std::map<std::string, std::vector<std::uint32_t>> virtualTables;
@@ -115,6 +116,7 @@ public:
         const auto ordinalTable = names ? table(read(directory + 36, 4), names, 2) : 0;
         CAttachPEExports exports;
         constexpr std::uint32_t readable = 0x40000000;
+        constexpr std::uint32_t writable = 0x80000000;
         constexpr std::uint32_t executable = 0x20000000;
         const auto imageBase = std::uint64_t(read(opt + 24, 4)) | (std::uint64_t(read(opt + 28, 4)) << 32);
         const auto ordinalBase = read(directory + 16, 4);
@@ -144,6 +146,7 @@ public:
             const auto flags = sectionFlags(address);
             if ((flags & (readable | executable)) == readable) {
                 exports.data.insert(name);
+                if (flags & writable) exports.writableData.insert(name);
                 if (inspectVirtualTables && name.rfind("??_7", 0) == 0) {
                     const auto [start, available] = region(address);
                     const auto slots = std::min(available / 8, static_cast<std::size_t>(cAttachMaxVirtualSlot + 1));

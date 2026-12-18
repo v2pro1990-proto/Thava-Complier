@@ -71,6 +71,31 @@ jobs:
         shell: bash
         run: python tests/cattach_win64_matrix.py ./thavac.exe --require-avx
 
+      - name: Set up libclang and GCC for the Windows x64 C++ ABI tests
+        id: abi-msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-gcc
+
+      - name: Build the sidecar converter and verify Windows x64 C++ ABI additions
+        env:
+          MSYS2_LOCATION: ${{ steps.abi-msys2.outputs.msys2-location }}
+        shell: pwsh
+        run: |
+          $env:THAVA_TEST_COMPILER_PATH = $env:PATH
+          $env:PATH = "$(Join-Path $env:MSYS2_LOCATION 'ucrt64/bin');$env:PATH"
+          g++ -O2 -std=c++17 -Wall -Wextra -Werror tools/cattach_meta.cpp -lclang -o cattach-meta.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $resourceDir = (clang -print-resource-dir).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cattach_cpp26_verify.py ./thavac.exe ./cattach-meta.exe --clang-resource-dir $resourceDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cattach_cpp26_verify.py ./thavac.exe ./cattach-meta.exe --clang-resource-dir $resourceDir --mingw
+
       - name: Set up MSVC for i686
         uses: ilammy/msvc-dev-cmd@v1
         with:

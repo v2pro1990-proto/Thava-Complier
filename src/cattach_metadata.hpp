@@ -57,6 +57,7 @@ struct CAttachVariable {
     std::string dll;
     std::string symbol;
     CAttachType type;
+    bool writable = false;
 };
 
 struct CAttachFile {
@@ -314,7 +315,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool gnuExtras = line == "thava-c-abi 25";
+    const bool win64Extensions = line == "thava-c-abi 26";
+    const bool gnuExtras = win64Extensions || line == "thava-c-abi 25";
     const bool msvcExtras = gnuExtras || line == "thava-c-abi 24";
     const bool combinedCpp = msvcExtras || line == "thava-c-abi 23";
     const bool dataMembers = combinedCpp || line == "thava-c-abi 22";
@@ -338,7 +340,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 25.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 26.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -453,15 +455,18 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             continue;
         }
         if (keyword == "var" && dataExports) {
-            std::string extra;
             if (!(record >> name >> symbol >> result) || !cAttachIdentifier(name) ||
-                !cAttachIdentifier(symbol) || (record >> extra))
+                (!cAttachIdentifier(symbol) && !cAttachMicrosoftSymbol(symbol)))
                 error("invalid C variable record.");
+            std::string access, extra;
+            const bool writable = static_cast<bool>(record >> access);
+            if (writable && (!win64Extensions || access != "rw" || (record >> extra)))
+                error("invalid access mode for C variable.");
             const auto type = parseCAttachType(result, true, input.span, false);
             if (type.type == ThavaType::VOID) error("C variable cannot have void type.");
             const auto key = cAttachImportKey(input.path, name);
             if (cAttachImportExists(key)) error("duplicate C import " + name + ".");
-            g_cMetadataVariables.emplace(key, CAttachVariable{dll, symbol, type});
+            g_cMetadataVariables.emplace(key, CAttachVariable{dll, symbol, type, writable});
             ++count;
             continue;
         }
@@ -563,9 +568,12 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         const auto vectorType = [&](const std::string& encoding) {
             return vectorcall && (encoding.rfind("vec:", 0) == 0 || encoding.rfind("hva:", 0) == 0);
         };
+        const bool defaultVectorResult = win64Extensions && cpp && !cppReceiver && !vectorcall &&
+            result.rfind("vec:", 0) == 0;
         CAttachFunction signature{dll, symbol,
-            vectorType(result) ?
-                         parseCAttachVectorcallType(result, true, input.span, declaredRecords, vectors, wideVectors) :
+            (vectorType(result) || defaultVectorResult) ?
+                         parseCAttachVectorcallType(result, true, input.span, declaredRecords, vectors,
+                                                    wideVectors && !defaultVectorResult) :
                          parseCAttachResult(result, input.span, colors, declaredRecords, functionPointers, declaredPointers), {}};
         signature.vectorcall = vectorcall;
         signature.cppReceiver = cppReceiver;
@@ -574,6 +582,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         signature.cppVirtualSlot = virtualSlot;
         std::string param;
         bool hasThis = false;
+        bool deletingDestructor = false;
         while (record >> param) {
             if (cppObjects && cppReceiver && signature.params.empty()) {
                 if (param.rfind("this:", 0) == 0) {
@@ -598,6 +607,14 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                     if (!gnuObjects || !mingw || signature.gnuMemberResult)
                         error("invalid MinGW C++ return storage.");
                     signature.gnuMemberResult = true;
+                    continue;
+                }
+                if (param == "deleting-dtor") {
+                    if (!win64Extensions || !cppVirtual || vectorcall || deletingDestructor ||
+                        signature.cppStructorFlag >= 0 || (!mingw && symbol.rfind("??1", 0) != 0))
+                        error("invalid C++ deleting destructor mode.");
+                    deletingDestructor = true;
+                    if (!mingw) signature.cppStructorFlag = 1;
                     continue;
                 }
                 if (param == "complete-ctor" || param == "virtual-dtor") {
@@ -648,6 +665,9 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 !signature.params[resultIndex].cppObjectAlignment || (memberPointer && !combinedCpp))
                 error("invalid MinGW C++ return storage parameters.");
         }
+        if (deletingDestructor && (signature.result.type != ThavaType::VOID || signature.variadic ||
+                                   signature.params.size() != 1))
+            error("invalid C++ deleting destructor parameters.");
         if (signature.cppStructorFlag >= 0 &&
             (signature.result.type != ThavaType::VOID || signature.variadic ||
              (signature.cppStructorFlag == 0 && signature.params.size() != 1)))

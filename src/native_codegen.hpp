@@ -5128,7 +5128,10 @@ public:
 
         if (const auto* variable = dynamic_cast<const CVarNode*>(node)) {
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
-                if (const auto* info = variable->metadata()) return emitCAttachVariable(*info);
+                if (const auto* info = variable->metadata()) {
+                    if (variable->storedValue) return emitCAttachVariableStore(*info, variable->storedValue.get());
+                    return emitCAttachVariable(*info);
+                }
             }
             diag::fail("Native " + variable->displayName + " requires C ABI data metadata on this target.", node->span);
         }
@@ -6404,6 +6407,23 @@ public:
             enc.shl_ri(out, shift);
             enc.sar_ri(out, shift);
         }
+    }
+
+    ThavaType emitCAttachVariableStore(const CAttachVariable& variable, ASTNode* value) {
+        using namespace x86;
+        const auto type = variable.type.type;
+        const auto actual = emitExpr(value, type);
+        pe.addImport(variable.dll, variable.symbol);
+        qualifiedPEImports.emplace(variable.dll, variable.symbol);
+        enc.load_iat_func(RCX, variable.dll + ":" + variable.symbol);
+        if (type == ThavaType::FLOAT || type == ThavaType::DOUBLE) {
+            if (actual == ThavaType::INT) enc.cvtsi2sd(XMM0, RAX);
+            if (type == ThavaType::FLOAT) {
+                enc.cvtsd2ss(XMM0, XMM0);
+                enc.movss_mr(RCX, 0, XMM0);
+            } else enc.movsd_mr(RCX, 0, XMM0);
+        } else writeCWord(RCX, 0, RAX, variable.type.bits / 8);
+        return type;
     }
 
     ThavaType emitCAttachVariable(const CAttachVariable& variable) {
