@@ -1183,6 +1183,16 @@ the matching standard-library headers. Allocate the storage from the
 generated size and alignment constants, copy into it and destroy each
 constructed object before freeing its storage.
 
+For a Windows x64 C++ function of the form `int consume(T)`, select the
+factory returning `T`, its copy and move constructors and its destructor.
+Add `--cpp-temporary consume=make,copy,move,destroy` to write v31 metadata.
+Calling `abi.consume(existingAddress)` copies the object into temporary
+storage. To move from an existing object, select the same export under
+a separate alias and use `--cpp-temporary-move` for that alias. The original
+object remains the caller's responsibility. Calling `abi.consume(abi.make())`
+constructs directly in the argument storage. The Native backend follows
+the toolchain's destruction convention when the call returns or throws.
+
 Add `--cpp-array` when converting a Windows x64 C++ function that takes or
 returns `std::array<int, N>` by value. Native Thava accepts a list of signed
 32-bit integers in that argument and returns an ordinary `<lst>` for the C++

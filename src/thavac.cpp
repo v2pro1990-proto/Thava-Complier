@@ -4847,6 +4847,12 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
             call->forwardCallbackPointer.assign(call->args.size(), false);
             for (size_t i = 0; i < call->args.size(); ++i) {
                 auto* arg = call->args[i].get();
+                if (info->temporary && i == 0) {
+                    const auto* factory = dynamic_cast<const CCallNode*>(arg);
+                    if (factory && !factory->pointerSource && factory->args.empty() &&
+                        factory->funcName == info->temporary->factory)
+                        continue;
+                }
                 checkExpr(arg, env, currentClassName, currentBaseClassName);
                 const auto actual = arg->getType(env);
                 if (i >= info->params.size()) {
@@ -5614,7 +5620,8 @@ class Parser {
                     const auto found = g_cMetadataFunctions.find(cItem);
                     if (found == g_cMetadataFunctions.end())
                         diag::fail("No C metadata declaration for " + label + ".", previous().span);
-                    if (!found->second.acceptsArgumentCount(args.size()))
+                    if (!found->second.acceptsArgumentCount(args.size()) &&
+                        !(args.empty() && found->second.temporaryFactory))
                         diag::fail("Wrong argument count for " + label + ".", previous().span);
                 }
                 return std::make_unique<CCallNode>(cItem, std::move(args), label);

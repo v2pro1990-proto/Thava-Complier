@@ -1,3 +1,4 @@
+#include <array>
 #include <clang-c/Index.h>
 #include "cattach_pe.hpp"
 #include "../src/cattach_abi_limits.hpp"
@@ -430,6 +431,8 @@ std::string win64ParameterType(CXType type, std::map<std::string, std::string>& 
     return encoded.empty() ? abiRecord(type, layouts, false, &pointerTypes) : encoded;
 }
 
+enum class TemporaryRole { None, Consume, Factory, Copy, Move, Destroy };
+
 struct FunctionImport {
     std::string symbol;
     std::string record;
@@ -442,6 +445,8 @@ struct FunctionImport {
     long long objectAlignment = 0;
     long long resultObjectSize = 0;
     long long resultObjectAlignment = 0;
+    std::string temporaryType{};
+    TemporaryRole temporaryRole = TemporaryRole::None;
 };
 
 struct VariableImport {
@@ -468,6 +473,8 @@ struct ParseResult {
     std::map<std::string, std::string> cppRecordAliases;
     bool cppObjects = false;
     bool cppArrays = false;
+    std::map<std::string, std::array<std::string, 4>> cppTemporaries;
+    std::set<std::string> cppTemporaryMoves;
     bool marshalledArray = false;
     bool mingw = false;
     bool gnuObjects = false;
@@ -854,6 +861,34 @@ CXChildVisitResult visitCppSymbol(CXCursor cursor, CXCursorKind kind, ParseResul
             if (encoded.empty()) return reject("unsupported C++ parameter " + std::to_string(i + 1) +
                                                 " of type " + text(clang_getTypeSpelling(arg)));
             record += " " + encoded;
+        }
+        if (!output.cppTemporaries.empty() && !vectorcall && !variadic && !virtualDestructor &&
+            !baseConstructorFlag && !completeConstructor && selected.virtualSlot < 0 &&
+            thisAdjustment == output.cppThis.end() && memberPointer == output.cppMembers.end()) {
+            const auto recordType = [&](CXType type) {
+                const auto canonical = clang_getCanonicalType(type);
+                return canonical.kind == CXType_Record ?
+                    text(clang_getCursorUSR(clang_getTypeDeclaration(canonical))) : std::string{};
+            };
+            if (constructor && count == 1) {
+                const bool copyCtor = clang_CXXConstructor_isCopyConstructor(cursor);
+                const bool moveCtor = clang_CXXConstructor_isMoveConstructor(cursor);
+                const auto from = clang_getArgType(type, 0);
+                const auto referenced = clang_getCanonicalType(clang_getPointeeType(from));
+                if (moveCtor || (copyCtor && clang_isConstQualifiedType(referenced))) {
+                    selected.temporaryRole = moveCtor ? TemporaryRole::Move : TemporaryRole::Copy;
+                    selected.temporaryType = recordType(referenced);
+                }
+            } else if (destructor && count == 0) {
+                selected.temporaryRole = TemporaryRole::Destroy;
+                selected.temporaryType = recordType(clang_getCursorType(owner));
+            } else if (!member && objectResult && count == 0) {
+                selected.temporaryRole = TemporaryRole::Factory;
+                selected.temporaryType = recordType(resultType);
+            } else if (!member && result == "i32" && count == 1 && objectStorage && !objectResult) {
+                selected.temporaryRole = TemporaryRole::Consume;
+                selected.temporaryType = recordType(clang_getArgType(type, 0));
+            }
         }
         const int extra = static_cast<int>(objectResult) + (memberPointer != output.cppMembers.end()) +
             static_cast<int>(completeConstructor || baseConstructorFlag || (virtualDestructor && !output.mingw)) +
@@ -1438,7 +1473,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-array] [--cpp-data ALIAS=TYPEDEF[@VBPTR]]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-array] [--cpp-temporary CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-temporary-move CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-data ALIAS=TYPEDEF[@VBPTR]]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -1478,6 +1513,28 @@ void generate(int argc, char** argv) {
             if (!result.allowColor || result.cppArrays)
                 throw std::runtime_error("--cpp-array is a Windows x64 option and may only be specified once");
             result.cppArrays = true;
+            continue;
+        }
+        if (optionName == "--cpp-temporary" || optionName == "--cpp-temporary-move") {
+            if (!result.allowColor || ++i == argc)
+                throw std::runtime_error("--cpp-temporary requires CALL=FACTORY,COPY,MOVE,DESTROY on Windows x64");
+            std::string value = argv[i];
+            const auto equal = value.find('=');
+            const auto name = value.substr(0, equal);
+            if (equal == std::string::npos || !identifier(name))
+                throw std::runtime_error("expected CALL=FACTORY,COPY,MOVE,DESTROY for --cpp-temporary");
+            value.erase(0, equal + 1);
+            if (std::count(value.begin(), value.end(), ',') != 3)
+                throw std::runtime_error("expected exactly four C++ temporary aliases");
+            std::replace(value.begin(), value.end(), ',', ' ');
+            std::istringstream fields(value);
+            std::array<std::string, 4> aliases;
+            std::string extra;
+            if (!(fields >> aliases[0] >> aliases[1] >> aliases[2] >> aliases[3]) || (fields >> extra) ||
+                !std::all_of(aliases.begin(), aliases.end(), identifier) ||
+                !result.cppTemporaries.emplace(name, std::move(aliases)).second)
+                throw std::runtime_error("invalid or duplicate C++ temporary aliases");
+            if (optionName == "--cpp-temporary-move") result.cppTemporaryMoves.insert(name);
             continue;
         }
         if (optionName == "--cpp-guard") {
@@ -1874,7 +1931,34 @@ void generate(int argc, char** argv) {
     });
     if (result.cppArrays && !result.marshalledArray)
         throw std::runtime_error("--cpp-array requires a selected C++ function with a supported std::array<int, N> argument or result");
-    const int version = result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    std::vector<std::string> temporaries;
+    for (const auto& [alias, names] : result.cppTemporaries) {
+        const auto verify = [&](const std::string& name, TemporaryRole role) -> const FunctionImport& {
+            const auto entry = result.functions.find(name);
+            if (entry == result.functions.end() || entry->second.temporaryRole != role ||
+                entry->second.temporaryType.empty())
+                throw std::runtime_error("incompatible C++ temporary export " + name);
+            return entry->second;
+        };
+        const auto& callee = verify(alias, TemporaryRole::Consume);
+        const auto& factory = verify(names[0], TemporaryRole::Factory);
+        constexpr TemporaryRole roles[] = {
+            TemporaryRole::Factory, TemporaryRole::Copy, TemporaryRole::Move, TemporaryRole::Destroy,
+        };
+        if (factory.resultObjectSize < 1 || factory.resultObjectSize > 512 ||
+            factory.resultObjectAlignment < 1 || factory.resultObjectAlignment > 64)
+            throw std::runtime_error("C++ temporary layout exceeds the available native storage");
+        const auto mode = result.cppTemporaryMoves.count(alias) ? " move " : " copy ";
+        std::string record = "cpp-temp " + alias + mode + std::to_string(factory.resultObjectSize) + " " +
+            std::to_string(factory.resultObjectAlignment);
+        for (size_t j = 0; j < names.size(); ++j) {
+            if (verify(names[j], roles[j]).temporaryType != callee.temporaryType)
+                throw std::runtime_error("C++ temporary operations must use the same class");
+            record += " " + names[j];
+        }
+        temporaries.push_back(std::move(record));
+    }
+    const int version = !temporaries.empty() ? 31 : result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
@@ -1907,6 +1991,7 @@ void generate(int argc, char** argv) {
     for (const auto& [name, layout] : recordLayouts) writeLayout(writeLayout, name);
     for (const auto& [name, entry] : result.functions) file << entry.record << '\n';
     for (const auto& [alias, entry] : result.cppData) file << entry.record << '\n';
+    for (const auto& entry : temporaries) file << entry << '\n';
     for (const auto& [name, entry] : result.variables) {
         file << (entry.threadLocal ? "tlsvar " : "var ") << name << ' ' << entry.symbol << ' ' << entry.encoding;
         if (entry.threadLocal) file << (entry.writable ? " rw " : " ro ") << entry.tlsBinding;

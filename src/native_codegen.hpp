@@ -135,6 +135,12 @@ public:
     int optLevel = 0;
     std::map<ASTNode*, int32_t> deferNodeToFlagSlot;
     struct NativeDefer { int32_t flag; DeferNode* node; };
+    struct CAttachTemporaryThunk {
+        size_t entry;
+        const CAttachFunction* target;
+        const CAttachFunction* factory;
+    };
+    std::vector<CAttachTemporaryThunk> cAttachTemporaryThunks;
     PeEmitter::Amd64CppFrame cppFrame;
     int32_t cppState = -1;
     bool cppFrameActive = false;
@@ -6737,7 +6743,8 @@ public:
         else if (type != ThavaType::VOID) enc.mov_rm_rbp(x86::RAX, slot);
     }
 
-    void emitCppCleanup(const std::vector<NativeDefer>& defers, uint32_t first) {
+    template<class Emit>
+    void emitCppCleanup(uint32_t first, Emit cleanup) {
         using namespace x86;
         if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
             PeEmitter::Amd64Prologue funclet{first};
@@ -6751,7 +6758,7 @@ public:
             enc.mov_rr(RBP, RDX);
             enc.add_ri(RBP, win64FrameOffset);
             enc.xor_r32(R15, R15);
-            emitActiveDefers(defers, true);
+            cleanup();
             enc.add_rsp(shadow);
             for (auto it = std::rbegin(win64Nonvolatile); it != std::rend(win64Nonvolatile); ++it)
                 enc.pop(*it);
@@ -6772,7 +6779,7 @@ public:
             if (!defers.empty()) cppFrame.states.front().cleanup = end;
             prologue.cpp = std::move(cppFrame);
             cppUnwindFrames.push_back({std::move(prologue), end});
-            if (!defers.empty()) emitCppCleanup(defers, end);
+            if (!defers.empty()) emitCppCleanup(end, [&] { emitActiveDefers(defers, true); });
         }
     }
 
@@ -7457,7 +7464,102 @@ public:
         lastCollectionElemType = ThavaType::INT;
     }
 
+    void callCAttachTemporarySymbol(const std::string& dll, const std::string& symbol) {
+        pe.addImport(dll, symbol);
+        qualifiedPEImports.emplace(dll, symbol);
+        enc.call_iat_func(dll + ":" + symbol);
+    }
+
+    ThavaType emitCAttachTemporaryCall(const CCallNode& call, const CAttachFunction& info) {
+        using namespace x86;
+        const auto& rule = *info.temporary;
+        const auto* factory = dynamic_cast<const CCallNode*>(call.args[0].get());
+        const auto* source = factory && !factory->pointerSource && factory->args.empty() &&
+            factory->funcName == rule.factory ? factory->metadata() : nullptr;
+        if (!source) {
+            emitExpr(call.args[0].get(), ThavaType::INT);
+            requireCAttachAddress(RAX, "C++ temporary source cannot be null.");
+            enc.mov_rr(R10, RAX);
+            enc.and_ri(R10, rule.alignment - 1);
+            const auto aligned = enc.createLabel();
+            enc.test_rr(R10, R10);
+            enc.je(aligned);
+            emitThrowCall(nullptr, nullptr, "C++ temporary source has incorrect alignment.");
+            enc.bindLabel(aligned);
+            enc.mov_rr(RCX, RAX);
+        }
+        auto thunk = std::find_if(cAttachTemporaryThunks.begin(), cAttachTemporaryThunks.end(),
+            [&](const CAttachTemporaryThunk& item) { return item.target == &info && item.factory == source; });
+        if (thunk == cAttachTemporaryThunks.end()) {
+            cAttachTemporaryThunks.push_back({enc.createLabel(), &info, source});
+            thunk = std::prev(cAttachTemporaryThunks.end());
+        }
+        enc.call_label(thunk->entry);
+        return ThavaType::INT;
+    }
+
+    void emitCAttachTemporaryThunk(const CAttachTemporaryThunk& thunk) {
+        using namespace x86;
+        const auto& target = *thunk.target;
+        const auto& rule = *target.temporary;
+        enc.bindLabel(thunk.entry);
+        auto prologue = emitNativeFunctionPrologue();
+        beginCppFrame();
+        const auto source = allocateFrameSlot();
+        const auto destination = allocateFrameSlot();
+        const auto result = allocateFrameSlot();
+        const auto destinationAlive = allocateFrameSlot();
+        markCppState(appendCppState(-1));
+        const auto set = [&](int32_t slot, int value) {
+            enc.mov_ri64(R10, value);
+            enc.mov_mr_rbp(slot, R10);
+        };
+        const auto dispose = [&](int32_t address, int32_t alive) {
+            const auto skip = enc.createLabel();
+            enc.mov_rm_rbp(R10, alive);
+            enc.test_rr(R10, R10);
+            enc.je(skip);
+            set(alive, 0);
+            enc.mov_rm_rbp(RCX, address);
+            callCAttachTemporarySymbol(target.dll, rule.destroy);
+            enc.bindLabel(skip);
+        };
+        set(destinationAlive, 0);
+        enc.mov_mr_rbp(source, RCX);
+        emitCRecordTemp(RAX, rule.size, rule.alignment, {});
+        enc.mov_mr_rbp(destination, RAX);
+        if (thunk.factory) {
+            // The factory prvalue initializes the parameter directly (C++17 elision).
+            enc.mov_rm_rbp(RCX, destination);
+            callCAttachTemporarySymbol(target.dll, thunk.factory->symbol);
+        } else {
+            enc.mov_rm_rbp(RCX, destination);
+            enc.mov_rm_rbp(RDX, source);
+            callCAttachTemporarySymbol(target.dll, rule.moveFromAddress ? rule.move : rule.copy);
+        }
+        // MSVC transfers parameter ownership on entry. GCC leaves it to the caller.
+        if (target.mingw) set(destinationAlive, 1);
+        enc.mov_rm_rbp(RCX, destination);
+        callCAttachTemporarySymbol(target.dll, target.symbol);
+        enc.shl_ri(RAX, 32);
+        enc.sar_ri(RAX, 32);
+        enc.mov_mr_rbp(result, RAX);
+        dispose(destination, destinationAlive);
+        enc.mov_rm_rbp(RAX, result);
+        emitNativeFunctionEpilogue();
+
+        const auto end = static_cast<uint32_t>(enc.code.size());
+        cppFrame.states.front().cleanup = end;
+        prologue.cpp = std::move(cppFrame);
+        cppFrameActive = false;
+        cppUnwindFrames.push_back({std::move(prologue), end});
+        emitCppCleanup(end, [&] {
+            dispose(destination, destinationAlive);
+        });
+    }
+
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
+        if (info.temporary) return emitCAttachTemporaryCall(call, info);
         if (info.cppData != CAttachDataMember::None) return emitCAttachDataMember(call, info);
         using namespace x86;
         const auto saved = currentFrameOffset;
@@ -10184,6 +10286,7 @@ public:
         // Keep callback entry points outside their callers' unwind ranges.
         if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
             for (const auto& thunk : cAttachThunks) emitCAttachThunk(thunk);
+            for (const auto& thunk : cAttachTemporaryThunks) emitCAttachTemporaryThunk(thunk);
             emitCppExceptionRuntime();
         }
         emitMultypeHelpers();

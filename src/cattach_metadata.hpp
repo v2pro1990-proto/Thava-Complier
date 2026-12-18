@@ -28,6 +28,13 @@ struct CAttachType {
     }
 };
 
+struct CAttachTemporary {
+    int size;
+    int alignment;
+    bool moveFromAddress = false;
+    std::string factory, copy, move, destroy;
+};
+
 enum class CAttachDataMember { None, Itanium, Microsoft, MicrosoftVirtual, MicrosoftGeneral, Fixed };
 
 struct CAttachFunction {
@@ -51,6 +58,8 @@ struct CAttachFunction {
     int cppDataArrayBytes = 0;
     int cppDataOffset = 0;
     bool cppDataBorrowed = false;
+    std::optional<CAttachTemporary> temporary{};
+    bool temporaryFactory = false;
 
     bool acceptsArgumentCount(size_t count) const {
         return count <= cAttachMaxCallArgs && (variadic ? count >= params.size() : count == params.size());
@@ -341,7 +350,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool cppArrays = line == "thava-c-abi 30";
+    const bool cppTemporaries = line == "thava-c-abi 31";
+    const bool cppArrays = cppTemporaries || line == "thava-c-abi 30";
     const bool tlsVariables = cppArrays || line == "thava-c-abi 29";
     const bool cppLayoutExtensions = tlsVariables || line == "thava-c-abi 28";
     const bool extendedLayouts = cppLayoutExtensions || line == "thava-c-abi 27";
@@ -390,10 +400,27 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     size_t count = 0;
     std::set<std::string> declaredRecords;
     std::set<std::string> declaredPointers;
+    std::map<std::string, CAttachTemporary> temporaries;
     while (std::getline(file, line)) {
         std::istringstream record(line);
         std::string keyword, name, symbol, result;
         if (!(record >> keyword)) continue;
+        if (keyword == "cpp-temp" && cppTemporaries) {
+            CAttachTemporary value{};
+            std::string mode, extra;
+            if (!(record >> name >> mode >> value.size >> value.alignment >> value.factory >> value.copy >>
+                  value.move >> value.destroy) || (record >> extra) || !cAttachIdentifier(name) ||
+                (mode != "copy" && mode != "move") ||
+                value.size < 1 || value.size > 512 || value.alignment < 1 || value.alignment > 64 ||
+                (value.alignment & (value.alignment - 1)) || value.size % value.alignment ||
+                !cAttachIdentifier(value.factory) || !cAttachIdentifier(value.copy) ||
+                !cAttachIdentifier(value.move) || !cAttachIdentifier(value.destroy))
+                error("invalid C++ temporary declaration.");
+            value.moveFromAddress = mode == "move";
+            if (!temporaries.emplace(name, std::move(value)).second)
+                error("duplicate C++ temporary declaration.");
+            continue;
+        }
         if (keyword == "fntype" && namedPointers) {
             std::string encoding, extra;
             if (!(record >> name >> encoding) || (record >> extra) || !cAttachIdentifier(name) ||
@@ -771,6 +798,42 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         if (cAttachImportExists(key)) error("duplicate C function " + name + ".");
         g_cMetadataFunctions.emplace(key, std::move(signature));
         ++count;
+    }
+    for (auto& [name, rule] : temporaries) {
+        const auto get = [&](const std::string& alias) -> CAttachFunction& {
+            const auto found = g_cMetadataFunctions.find(cAttachImportKey(input.path, alias));
+            if (found == g_cMetadataFunctions.end()) error("missing C++ temporary import " + alias + ".");
+            return found->second;
+        };
+        auto& consume = get(name);
+        const auto basic = [&](const CAttachFunction& fn, bool receiver, size_t args) {
+            return fn.mingw == consume.mingw && fn.cppReceiver == receiver && fn.dll == consume.dll &&
+                fn.params.size() == args && !fn.variadic && !fn.vectorcall && !fn.cppGuard &&
+                fn.cppVirtualSlot < 0 && fn.cppStructorFlag < 0 && !fn.cppThis.offset && !fn.cppThis.vtable &&
+                fn.cppThis.vbptr < 0 && fn.cppMember == CAttachMemberPointer::None &&
+                fn.cppData == CAttachDataMember::None &&
+                (fn.mingw ? cAttachItaniumSymbol(fn.symbol) : cAttachMicrosoftSymbol(fn.symbol));
+        };
+        auto& make = get(rule.factory);
+        const auto& copy = get(rule.copy);
+        const auto& move = get(rule.move);
+        const auto& drop = get(rule.destroy);
+        if (!basic(consume, false, 1) || consume.result.type != ThavaType::INT ||
+            consume.result.bits != 32 || !consume.result.signedInteger ||
+            consume.params[0].cppObjectAlignment != rule.alignment ||
+            !basic(make, false, 1) || make.result.type != ThavaType::VOID ||
+            make.params[0].cppObjectAlignment != rule.alignment ||
+            !basic(copy, true, 2) || copy.result.type != ThavaType::VOID || !copy.params[1].isPointerHandle() ||
+            !basic(move, true, 2) || move.result.type != ThavaType::VOID || !move.params[1].isPointerHandle() ||
+            !basic(drop, true, 1) || drop.result.type != ThavaType::VOID ||
+            rule.copy == rule.move || rule.factory == name)
+            error("incompatible C++ temporary imports for " + name + ".");
+        make.temporaryFactory = true;
+        rule.factory = cAttachImportKey(input.path, rule.factory);
+        rule.copy = copy.symbol;
+        rule.move = move.symbol;
+        rule.destroy = drop.symbol;
+        consume.temporary.emplace(std::move(rule));
     }
     if (file.bad() || count == 0) error("no readable import records.");
 }
