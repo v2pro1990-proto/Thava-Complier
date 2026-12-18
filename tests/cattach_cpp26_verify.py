@@ -56,8 +56,9 @@ def verify_scalars(work, compiler, converter, mingw):
         (work / "scalar.thv").write_text(
             f'@cattach "scalar.thdmeta" as "abi"\n{typ} value = {value}\ncons.out(abi.{name}(value))\n')
         for opt in ("-O0", "-O3"):
-            compile_thava(work, compiler, "scalar.thv", "--target", "win-x64", "--native", opt, "-o", "scalar.exe")
-            actual = run(work, str(work / "scalar.exe")).stdout.split("\n\n[Thava Native]", 1)[0].strip()
+            exe = f"scalar-{name}-{opt[1:]}.exe"
+            compile_thava(work, compiler, "scalar.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+            actual = run(work, str(work / exe)).stdout.split("\n\n[Thava Native]", 1)[0].strip()
             assert actual == expected, (name, opt, actual, expected)
         print(name, "PASS -O0/-O3", flush=True)
 
@@ -96,8 +97,9 @@ def verify_scalars(work, compiler, converter, mingw):
         args = ", ".join(str(i) for i in range(1, count + 1))
         (work / "extras.thv").write_text(f'@cattach "{metadata}" as "abi"\ncons.out(abi.{name}({args}))\n')
         for opt in ("-O0", "-O3"):
-            compile_thava(work, compiler, "extras.thv", "--target", "win-x64", "--native", opt, "-o", "extras.exe")
-            actual = run(work, str(work / "extras.exe")).stdout.split("\n\n[Thava Native]", 1)[0].strip()
+            exe = f"extras-{name}-{opt[1:]}.exe"
+            compile_thava(work, compiler, "extras.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+            actual = run(work, str(work / exe)).stdout.split("\n\n[Thava Native]", 1)[0].strip()
             assert actual == str(sum(i * i for i in range(1, count + 1))), (name, opt, actual)
         print(name, "PASS -O0/-O3", flush=True)
 
@@ -108,8 +110,9 @@ def verify_scalars(work, compiler, converter, mingw):
         "--variable", "frozen=" + ("_ZN5probe6frozenE" if mingw else "?frozen@probe@@3HB"))
     (work / "extras.thv").write_text('@cattach "variables.thdmeta" as "abi"\ncons.out(abi.global_count, abi.static_count, abi.frozen)\nabi.global_count = abi.global_count + 10\nabi.static_count = 700\ncons.out(abi.global_count, abi.static_count)\n')
     for opt in ("-O0", "-O3"):
-        compile_thava(work, compiler, "extras.thv", "--target", "win-x64", "--native", opt, "-o", "extras.exe")
-        actual = run(work, str(work / "extras.exe")).stdout.split("\n\n[Thava Native]", 1)[0].strip()
+        exe = f"extras-variables-{opt[1:]}.exe"
+        compile_thava(work, compiler, "extras.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = run(work, str(work / exe)).stdout.split("\n\n[Thava Native]", 1)[0].strip()
         assert actual == "12345 -2468 7\n12355 700", (opt, actual)
     print("C++ variables: READ AND WRITE PASS -O0/-O3", flush=True)
 
@@ -142,8 +145,9 @@ def verify_scalars(work, compiler, converter, mingw):
     cons.out(abi.extract(residual), abi.extract(abi.cancel_one(abi.seed(31))))
     """)
         for opt in ("-O0", "-O3"):
-            compile_thava(work, compiler, "extended.thv", "--target", "win-x64", "--native", opt, "-o", "extended.exe")
-            actual = run(work, str(work / "extended.exe")).stdout.split("\n\n[Thava Native]", 1)[0].strip()
+            exe = f"extended-{opt[1:]}.exe"
+            compile_thava(work, compiler, "extended.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+            actual = run(work, str(work / exe)).stdout.split("\n\n[Thava Native]", 1)[0].strip()
             assert actual == "17 31", (opt, actual)
         print("GNU 80-bit long double PASS -O0/-O3", flush=True)
 
@@ -178,8 +182,9 @@ def verify_alias(work, compiler, converter, mingw):
     cons.out(a.value, b.value, b.extra)
     """)
     for opt in ("-O0", "-O3"):
-        compile_thava(work, compiler, "records.thv", "--target", "win-x64", "--native", opt, "-o", "records.exe")
-        actual = output(work, str(work / "records.exe"))
+        exe = f"records-{opt[1:]}.exe"
+        compile_thava(work, compiler, "records.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
         assert actual == "42 8.5 5.25", (opt, actual)
     print("NAMESPACE RECORD ALIASES PASS -O0/-O3", flush=True)
 
@@ -210,8 +215,9 @@ def verify_simd(work, compiler, converter, mingw, resource):
     cons.out(r.x, r.y, r.z, r.w, v.x)
     """)
     for opt in ("-O0", "-O3"):
-        compile_thava(work, compiler, "simd.thv", "--target", "win-x64", "--native", opt, "-o", "simd.exe")
-        actual = output(work, str(work / "simd.exe"))
+        exe = f"simd-{opt[1:]}.exe"
+        compile_thava(work, compiler, "simd.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
         assert actual == "4.5 13.5 23.5 33.5 1", (opt, actual)
     print("DEFAULT WIN64 SIMD PASS -O0/-O3", flush=True)
 
@@ -289,8 +295,9 @@ def verify_lifetime(work, compiler, converter, mingw):
         output(work, converter, "win-x64", "lifetime.hpp", "./lifetime.dll", meta, *options, *options_extra)
         (work / "lifetime.thv").write_text(f'@cattach "{meta}" as "abi"\n' + program)
         for opt in ("-O0", "-O3"):
-            compile_thava(work, compiler, "lifetime.thv", "--target", "win-x64", "--native", opt, "-o", "lifetime.exe")
-            actual = output(work, str(work / "lifetime.exe"))
+            exe = f"lifetime-{test}-{opt[1:]}.exe"
+            compile_thava(work, compiler, "lifetime.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+            actual = output(work, str(work / exe))
             assert actual == expected, (test, opt, actual)
         print(test, "PASS -O0/-O3", flush=True)
 
