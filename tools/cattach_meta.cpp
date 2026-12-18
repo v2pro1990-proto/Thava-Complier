@@ -473,6 +473,8 @@ struct ParseResult {
     std::map<std::string, std::string> cppRecordAliases;
     bool cppObjects = false;
     bool cppArrays = false;
+    std::map<std::string, std::pair<std::string, std::string>> cppObservers;
+    std::map<std::string, std::string> cppCaptures;
     std::map<std::string, std::array<std::string, 4>> cppTemporaries;
     std::set<std::string> cppTemporaryMoves;
     bool marshalledArray = false;
@@ -837,6 +839,29 @@ CXChildVisitResult visitCppSymbol(CXCursor cursor, CXCursorKind kind, ParseResul
             }
             return cppValueType(value, result, layouts, output);
         };
+        if (output.cppCaptures.count(name)) {
+            if (member || vectorcall || variadic || count != 1 || abiType(resultType, true) != "i32")
+                return reject("--cpp-capture requires int call(const std::function<int(int)>&)");
+            const auto ref = clang_getCanonicalType(clang_getArgType(type, 0));
+            const auto fun = clang_getCanonicalType(clang_getPointeeType(ref));
+            const auto primary = clang_getSpecializedCursorTemplate(clang_getTypeDeclaration(fun));
+            const auto owner = clang_getCursorSemanticParent(primary);
+            const auto fn = clang_Type_getTemplateArgumentAsType(fun, 0);
+            const auto width = output.mingw ? 32 : 64;
+            if (ref.kind != CXType_LValueReference || !clang_isConstQualifiedType(fun) ||
+                text(clang_getCursorSpelling(primary)) != "function" ||
+                text(clang_getCursorSpelling(owner)) != "std" ||
+                clang_getCursorKind(clang_getCursorSemanticParent(owner)) != CXCursor_TranslationUnit ||
+                clang_Type_getSizeOf(fun) != width || clang_getNumArgTypes(fn) != 1 ||
+                abiType(clang_getResultType(fn), true) != "i32" ||
+                abiType(clang_getArgType(fn, 0), false) != "i32")
+                return reject("unsupported C++ std::function signature or layout for --cpp-capture");
+            const auto record = std::string(output.mingw ? "gnucppfn " : "cppfn ") +
+                name + " " + selected.symbol + " i32 capture32:" + output.cppCaptures.at(name);
+            if (!selected.record.empty() && selected.record != record) return reject("ambiguous declarations");
+            selected.record = record;
+            return CXChildVisit_Continue;
+        }
         const auto result = constructor || destructor ? "void" : encode(resultType, true);
         if (result.empty()) return reject("unsupported C++ result " + text(clang_getTypeSpelling(resultType)));
         const bool objectResult = result.rfind("obj:", 0) == 0;
@@ -1291,7 +1316,7 @@ void parseCppHeader(TranslationUnit& tu, const std::string& header, const std::v
     const bool memberLayouts = !output.mingw && std::any_of(output.cppData.begin(), output.cppData.end(),
         [](const auto& item) { return !item.second.namedField; });
     if (!memberLayouts && output.cppTemplateProbes.empty() && output.cppMemberValueLayouts.empty() &&
-        output.cppLifetimeTypes.empty() && !output.cppArrays) {
+        output.cppLifetimeTypes.empty() && !output.cppArrays && output.cppCaptures.empty()) {
         parseHeader(tu, header, options);
         return;
     }
@@ -1320,6 +1345,8 @@ void parseCppHeader(TranslationUnit& tu, const std::string& header, const std::v
         contents += "static auto " + copy + " = new " + type + "(*static_cast<const " + type + "*>(" + input + "()));\n";
         contents += "static auto " + drop + " = (" + input + "()->~" + type + "(), 0);\n";
     }
+    if (!output.cppCaptures.empty())
+        contents += "\nstatic_assert(sizeof(::std::function<int(int)>) > 0);\n";
     CXUnsavedFile source{header.c_str(), contents.c_str(), static_cast<unsigned long>(contents.size())};
     parseHeader(tu, header, options, &source, "could not resolve the requested C++ declarations");
     if (!output.cppArrays) return;
@@ -1473,7 +1500,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-array] [--cpp-temporary CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-temporary-move CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-data ALIAS=TYPEDEF[@VBPTR]]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-array] [--cpp-capture CALL=RTTI_EXPORT] [--cpp-observe THROW=RTTI_EXPORT,WHAT] [--cpp-temporary CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-temporary-move CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-data ALIAS=TYPEDEF[@VBPTR]]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -1513,6 +1540,33 @@ void generate(int argc, char** argv) {
             if (!result.allowColor || result.cppArrays)
                 throw std::runtime_error("--cpp-array is a Windows x64 option and may only be specified once");
             result.cppArrays = true;
+            continue;
+        }
+        if (optionName == "--cpp-observe") {
+            if (!result.allowColor || ++i == argc)
+                throw std::runtime_error("--cpp-observe requires THROW=RTTI_EXPORT,WHAT on Windows x64");
+            const std::string value = argv[i];
+            const auto equals = value.find('=');
+            const auto comma = value.find(',', equals);
+            if (equals == std::string::npos || comma == std::string::npos)
+                throw std::runtime_error("expected THROW=RTTI_EXPORT,WHAT");
+            const auto alias = value.substr(0, equals);
+            const auto rtti = value.substr(equals + 1, comma - equals - 1);
+            const auto what = value.substr(comma + 1);
+            if (!identifier(alias) || !identifier(rtti) || !identifier(what) ||
+                !result.cppObservers.emplace(alias, std::pair{rtti, what}).second)
+                throw std::runtime_error("invalid C++ exception observer aliases");
+            continue;
+        }
+        if (optionName == "--cpp-capture") {
+            if (!result.allowColor || ++i == argc)
+                throw std::runtime_error("--cpp-capture requires CALL=RTTI_EXPORT on Windows x64");
+            const std::string value = argv[i];
+            const auto equals = value.find('=');
+            const auto alias = value.substr(0, equals);
+            if (equals == std::string::npos || !identifier(alias) || !identifier(value.substr(equals + 1)) ||
+                !result.cppCaptures.emplace(alias, value.substr(equals + 1)).second)
+                throw std::runtime_error("invalid or duplicate C++ captured-call alias");
             continue;
         }
         if (optionName == "--cpp-temporary" || optionName == "--cpp-temporary-move") {
@@ -1958,7 +2012,26 @@ void generate(int argc, char** argv) {
         }
         temporaries.push_back(std::move(record));
     }
-    const int version = !temporaries.empty() ? 31 : result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    for (const auto& [name, rtti] : result.cppCaptures) {
+        const auto entry = result.functions.find(name);
+        if (entry == result.functions.end() || entry->second.record.find(" i32 capture32:") == std::string::npos ||
+            !exports.data.count(rtti))
+            throw std::runtime_error("missing C++ captured-call declaration " + name);
+    }
+    std::vector<std::string> observations;
+    for (const auto& [name, info] : result.cppObservers) {
+        const auto target = result.functions.find(name);
+        const auto what = result.functions.find(info.second);
+        if (target == result.functions.end() || what == result.functions.end() || !exports.data.count(info.first))
+            throw std::runtime_error("missing import or RTTI data for C++ observer " + name);
+        const std::string fn = mingw ? "gnucppfn " : "cppfn ";
+        const std::string method = mingw ? "gnucppmethod " : "cppmethod ";
+        if (target->second.record != fn + name + " " + target->second.symbol + " void" ||
+            what->second.record != method + info.second + " " + what->second.symbol + " ptr ptr")
+            throw std::runtime_error("expected void THROW() and const char* WHAT() for " + name);
+        observations.push_back("cpp-observe " + name + " " + info.first + " " + info.second);
+    }
+    const int version = !observations.empty() ? 33 : !result.cppCaptures.empty() ? 32 : !temporaries.empty() ? 31 : result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n';
     std::set<std::string> written;
@@ -1992,6 +2065,7 @@ void generate(int argc, char** argv) {
     for (const auto& [name, entry] : result.functions) file << entry.record << '\n';
     for (const auto& [alias, entry] : result.cppData) file << entry.record << '\n';
     for (const auto& entry : temporaries) file << entry << '\n';
+    for (const auto& entry : observations) file << entry << '\n';
     for (const auto& [name, entry] : result.variables) {
         file << (entry.threadLocal ? "tlsvar " : "var ") << name << ' ' << entry.symbol << ' ' << entry.encoding;
         if (entry.threadLocal) file << (entry.writable ? " rw " : " ro ") << entry.tlsBinding;

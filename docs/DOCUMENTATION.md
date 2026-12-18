@@ -1010,8 +1010,9 @@ only.
 
 For a constant-initialized C++ thread-local scalar on Windows x64, pass
 `--tls-variable ALIAS=DECORATED_EXPORT` instead. The converter verifies the
-local DLL and emits metadata version 29. MSVC can publish the TLS symbol
-as a DATA export in a module definition file. For MinGW-w64 emulated TLS,
+local DLL and emits metadata version 29. MSVC and MinGW-w64 with native
+TLS can publish the TLS symbol as a DATA export in a module definition
+file. For MinGW-w64 emulated TLS,
 publish the `__emutls_v.` descriptor with DATA and link against the shared
 `libgcc_s_seh-1.dll`. Pass the decorated name of the C++ declaration to the
 converter. Each access resolves the calling thread's storage. A mutable
@@ -1192,6 +1193,26 @@ a separate alias and use `--cpp-temporary-move` for that alias. The original
 object remains the caller's responsibility. Calling `abi.consume(abi.make())`
 constructs directly in the argument storage. The Native backend follows
 the toolchain's destruction convention when the call returns or throws.
+
+With metadata v32, `--cpp-capture CALL=RTTI_EXPORT` binds an export of
+the form `int call(const std::function<int(int)>&)`. The data export
+must point to the RTTI for the callable representation with fields
+`int (*invoke)(int, int)` and `long long value`. Thava passes a named
+`<int> func callback(<int> argument, <int> capture)` and a signed 32-bit
+capture as two arguments to `CALL`. The function object carries the
+capture by value, including when the C++ DLL copies or moves it.
+
+With metadata v33, `--cpp-observe THROW=RTTI_EXPORT,WHAT` adds a scoped
+typed handler to an exported `void THROW()`. The RTTI data export points to
+the exact thrown class and `WHAT` names its imported `const char* what()`
+member. Call `THROW` from Thava with a named handler accepting an
+`<int64>` object address and two `<str>` values for the ABI type name and
+`what()` text. Return 0 to handle the exception or a nonzero integer to
+rethrow it during the active C++ catch. A normal call returns 0 and a
+handled exception returns 1. The object address and `what()` text are
+borrowed for the duration of the handler. Exceptions of a different
+C++ type propagate. The tested profiles use the shared MSVC or MinGW-w64
+C++ runtime.
 
 Add `--cpp-array` when converting a Windows x64 C++ function that takes or
 returns `std::array<int, N>` by value. Native Thava accepts a list of signed

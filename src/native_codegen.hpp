@@ -135,6 +135,13 @@ public:
     int optLevel = 0;
     std::map<ASTNode*, int32_t> deferNodeToFlagSlot;
     struct NativeDefer { int32_t flag; DeferNode* node; };
+    struct CAttachCaptureRuntime {
+        std::string dll, rtti;
+        bool mingw;
+        uint32_t vtable;
+        size_t copy, invoke, type, destroy, get, manage;
+    };
+    std::vector<CAttachCaptureRuntime> cppCaptureRuntimes;
     struct CAttachTemporaryThunk {
         size_t entry;
         const CAttachFunction* target;
@@ -144,9 +151,20 @@ public:
     PeEmitter::Amd64CppFrame cppFrame;
     int32_t cppState = -1;
     bool cppFrameActive = false;
-    struct CppCatch { size_t entry, resume; int32_t record; };
+    struct CAttachObserveThunk { size_t entry; const CAttachFunction* target; };
+    std::vector<CAttachObserveThunk> cppObserveThunks;
+    struct CppCatch {
+        size_t entry, resume;
+        int32_t record;
+        const CAttachFunction* observer = nullptr;
+    };
     std::vector<CppCatch> cppCatches;
-    struct CppUnwindFrame { PeEmitter::Amd64Prologue prologue; uint32_t end; };
+    struct CppUnwindFrame {
+        PeEmitter::Amd64Prologue prologue;
+        uint32_t end;
+        bool observer = false;
+        bool observerMingw = false;
+    };
     std::vector<CppUnwindFrame> cppUnwindFrames;
 
     void setOptLevel(int level) { optLevel = level; }
@@ -6783,7 +6801,7 @@ public:
         }
     }
 
-    void emitGnuExceptionHandler(size_t label) {
+    void emitGnuExceptionHandler(size_t label, bool observer = false) {
         using namespace x86;
         using Data = PeEmitter::Amd64CppFrame;
         // Win64 EXCEPTION_RECORD, DISPATCHER_CONTEXT and GCC SEH unwind header.
@@ -6884,6 +6902,15 @@ public:
         enc.call_iat_func("GetProcAddress");
         enc.test_rr(RAX, RAX);
         enc.je(done);
+        if (observer) {
+            const std::string dll = "libstdc++-6.dll";
+            const std::string begin = "__cxa_begin_catch";
+            pe.addImport(dll, begin);
+            qualifiedPEImports.emplace(dll, begin);
+            enc.load_iat_func(R10, dll + ":" + begin);
+            enc.cmp_rr(RAX, R10);
+            enc.jne(done);
+        }
         enc.mov_mr_rsp(beginSlot, RAX);
         enc.mov_rm(RCX, RSP, moduleSlot);
         enc.lea_rip_rdata(RDX, pe.addStringLiteralOffset("__cxa_end_catch"));
@@ -6955,7 +6982,48 @@ public:
             enc.load_iat_func(RAX, "__CxxFrameHandler3");
             enc.jmp_r(RAX);
             emitGnuExceptionHandler(gnu);
+            uint32_t observerMicrosoft = 0, observerGnu = 0;
+            if (!cppObserveThunks.empty()) {
+                const std::string dll = "VCRUNTIME140.dll";
+                const std::string symbol = "__CxxFrameHandler3";
+                pe.addImport(dll, symbol);
+                qualifiedPEImports.emplace(dll, symbol);
+                observerMicrosoft = static_cast<uint32_t>(enc.code.size());
+                const auto unrelated = enc.createLabel();
+                const auto dispatch = enc.createLabel();
+                // Let the CRT process unwind notifications, including unwind consolidation.
+                enc.mov_rm32(R10, RCX, 4); // EXCEPTION_RECORD::ExceptionFlags
+                enc.and_ri(R10, 0x06); // Unwinding or exit unwind.
+                enc.jne(dispatch);
+                enc.mov_rm32(RAX, RCX, 0); // EXCEPTION_RECORD::ExceptionCode
+                enc.mov_ri64(R10, 0xe06d7363u);
+                enc.cmp_rr(RAX, R10);
+                enc.jne(unrelated);
+                enc.mov_rm(R10, R9, 56); // DISPATCHER_CONTEXT::HandlerData
+                using FrameData = PeEmitter::Amd64CppFrame;
+                readCWord(R10, R10, FrameData::gnuFirstTry + FrameData::gnuTryRecord, 4, true);
+                enc.add_rr(R10, RDX);
+                enc.mov_rm(R10, R10, 8); // Observer catch is already executing in this frame.
+                enc.test_rr(R10, R10);
+                enc.jne(unrelated);
+                enc.bindLabel(dispatch);
+                enc.load_iat_func(RAX, dll + ":" + symbol);
+                enc.jmp_r(RAX);
+                observerGnu = static_cast<uint32_t>(enc.code.size());
+                const auto observeGnu = enc.createLabel();
+                enc.mov_rm32(RAX, RCX, 0);
+                enc.cmp_ri32(RAX, 0x20474343);
+                enc.je(observeGnu);
+                enc.bindLabel(unrelated);
+                enc.mov_ri64(RAX, 1);
+                enc.ret();
+                emitGnuExceptionHandler(observeGnu, true);
+            }
             for (const auto& catcher : cppCatches) {
+                if (catcher.observer) {
+                    emitCAttachMicrosoftObserver(catcher);
+                    continue;
+                }
                 enc.bindLabel(catcher.entry);
                 // RDX is the establisher frame, RBP minus the encoded frame offset.
                 enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("C++ DLL raised an MSVC exception."));
@@ -6965,8 +7033,8 @@ public:
                 enc.lea_rip_label(RAX, catcher.resume);
                 enc.ret();
             }
-            for (auto& [frame, end] : cppUnwindFrames) {
-                frame.cpp.handler = handler;
+            for (auto& [frame, end, observer, observerMingw] : cppUnwindFrames) {
+                frame.cpp.handler = observer ? (observerMingw ? observerGnu : observerMicrosoft) : handler;
                 for (auto& scope : frame.cpp.tries)
                     scope.catcher = static_cast<uint32_t>(enc.getLabelOffset(cppCatches[scope.catcher].entry));
                 pe.addAmd64Unwind(std::move(frame), end);
@@ -7558,7 +7626,287 @@ public:
         });
     }
 
+    ThavaType emitCAttachCapturedFunction(const CCallNode& call, const CAttachFunction& info) {
+        using namespace x86;
+        auto runtime = std::find_if(cppCaptureRuntimes.begin(), cppCaptureRuntimes.end(),
+            [&](const CAttachCaptureRuntime& entry) {
+                return info.dll == entry.dll && info.cppCaptureRtti == entry.rtti && info.mingw == entry.mingw;
+            });
+        if (runtime == cppCaptureRuntimes.end()) {
+            cppCaptureRuntimes.push_back({info.dll, info.cppCaptureRtti, info.mingw,
+                info.mingw ? 0u : pe.addDataSlot(48), enc.createLabel(), enc.createLabel(),
+                enc.createLabel(), enc.createLabel(), enc.createLabel(), enc.createLabel()});
+            runtime = std::prev(cppCaptureRuntimes.end());
+        }
+        const auto layout = *runtime;
+        const auto saved = currentFrameOffset;
+        emitCAttachCallback(call.args[0].get(), info.params[0].callback);
+        const auto callback = allocateFrameSlot();
+        enc.mov_mr_rbp(callback, RAX);
+        emitExpr(call.args[1].get(), ThavaType::INT);
+        enc.mov_rr(R10, RAX);
+        enc.shl_ri(R10, 32);
+        enc.sar_ri(R10, 32);
+        const auto inRange = enc.createLabel();
+        enc.cmp_rr(R10, RAX);
+        enc.je(inRange);
+        emitThrowCall(nullptr, nullptr, "std::function capture is outside the signed 32-bit range.");
+        enc.bindLabel(inRange);
+        emitCRecordTemp(RCX, info.mingw ? 32 : 64, 16, call.span);
+        enc.mov_rm_rbp(R10, callback);
+        if (info.mingw) {
+            enc.mov_mr(RCX, 0, R10);
+            enc.mov_mr(RCX, 8, RAX);
+            enc.lea_rip_label(R10, layout.manage);
+            enc.mov_mr(RCX, 16, R10);
+            enc.lea_rip_label(R10, layout.invoke);
+            enc.mov_mr(RCX, 24, R10);
+        } else {
+            enc.mov_mr(RCX, 8, R10);
+            enc.mov_mr(RCX, 16, RAX);
+            enc.lea_rip_rdata(R11, layout.vtable);
+            const size_t methods[] = {layout.copy, layout.copy, layout.invoke, layout.type, layout.destroy, layout.get};
+            for (size_t i = 0; i < std::size(methods); ++i) {
+                enc.lea_rip_label(R10, methods[i]);
+                enc.mov_mr(R11, static_cast<int>(i * 8), R10);
+            }
+            enc.mov_mr(RCX, 0, R11);
+            enc.mov_mr(RCX, 56, RCX);
+        }
+        callCAttachTemporarySymbol(info.dll, info.symbol);
+        enc.shl_ri(RAX, 32);
+        enc.sar_ri(RAX, 32);
+        currentFrameOffset = saved;
+        return ThavaType::INT;
+    }
+
+    void emitCAttachCaptureRuntime(const CAttachCaptureRuntime& runtime) {
+        using namespace x86;
+        const auto readType = [&] {
+            pe.addImport(runtime.dll, runtime.rtti);
+            qualifiedPEImports.emplace(runtime.dll, runtime.rtti);
+            enc.load_iat_func(RAX, runtime.dll + ":" + runtime.rtti);
+            enc.mov_rm(RAX, RAX, 0);
+        };
+
+        enc.bindLabel(runtime.invoke);
+        const auto firstWord = runtime.mingw ? 0 : 8;
+        enc.mov_rm(RAX, RCX, firstWord);
+        enc.mov_rm32(R10, RDX, 0);
+        enc.mov_rm32(RDX, RCX, firstWord + 8);
+        enc.mov_rr(RCX, R10);
+        enc.jmp_r(RAX);
+
+        if (runtime.mingw) {
+            enc.bindLabel(runtime.manage);
+            const auto type = enc.createLabel();
+            const auto target = enc.createLabel();
+            const auto done = enc.createLabel();
+            enc.cmp_ri32(R8, 0);
+            enc.je(type);
+            enc.cmp_ri32(R8, 1);
+            enc.je(target);
+            enc.cmp_ri32(R8, 2);
+            enc.jne(done);
+            enc.mov_rm(R10, RDX, 0);
+            enc.mov_rm(R11, RDX, 8);
+            enc.mov_mr(RCX, 0, R10);
+            enc.mov_mr(RCX, 8, R11);
+            enc.jmp(done);
+            enc.bindLabel(type);
+            readType();
+            enc.mov_mr(RCX, 0, RAX);
+            enc.jmp(done);
+            enc.bindLabel(target);
+            enc.mov_mr(RCX, 0, RDX);
+            enc.bindLabel(done);
+            enc.xor_r32(RAX, RAX);
+            enc.ret();
+            return;
+        }
+        enc.bindLabel(runtime.copy);
+        for (int offset : {0, 8, 16}) {
+            enc.mov_rm(R10, RCX, offset);
+            enc.mov_mr(RDX, offset, R10);
+        }
+        enc.mov_rr(RAX, RDX);
+        enc.ret();
+        enc.bindLabel(runtime.type);
+        readType();
+        enc.ret();
+        enc.bindLabel(runtime.destroy);
+        enc.ret();
+        enc.bindLabel(runtime.get);
+        enc.mov_rr(RAX, RCX);
+        enc.add_ri(RAX, 8);
+        enc.ret();
+    }
+
+    ThavaType emitCAttachObserveCall(const CCallNode& call, const CAttachFunction& info) {
+        const auto found = std::find_if(cppObserveThunks.begin(), cppObserveThunks.end(),
+            [&](const CAttachObserveThunk& thunk) { return thunk.target == &info; });
+        const auto entry = found == cppObserveThunks.end() ? enc.createLabel() : found->entry;
+        if (found == cppObserveThunks.end()) cppObserveThunks.push_back({entry, &info});
+        emitCAttachCallback(call.args[0].get(), info.params[0].callback);
+        enc.mov_rr(x86::RCX, x86::RAX);
+        enc.call_label(entry);
+        return ThavaType::INT;
+    }
+
+    // RAX is the live exception object and RDX the current ABI type descriptor.
+    void emitCAttachObservation(const CAttachFunction& info, int32_t record, size_t rethrow) {
+        using namespace x86;
+        pe.addImport(info.dll, info.cppObserveRtti);
+        qualifiedPEImports.emplace(info.dll, info.cppObserveRtti);
+        enc.load_iat_func(R10, info.dll + ":" + info.cppObserveRtti);
+        enc.mov_rm(R10, R10, 0);
+        enc.cmp_rr(RDX, R10);
+        enc.jne(rethrow);
+        enc.test_rr(RAX, RAX);
+        enc.je(rethrow);
+        enc.mov_mr_rbp(record + 24, RAX);
+        enc.mov_mr_rbp(record + 32, RDX);
+        enc.mov_rr(RCX, RAX);
+        callCAttachTemporarySymbol(info.dll, info.cppObserveWhat);
+        enc.mov_rr(R8, RAX);
+        enc.mov_rm_rbp(RCX, record + 24);
+        enc.mov_rm_rbp(RDX, record + 32);
+        if (info.mingw) enc.mov_rm(RDX, RDX, 8);
+        else enc.add_ri(RDX, 16);
+        enc.mov_rm_rbp(RAX, record);
+        enc.call_r(RAX);
+        enc.test_rr(RAX, RAX);
+        enc.jne(rethrow);
+    }
+
+    void emitCAttachMicrosoftObserver(const CppCatch& catcher) {
+        using namespace x86;
+        const auto first = static_cast<uint32_t>(enc.code.size());
+        PeEmitter::Amd64Prologue frame{first};
+        enc.bindLabel(catcher.entry);
+        unwindPush(frame, RBP);
+        enc.sub_rsp(32);
+        frame.allocation = 32;
+        frame.allocationEnd = static_cast<uint8_t>(enc.code.size() - first);
+        enc.mov_rr(RBP, RDX);
+        enc.add_ri(RBP, win64FrameOffset);
+        const auto rethrow = enc.createLabel();
+        const std::string crt = "VCRUNTIME140.dll";
+        enc.mov_ri64(R10, 1);
+        enc.mov_mr_rbp(catcher.record + 8, R10);
+        callCAttachTemporarySymbol(crt, "__current_exception");
+        enc.mov_rm(RAX, RAX, 0);
+        enc.test_rr(RAX, RAX);
+        enc.je(rethrow);
+        enc.mov_rm32(R10, RAX, 24);
+        enc.cmp_ri32(R10, 4);
+        enc.jl(rethrow);
+        enc.mov_rm(R10, RAX, 48);
+        enc.test_rr(R10, R10);
+        enc.je(rethrow);
+        enc.mov_rm(R11, RAX, 56);
+        enc.mov_rm32(RDX, R10, 12);
+        enc.add_rr(RDX, R11);
+        enc.mov_rm32(RDX, RDX, 4);
+        enc.add_rr(RDX, R11);
+        enc.mov_rm32(RDX, RDX, 4);
+        enc.add_rr(RDX, R11);
+        enc.mov_rm(RAX, RAX, 40);
+        emitCAttachObservation(*catcher.observer, catcher.record, rethrow);
+        enc.xor_r32(R10, R10);
+        enc.mov_mr_rbp(catcher.record + 8, R10);
+        enc.lea_rip_label(RAX, catcher.resume);
+        enc.add_rsp(32);
+        enc.pop(RBP);
+        enc.ret();
+        enc.bindLabel(rethrow);
+        enc.xor_r32(RCX, RCX);
+        enc.xor_r32(RDX, RDX);
+        callCAttachTemporarySymbol(crt, "_CxxThrowException");
+        enc.emit8(0xcc);
+        pe.addAmd64Unwind(std::move(frame), static_cast<uint32_t>(enc.code.size()));
+    }
+
+    void emitCAttachObserveThunk(const CAttachObserveThunk& thunk) {
+        using namespace x86;
+        const auto& info = *thunk.target;
+        enc.bindLabel(thunk.entry);
+        auto prologue = emitNativeFunctionPrologue();
+        beginCppFrame();
+        const auto record = allocateCRecordTemp(64, {});
+        enc.mov_mr_rbp(record, RCX);
+        enc.xor_r32(RAX, RAX);
+        enc.mov_mr_rbp(record + 8, RAX);
+        enc.mov_mr_rbp(record + 16, R15);
+        enc.mov_mr_rbp(record + 40, RSP);
+        const auto resume = enc.createLabel();
+        const auto exit = enc.createLabel();
+        const auto original = appendCppState(-1);
+        markCppState(original);
+        const auto firstState = appendCppState(original);
+        markCppState(firstState);
+        const auto tryBegin = static_cast<uint32_t>(enc.code.size());
+        callCAttachTemporarySymbol(info.dll, info.symbol);
+        enc.xor_r32(RAX, RAX);
+        enc.jmp(exit);
+
+        const auto landing = static_cast<uint32_t>(enc.code.size());
+        const auto catchState = appendCppState(original);
+        const auto catcher = enc.createLabel();
+        cppFrame.tries.push_back({firstState, firstState, catchState, static_cast<uint32_t>(cppCatches.size()),
+                                  tryBegin, landing, landing, win64FrameOffset + record});
+        cppCatches.push_back({catcher, resume, record, &info});
+        markCppState(original);
+        const std::string gcc = "libstdc++-6.dll";
+        if (info.mingw) {
+            enc.mov_rm_rbp(RSP, record + 40);
+            enc.mov_rr(RCX, RAX);
+            enc.mov_rm_rbp(RAX, record + 48);
+            enc.call_r(RAX);
+            enc.mov_mr_rbp(record + 24, RAX);
+            enc.mov_ri64(R10, 1);
+            enc.mov_mr_rbp(record + 8, R10);
+            callCAttachTemporarySymbol(gcc, "__cxa_current_exception_type");
+            enc.mov_rr(RDX, RAX);
+            enc.mov_rm_rbp(RAX, record + 24);
+            const auto rethrow = enc.createLabel();
+            emitCAttachObservation(info, record, rethrow);
+            enc.xor_r32(R10, R10);
+            enc.mov_mr_rbp(record + 8, R10);
+            enc.mov_rm_rbp(RAX, record + 56);
+            enc.call_r(RAX);
+            enc.jmp(resume);
+            enc.bindLabel(rethrow);
+            callCAttachTemporarySymbol(gcc, "__cxa_rethrow");
+            enc.emit8(0xcc);
+        }
+        enc.bindLabel(resume);
+        enc.mov_rm_rbp(RSP, record + 40);
+        enc.mov_rm_rbp(R15, record + 16);
+        enc.mov_ri64(RAX, 1);
+        enc.bindLabel(exit);
+        emitNativeFunctionEpilogue();
+        const auto end = static_cast<uint32_t>(enc.code.size());
+        if (info.mingw) cppFrame.states.front().cleanup = end;
+        prologue.cpp = std::move(cppFrame);
+        cppFrameActive = false;
+        cppUnwindFrames.push_back({std::move(prologue), end, true, info.mingw});
+        if (info.mingw) emitCppCleanup(end, [&] {
+            const auto done = enc.createLabel();
+            enc.mov_rm_rbp(RAX, record + 8);
+            enc.test_rr(RAX, RAX);
+            enc.je(done);
+            enc.xor_r32(R10, R10);
+            enc.mov_mr_rbp(record + 8, R10);
+            enc.mov_rm_rbp(RAX, record + 56);
+            enc.call_r(RAX);
+            enc.bindLabel(done);
+        });
+    }
+
     ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
+        if (!info.cppObserveRtti.empty()) return emitCAttachObserveCall(call, info);
+        if (!info.cppCaptureRtti.empty()) return emitCAttachCapturedFunction(call, info);
         if (info.temporary) return emitCAttachTemporaryCall(call, info);
         if (info.cppData != CAttachDataMember::None) return emitCAttachDataMember(call, info);
         using namespace x86;
@@ -10287,6 +10635,8 @@ public:
         if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
             for (const auto& thunk : cAttachThunks) emitCAttachThunk(thunk);
             for (const auto& thunk : cAttachTemporaryThunks) emitCAttachTemporaryThunk(thunk);
+            for (const auto& runtime : cppCaptureRuntimes) emitCAttachCaptureRuntime(runtime);
+            for (const auto& thunk : cppObserveThunks) emitCAttachObserveThunk(thunk);
             emitCppExceptionRuntime();
         }
         emitMultypeHelpers();

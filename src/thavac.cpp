@@ -4864,6 +4864,9 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                     continue;
                 }
                 const auto& param = info->params[i];
+                if ((!info->cppCaptureRtti.empty() || !info->cppObserveRtti.empty()) &&
+                    i == 0 && actual == ThavaType::NONE)
+                    diag::fail("This C++ import requires a named Thava callback.", arg->span);
                 if (param.cppArrayExtent) {
                     if (auto* list = dynamic_cast<CollectionNode*>(arg)) {
                         for (const auto& element : list->getElements()) {

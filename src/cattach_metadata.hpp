@@ -60,8 +60,11 @@ struct CAttachFunction {
     bool cppDataBorrowed = false;
     std::optional<CAttachTemporary> temporary{};
     bool temporaryFactory = false;
+    std::string cppCaptureRtti{};
+    std::string cppObserveRtti{}, cppObserveWhat{};
 
     bool acceptsArgumentCount(size_t count) const {
+        if (!cppCaptureRtti.empty()) return count == 2;
         return count <= cAttachMaxCallArgs && (variadic ? count >= params.size() : count == params.size());
     }
 };
@@ -350,7 +353,9 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool cppTemporaries = line == "thava-c-abi 31";
+    const bool cppObserve = line == "thava-c-abi 33";
+    const bool cppCapture = cppObserve || line == "thava-c-abi 32";
+    const bool cppTemporaries = cppCapture || line == "thava-c-abi 31";
     const bool cppArrays = cppTemporaries || line == "thava-c-abi 30";
     const bool tlsVariables = cppArrays || line == "thava-c-abi 29";
     const bool cppLayoutExtensions = tlsVariables || line == "thava-c-abi 28";
@@ -401,10 +406,19 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::set<std::string> declaredRecords;
     std::set<std::string> declaredPointers;
     std::map<std::string, CAttachTemporary> temporaries;
+    std::map<std::string, std::pair<std::string, std::string>> observations;
     while (std::getline(file, line)) {
         std::istringstream record(line);
         std::string keyword, name, symbol, result;
         if (!(record >> keyword)) continue;
+        if (keyword == "cpp-observe" && cppObserve) {
+            std::string what, extra;
+            if (!(record >> name >> symbol >> what) || (record >> extra) || !cAttachIdentifier(name) ||
+                !cAttachIdentifier(symbol) || !cAttachIdentifier(what) ||
+                !observations.emplace(name, std::pair{symbol, what}).second)
+                error("invalid C++ exception observer record.");
+            continue;
+        }
         if (keyword == "cpp-temp" && cppTemporaries) {
             CAttachTemporary value{};
             std::string mode, extra;
@@ -693,6 +707,19 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         bool deletingDestructor = false;
         bool baseConstructor = false;
         while (record >> param) {
+            if (param.rfind("capture32:", 0) == 0) {
+                if (!cppCapture || !cpp || cppReceiver || vectorcall || !signature.params.empty() ||
+                    signature.result.type != ThavaType::INT || signature.result.bits != 32 ||
+                    !signature.result.signedInteger || !cAttachIdentifier(param.substr(10)))
+                    error("invalid captured std::function signature.");
+                const CAttachType word{ThavaType::INT, 32, true};
+                CAttachType callback{ThavaType::FUNC, 64};
+                callback.callback = {word, word, word};
+                signature.params = {callback, word};
+                signature.cppCaptureRtti = param.substr(10);
+                if (record >> param) error("unexpected C++ captured function parameter.");
+                break;
+            }
             if (cppObjects && cppReceiver && signature.params.empty()) {
                 if (param.rfind("this:", 0) == 0) {
                     const auto adjustment = cAttachParseThis(std::string_view(param).substr(5));
@@ -834,6 +861,33 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
         rule.move = move.symbol;
         rule.destroy = drop.symbol;
         consume.temporary.emplace(std::move(rule));
+    }
+    for (const auto& [alias, binding] : observations) {
+        const auto target = g_cMetadataFunctions.find(cAttachImportKey(input.path, alias));
+        const auto method = g_cMetadataFunctions.find(cAttachImportKey(input.path, binding.second));
+        if (target == g_cMetadataFunctions.end() || method == g_cMetadataFunctions.end())
+            error("missing C++ exception observer import " + alias + ".");
+        auto& source = target->second;
+        const auto& what = method->second;
+        const auto decorated = [&](const CAttachFunction& fn) {
+            return source.mingw ? cAttachItaniumSymbol(fn.symbol) : cAttachMicrosoftSymbol(fn.symbol);
+        };
+        if (!decorated(source) || !decorated(what) || source.cppReceiver || source.variadic || source.vectorcall ||
+            source.result.type != ThavaType::VOID || !source.params.empty() ||
+            source.mingw != what.mingw || !what.cppReceiver || what.variadic || what.vectorcall ||
+            what.params.size() != 1 || !what.result.isPointerHandle() || what.cppVirtualSlot >= 0 ||
+            what.cppMember != CAttachMemberPointer::None || what.cppThis.offset || what.cppThis.vtable ||
+            what.cppThis.vbptr >= 0)
+            error("incompatible C++ exception observer signature for " + alias + ".");
+        source.cppObserveRtti = binding.first;
+        source.cppObserveWhat = what.symbol;
+        const CAttachType status{ThavaType::INT, 32, true};
+        const CAttachType address{ThavaType::INT, 64};
+        const CAttachType text{ThavaType::STRING, 64};
+        CAttachType callback{ThavaType::FUNC, 64};
+        callback.callback = {status, address, text, text};
+        source.params.push_back(std::move(callback));
+        source.result = status;
     }
     if (file.bad() || count == 0) error("no readable import records.");
 }

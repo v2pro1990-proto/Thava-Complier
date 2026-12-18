@@ -42,11 +42,23 @@ int run_worker(Worker callback) {
 """, encoding="utf-8")
 
     mangled = "_ZN7profile5valueE" if mingw else "?value@profile@@3HA"
-    symbol = f'"__emutls_v.{mangled}"' if mingw else mangled
-    (work / "fixture.def").write_text(f"EXPORTS\n    {symbol} DATA\n", encoding="utf-8")
     if mingw:
         run(work, "g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-            "-shared", "-shared-libgcc", "fixture.cpp", "fixture.def", "-o", "fixture.dll")
+            "-c", "fixture.cpp", "-o", "fixture.o")
+        symbols = {line.split()[-1] for line in
+                   output(work, "nm", "--defined-only", "--extern-only", "fixture.o").splitlines() if line.strip()}
+        # GCC installations may lower thread_local to PE TLS or emutls.
+        candidates = symbols.intersection((mangled, f"__emutls_v.{mangled}"))
+        assert len(candidates) == 1, (mangled, sorted(candidates))
+        selected = candidates.pop()
+        symbol = f'"{selected}"'
+        binding = "static" if selected == mangled else "emulated"
+    else:
+        symbol = mangled
+        binding = "static"
+    (work / "fixture.def").write_text(f"EXPORTS\n    {symbol} DATA\n", encoding="utf-8")
+    if mingw:
+        run(work, "g++", "-shared", "-shared-libgcc", "fixture.o", "fixture.def", "-o", "fixture.dll")
     else:
         run(work, "cl", "/nologo", "/std:c++17", "/O2", "/W4", "/WX", "/MD",
             "/LD", "fixture.cpp", "/Fe:fixture.dll", "/link", "/DEF:fixture.def")
@@ -61,6 +73,9 @@ int run_worker(Worker callback) {
 
     run(work, converter, "win-x64", "fixture.hpp", "./fixture.dll", "tls.thdmeta",
         *profile, "--tls-variable", f"value={mangled}", "--function-type", "Worker", *selectors)
+    metadata = (work / "tls.thdmeta").read_text(encoding="utf-8")
+    assert any(line.startswith("tlsvar value ") and line.split()[5] == binding
+               for line in metadata.splitlines()), metadata
     (work / "main.thv").write_text("""@cattach "tls.thdmeta" as "abi"
 <int> func worker() {
     <int> initial = abi.value
@@ -78,7 +93,7 @@ cons.out(abi.value, abi.observed())
         compile_thava(work, compiler, "main.thv", "--target", "win-x64", "--native", opt, "-o", exe)
         actual = output(work, str(work / exe))
         assert actual == "47 47\n121 121\n47231\n121 121", (opt, actual)
-    print("A08 thread-local variable PASS -O0/-O3", flush=True)
+    print(f"A08 {binding} thread-local variable PASS -O0/-O3", flush=True)
 
 
 def stl_flags(work, mingw, resource_dir):
