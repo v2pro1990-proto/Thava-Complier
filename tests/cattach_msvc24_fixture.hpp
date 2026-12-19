@@ -31,7 +31,8 @@ ABI24 int small_in(Small value);
 
 struct Root { int base; };
 struct Prefix { long long padding; };
-struct VirtualOwner : Prefix, virtual Root { int own; };
+struct ShortPrefix { int gap; };
+struct VirtualOwner : ShortPrefix, virtual Root { int own; };
 using VirtualField = int VirtualOwner::*;
 static_assert(sizeof(VirtualField) == 8);
 

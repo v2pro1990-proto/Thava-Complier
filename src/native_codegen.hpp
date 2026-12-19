@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 
 #include "runtime_data.hpp"
 
@@ -5333,7 +5334,7 @@ public:
                     call && sinfo.cAlignment && fld.type != ThavaType::CUSTOM) {
                     if (const auto* info = call->metadata(); info && !info->result.recordName.empty()) {
                         emitCAttachCall(*call, *info, false);
-                        if (cRecordInRegister(sinfo.totalSize)) {
+                        if (!info->sysv && cRecordInRegister(sinfo.totalSize)) {
                             const auto saved = currentFrameOffset;
                             const auto slot = allocateFrameSlot();
                             enc.mov_mr_rbp(slot, x86::RAX);
@@ -7150,7 +7151,9 @@ public:
         });
         if (usesAvx) emitRequireCAttachAvx();
         const bool objectResult = namedSignature && namedSignature->cppCallbackObjectResult;
-        std::string abiKey = vectorcall ? "vector:" : variadic ? "variadic:" : objectResult ? "cpp-object:" : "";
+        const bool sysv = namedSignature && namedSignature->sysv;
+        std::string abiKey = sysv ? "sysv:" : vectorcall ? "vector:" :
+                             variadic ? "variadic:" : objectResult ? "cpp-object:" : "";
         for (const auto& type : signature) {
             abiKey += std::to_string(static_cast<int>(type.type)) + ":" + std::to_string(type.bits) +
                       (type.signedInteger ? "s:" : type.unsigned64 ? "u:" : ":") + type.recordName +
@@ -7176,6 +7179,7 @@ public:
         const auto count = signature.size() - 1;
         const auto* namedSignature = thunk.namedSignature;
         const bool vectorcall = namedSignature && namedSignature->vectorcall;
+        const bool sysv = namedSignature && namedSignature->sysv;
         const bool variadic = namedSignature && namedSignature->variadic;
         const bool objectResult = namedSignature && namedSignature->cppCallbackObjectResult;
         const auto fp = [](ThavaType type) { return type == ThavaType::FLOAT || type == ThavaType::DOUBLE; };
@@ -7221,12 +7225,23 @@ public:
             for (size_t i = firstVariadic; i < 4; ++i)
                 enc.mov_mr_rbp(argumentOffset(i), gp[i]);
 
+        constexpr Reg sysvGp[] = {RDI, RSI, RDX, RCX, R8, R9};
+        size_t integers = 0, floats = 0, spilled = 0;
         // Capture the incoming ABI slots before malloc or memmove can clobber them.
         for (size_t i = 0; i < count; ++i) {
             const auto& param = signature[i + 1];
             const size_t incoming = i + static_cast<size_t>(indirectResult);
             const auto slot = paramSlot(i);
-            if (variadic && i + 1 == count) {
+            if (sysv) {
+                if (fp(param.type) && floats < 8) {
+                    enc.movsd_mr_rbp(slot, static_cast<Xmm>(floats++));
+                } else if (!fp(param.type) && integers < std::size(sysvGp)) {
+                    enc.mov_mr_rbp(slot, sysvGp[integers++]);
+                } else {
+                    enc.mov_rm_rbp(RAX, argumentOffset(spilled++));
+                    enc.mov_mr_rbp(slot, RAX);
+                }
+            } else if (variadic && i + 1 == count) {
                 enc.lea_rm_rbp(RAX, argumentOffset(firstVariadic));
                 enc.mov_mr_rbp(slot, RAX);
             } else if (vectorSlots[i]) {
@@ -7977,11 +7992,25 @@ public:
         const auto* resultLayout = result.recordName.empty() ? nullptr : &g_cRecordLayouts.at(result.recordName);
         const int resultSize = resultLayout ? resultLayout->totalSize : result.cppArrayExtent * 4;
         const bool microsoftReceiver = info.cppReceiver && !info.mingw;
+        // Two SysV eightbytes can travel in independent GP and SSE banks.
+        // Larger or unaligned aggregates travel entirely in memory.
+        const auto sysvClasses = [&](const StructInfo& layout) {
+            std::array<int, 2> classes{};
+            if (layout.totalSize > 16) return classes;
+            for (const auto& field : layout.fields) {
+                if (field.offset % field.cBytes) return std::array<int, 2>{};
+                auto& lane = classes.at(field.offset / 8);
+                lane = std::max(lane, fp(field.type) ? 1 : 2);
+            }
+            return classes;
+        };
+        const bool sysvRecordResult = info.sysv && resultLayout;
+        const auto resultClasses = sysvRecordResult ? sysvClasses(*resultLayout) : std::array<int, 2>{};
         const bool indirectResult = resultSize && !result.vectorCount &&
-            (microsoftReceiver || !cRecordInRegister(resultSize));
+            (sysvRecordResult ? resultClasses[0] == 0 : microsoftReceiver || !cRecordInRegister(resultSize));
         int32_t resultSlot = 0;
         int32_t memberPointerSlot = 0;
-        if (indirectResult || result.vectorCount) {
+        if (indirectResult || result.vectorCount || sysvRecordResult) {
             if (materialize && resultLayout) emitCRecordAllocation(resultSize, resultLayout->cAlignment);
             else emitCRecordTemp(RAX, resultSize, resultLayout ? resultLayout->cAlignment : 4, call.span);
             resultSlot = allocateFrameSlot();
@@ -7996,7 +8025,8 @@ public:
             const auto& record = param.recordName;
             const int bytes = record.empty() || param.byReference ? 0 : g_cRecordLayouts.at(record).totalSize;
             const auto* inner = dynamic_cast<CCallNode*>(call.args[i].get());
-            const bool directRecord = bytes && inner && inner->recordResult() == record;
+            const bool directRecord = bytes && !info.sysv && inner && inner->metadata() &&
+                !inner->metadata()->sysv && inner->recordResult() == record;
             const auto* constructor = dynamic_cast<StructInstantiateNode*>(call.args[i].get());
             auto* argument = call.args[i].get();
             const auto* literal = dynamic_cast<const LiteralNode*>(argument);
@@ -8024,9 +8054,9 @@ public:
                 enc.mov_mr_rbp(memberPointerSlot, RAX);
                 continue;
             }
-            if (bytes && cRecordInRegister(bytes) && (!directRecord || (inner->metadata()->cppReceiver && !inner->metadata()->mingw)))
+            if (!info.sysv && bytes && cRecordInRegister(bytes) && (!directRecord || (inner->metadata()->cppReceiver && !inner->metadata()->mingw)))
                 readCWord(RAX, RAX, 0, bytes);
-            if (bytes && !cRecordInRegister(bytes)) {
+            if (bytes && (info.sysv || !cRecordInRegister(bytes))) {
                 emitCRecordTemp(R11, bytes, g_cRecordLayouts.at(record).cAlignment, call.span);
                 copyCRecord(bytes);
             }
@@ -8133,28 +8163,71 @@ public:
         if (info.sysv) {
             constexpr Reg gp[] = {RDI, RSI, RDX, RCX, R8, R9};
             constexpr unsigned floatRegisters = 8;
-            unsigned integers = 0, floats = 0, spilled = 0;
-            for (const auto& slot : slots) {
-                if (slot.floating ? floats++ >= floatRegisters : integers++ >= std::size(gp)) ++spilled;
+            struct SysvArgument {
+                const StructInfo* layout = nullptr;
+                std::array<int, 2> classes{};
+                int stack = -1;
+            };
+            std::vector<SysvArgument> arguments;
+            unsigned integers = 0, floats = 0;
+            int spilled = 0;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const auto parameter = i - (indirectResult ? 1 : 0);
+                SysvArgument arg;
+                if (parameter < info.params.size() && !info.params[parameter].recordName.empty())
+                    arg.layout = &g_cRecordLayouts.at(info.params[parameter].recordName);
+                arg.classes = arg.layout ? sysvClasses(*arg.layout) :
+                    std::array<int, 2>{slots[i].floating ? 1 : 2, 0};
+                const auto gpCount = static_cast<unsigned>(std::count(arg.classes.begin(), arg.classes.end(), 2));
+                const auto sseCount = static_cast<unsigned>(std::count(arg.classes.begin(), arg.classes.end(), 1));
+                if (arg.classes[0] && integers + gpCount <= std::size(gp) && floats + sseCount <= floatRegisters) {
+                    integers += gpCount;
+                    floats += sseCount;
+                } else {
+                    const int alignment = arg.layout ? std::max(8, arg.layout->cAlignment) : 8;
+                    spilled = (spilled + alignment - 1) & -alignment;
+                    arg.stack = spilled;
+                    spilled += arg.layout ? (arg.layout->totalSize + 7) & ~7 : 8;
+                }
+                arguments.push_back(arg);
             }
-            sysvPreserved = static_cast<int32_t>((spilled * 8 + 15) & ~15u);
+            sysvPreserved = (spilled + 15) & ~15;
             frame = sysvPreserved + 16 + 16 * 10;
             enc.sub_ri32(RSP, frame);
             enc.mov_mr_rsp(sysvPreserved, RDI);
             enc.mov_mr_rsp(sysvPreserved + 8, RSI);
             for (unsigned i = 0; i < 10; ++i)
                 enc.movups_mr(RSP, sysvPreserved + 16 + i * 16, static_cast<Xmm>(i + 6), false);
-            integers = floats = spilled = 0;
-            for (const auto& slot : slots) {
-                if (slot.floating && floats < floatRegisters) {
-                    enc.movsd_rm_rbp(static_cast<Xmm>(floats++), slot.offset);
-                } else if (!slot.floating && integers < std::size(gp)) {
-                    enc.mov_rm_rbp(gp[integers++], slot.offset);
-                } else {
+            integers = floats = 0;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const auto& slot = slots[i];
+                const auto& arg = arguments[i];
+                if (arg.layout) {
+                    enc.mov_rm_rbp(RAX, slot.offset);
+                    for (int offset = 0; offset < arg.layout->totalSize; offset += 8) {
+                        const int width = std::min(8, arg.layout->totalSize - offset);
+                        if (arg.stack >= 0) {
+                            readCWord(R10, RAX, offset, width);
+                            enc.mov_mr_rsp(arg.stack + offset, R10);
+                        } else if (arg.classes[offset / 8] == 2) {
+                            readCWord(gp[integers++], RAX, offset, width);
+                        } else if (arg.classes[offset / 8] == 1) {
+                            const auto reg = static_cast<Xmm>(floats++);
+                            if (width == 4) enc.movss_rm(reg, RAX, offset);
+                            else enc.movsd_rm(reg, RAX, offset);
+                        }
+                    }
+                } else if (arg.stack >= 0) {
                     enc.mov_rm_rbp(R10, slot.offset);
-                    enc.mov_mr_rsp(static_cast<int32_t>(spilled++ * 8), R10);
+                    enc.mov_mr_rsp(arg.stack, R10);
+                } else if (slot.floating) {
+                    enc.movsd_rm_rbp(static_cast<Xmm>(floats++), slot.offset);
+                } else {
+                    enc.mov_rm_rbp(gp[integers++], slot.offset);
                 }
             }
+            // SysV variadic functions use AL for the number of used SSE registers.
+            if (info.variadic) enc.mov_ri64(RAX, floats);
         } else {
             constexpr Reg gp[] = {RCX, RDX, R8, R9};
             constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
@@ -8230,7 +8303,24 @@ public:
         }
         if (indirectResult && info.cppReceiver) enc.mov_rm_rbp(RAX, resultSlot);
         currentFrameOffset = saved;
-        if (result.vectorCount) {
+        if (sysvRecordResult) {
+            enc.mov_rm_rbp(R11, resultSlot);
+            if (!indirectResult) {
+                constexpr Reg resultGp[] = {RAX, RDX};
+                unsigned integers = 0, floats = 0;
+                for (int offset = 0; offset < resultSize; offset += 8) {
+                    const int width = std::min(8, resultSize - offset);
+                    if (resultClasses[offset / 8] == 2) {
+                        writeCWord(R11, offset, resultGp[integers++], width);
+                    } else if (resultClasses[offset / 8] == 1) {
+                        const auto reg = static_cast<Xmm>(floats++);
+                        if (width == 4) enc.movss_mr(R11, offset, reg);
+                        else enc.movsd_mr(R11, offset, reg);
+                    }
+                }
+            }
+            enc.mov_rr(RAX, R11);
+        } else if (result.vectorCount) {
             enc.mov_rm_rbp(RAX, resultSlot);
             for (unsigned lane = 0; lane < result.vectorCount; ++lane)
                 enc.movups_mr(RAX, static_cast<int32_t>(lane) * result.vectorBytes,

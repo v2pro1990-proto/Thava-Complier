@@ -28,6 +28,14 @@ struct CAttachType {
     }
 };
 
+inline bool cAttachSysvScalar(const CAttachType& type) {
+    if (type.cppObjectAlignment || type.cppArrayExtent || !type.recordName.empty() ||
+        type.byReference || !type.callback.empty()) return false;
+    return type.type == ThavaType::INT || type.type == ThavaType::BOOL ||
+           type.type == ThavaType::FLOAT || type.type == ThavaType::DOUBLE ||
+           type.type == ThavaType::STRING;
+}
+
 struct CAttachTemporary {
     int size;
     int alignment;
@@ -261,10 +269,12 @@ inline std::shared_ptr<const CAttachFunction> parseCAttachPointerSignature(
     const bool vectorcall = pointers && name.rfind("fnvec:", 0) == 0;
     const bool variadic = pointers && name.rfind("fnvar:", 0) == 0;
     const bool objectResult = explicitlyNamed && name.rfind("fnobj:", 0) == 0;
-    if (!vectorcall && !variadic && !objectResult && name.rfind("fnptr:", 0) != 0)
+    const bool sysv = explicitlyNamed && name.rfind("fnsys:", 0) == 0;
+    if (!vectorcall && !variadic && !objectResult && !sysv && name.rfind("fnptr:", 0) != 0)
         diag::fail("Invalid C function pointer signature.", span);
     auto signature = std::make_shared<CAttachFunction>();
     signature->vectorcall = vectorcall;
+    signature->sysv = sysv;
     signature->variadic = variadic;
     signature->cppCallbackObjectResult = objectResult;
     const auto parsePart = [&](const std::string& part, bool result) {
@@ -296,6 +306,9 @@ inline std::shared_ptr<const CAttachFunction> parseCAttachPointerSignature(
         end = name.find(',', start);
         signature->params.push_back(parsePart(name.substr(start, end - start), false));
     }
+    if (sysv && ((signature->result.type != ThavaType::VOID && !cAttachSysvScalar(signature->result)) ||
+                 !std::all_of(signature->params.begin(), signature->params.end(), cAttachSysvScalar)))
+        diag::fail("Invalid scalar sysv_abi function pointer signature.", span);
     if (variadic && signature->params.empty())
         diag::fail("A variadic C function pointer needs a fixed parameter.", span);
     if (!explicitlyNamed && signature->params.empty() && signature->result.type == ThavaType::VOID)
@@ -360,7 +373,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool privateGnuCatch = line == "thava-c-abi 35";
+    const bool sysvExtended = line == "thava-c-abi 36";
+    const bool privateGnuCatch = sysvExtended || line == "thava-c-abi 35";
     const bool sysvCalls = privateGnuCatch || line == "thava-c-abi 34";
     const bool cppObserve = sysvCalls || line == "thava-c-abi 33";
     const bool cppCapture = cppObserve || line == "thava-c-abi 32";
@@ -394,7 +408,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 35.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 36.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -462,6 +476,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
             if (!(record >> name >> encoding) || (record >> extra) || !cAttachIdentifier(name) ||
                 !declaredPointers.insert(name).second || g_cRecordLayouts.count(name))
                 error("invalid C function pointer type.");
+            if (!sysvExtended && encoding.rfind("fnsys:", 0) == 0)
+                error("sysv_abi function pointers require C ABI metadata version 36.");
             if (!cppLayoutExtensions && encoding.rfind("fnobj:", 0) == 0)
                 error("C++ object callbacks require C ABI metadata version 28.");
             const auto type = parseCAttachPointerSignature(encoding, input.span, declaredRecords,
@@ -825,17 +841,27 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                                       declaredPointers));
         }
         if (sysv) {
-            const auto scalar = [](const CAttachType& type) {
-                if (type.cppObjectAlignment || type.cppArrayExtent || !type.recordName.empty() ||
-                    type.byReference || type.pointee || !type.callback.empty()) return false;
-                return type.type == ThavaType::INT || type.type == ThavaType::BOOL ||
-                       type.type == ThavaType::FLOAT || type.type == ThavaType::DOUBLE ||
-                       type.type == ThavaType::STRING;
+            const auto supported = [&](const CAttachType& type) {
+                if (cAttachSysvScalar(type)) return true;
+                if (!sysvExtended) return false;
+                if (type.pointee && !type.pointerName.empty()) return true;
+                if (type.recordName.empty() || type.byReference) return false;
+                const auto& record = g_cRecordLayouts.at(type.recordName);
+                if (record.cUnion || record.cAlignment > 16 || record.fields.empty() ||
+                    (record.totalSize != 1 && record.totalSize != 2 && record.totalSize != 4 && record.totalSize % 8))
+                    return false;
+                return std::all_of(record.fields.begin(), record.fields.end(), [](const auto& field) {
+                    return !field.arrayCount && field.arrayShape.empty() && !field.bitWidth &&
+                           (field.cBytes == 1 || field.cBytes == 2 || field.cBytes == 4 || field.cBytes == 8) &&
+                           (field.type == ThavaType::INT ||
+                            field.type == ThavaType::BOOL || field.type == ThavaType::FLOAT ||
+                            field.type == ThavaType::DOUBLE);
+                });
             };
-            if ((signature.result.type != ThavaType::VOID && !scalar(signature.result)) ||
-                !std::all_of(signature.params.begin(), signature.params.end(), scalar) ||
-                signature.variadic || signature.cppReceiver || !signature.cppCaptureRtti.empty())
-                error("expected a fixed scalar sysv_abi signature.");
+            if ((signature.result.type != ThavaType::VOID && !supported(signature.result)) ||
+                !std::all_of(signature.params.begin(), signature.params.end(), supported) ||
+                (signature.variadic && (!sysvExtended || signature.params.empty())) || signature.cppReceiver || !signature.cppCaptureRtti.empty())
+                error("expected scalar, pointer or flat POD sysv_abi parameters and result.");
         }
         const auto key = cAttachImportKey(input.path, name);
         if (cppReceiver && (signature.params.empty() || !signature.params.front().isPointerHandle()))

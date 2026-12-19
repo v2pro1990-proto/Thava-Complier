@@ -443,6 +443,20 @@ int state() noexcept { return trace * 10 + std::uncaught_exceptions(); }
         "-static-libstdc++", "-static-libgcc", "fixture.cpp", "-o", "fixture.dll")
     run(work, converter, "win-x64", "fixture.hpp", "./fixture.dll", "hidden.thdmeta",
         "--mingw", "--cpp-private-eh", "hidden_origin", "mark", "run_action", "state")
+    run(work, "strip", "--strip-all", "-o", "stripped.dll", "fixture.dll")
+    names = ("hidden_origin", "mark", "run_action", "state")
+    run(work, converter, "win-x64", "fixture.hpp", "./stripped.dll", "stripped.thdmeta",
+        "--mingw", "--cpp-private-eh-symbols", "./fixture.dll", *names)
+    missing = run(work, converter, "win-x64", "fixture.hpp", "./stripped.dll", "missing.thdmeta",
+                  "--mingw", "--cpp-private-eh", *names, ok=False)
+    assert missing.returncode and "unstripped PE symbol table" in missing.stderr, missing
+    changed = (work / "fixture.cpp").read_text(encoding="utf-8").replace("throw 24", "throw 25")
+    (work / "other.cpp").write_text(changed, encoding="utf-8")
+    run(work, "g++", "-shared", "-std=c++17", "-O2", "-static-libstdc++", "-static-libgcc",
+        "other.cpp", "-o", "other.dll")
+    wrong = run(work, converter, "win-x64", "fixture.hpp", "./stripped.dll", "wrong.thdmeta",
+                "--mingw", "--cpp-private-eh-symbols", "./other.dll", *names, ok=False)
+    assert wrong.returncode and "does not match" in wrong.stderr, wrong
     metadata = (work / "hidden.thdmeta").read_text(encoding="utf-8")
     private = next(line for line in metadata.splitlines() if line.startswith("gnu-private-eh "))
     stale = private.split()
@@ -462,14 +476,14 @@ int state() noexcept { return trace * 10 + std::uncaught_exceptions(); }
 }
 cons.out(abi.run_action(catch_native), abi.state())
 """
-    for sidecar, expected in (("hidden", "-1 120"), ("stale", "24 120")):
+    for sidecar, expected in (("hidden", "-1 120"), ("stripped", "-1 120"), ("stale", "24 120")):
         (work / "main.thv").write_text(source.replace("METADATA", sidecar), encoding="utf-8")
         for opt in ("-O0", "-O3"):
             exe = f"{sidecar}-{opt[1:]}.exe"
             compile_thava(work, compiler, "main.thv", "--target", "win-x64", "--native", opt, "-o", exe)
             actual = output(work, str(work / exe))
             assert actual == expected, (sidecar, opt, actual)
-    print("F14 static GNU catch, native defer and stale DLL protection PASS -O0/-O3", flush=True)
+    print("F14 static GNU catch, stripped DLL and stale metadata PASS -O0/-O3", flush=True)
 
 
 def gnu_sysv(work, compiler, converter):
@@ -501,7 +515,113 @@ def gnu_sysv(work, compiler, converter):
         compile_thava(work, compiler, "sysv.thv", "--target", "win-x64", "--native", opt, "-o", exe)
         actual = output(work, str(work / exe))
         assert float(actual) == float(expected), (opt, actual, expected)
-    print("F17 GNU sysv_abi register banks and overflow PASS -O0/-O3", flush=True)
+    (work / "var.hpp").write_text(
+        "namespace probe { __declspec(dllexport) double __attribute__((sysv_abi)) "
+        "variadic(int count, ...) noexcept; }\n", encoding="utf-8")
+    (work / "var.cpp").write_text("""#include "var.hpp"
+namespace probe {
+double __attribute__((sysv_abi)) variadic(int count, ...) noexcept {
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, count);
+    double result = 0;
+    for (int i = 0; i < count; ++i) {
+        const double value = __builtin_va_arg(args, double);
+        const int factor = __builtin_va_arg(args, int);
+        result += value * factor;
+    }
+    __builtin_sysv_va_end(args);
+    return result;
+}
+}
+""", encoding="utf-8")
+    run(work, "g++", "-shared", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+        "var.cpp", "-o", "var.dll")
+    listed = output(work, converter, "--list-cpp", "--mingw", "var.hpp", "./var.dll")
+    symbol, = [line.split("\t", 1)[1] for line in listed.splitlines() if line.startswith("probe::variadic(")]
+    run(work, converter, "win-x64", "var.hpp", "./var.dll", "var.thdmeta", "--mingw", f"mix={symbol}")
+    assert (work / "var.thdmeta").read_text(encoding="utf-8").startswith("thava-c-abi 36\n")
+    variadic_values = ", ".join(f"{i}.5, {i}" for i in range(1, 11))
+    (work / "var.thv").write_text(
+        f'@cattach "var.thdmeta" as "abi"\ncons.out(abi.mix(10, {variadic_values}))\n', encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"var-{opt[1:]}.exe"
+        compile_thava(work, compiler, "var.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        assert float(output(work, str(work / exe))) == 412.5
+    cb_signature = ", ".join(kind for kind, _ in pairs)
+    cb_decl = "__declspec(dllexport) double __attribute__((sysv_abi)) invoke(ProbeCallback callback) noexcept"
+    (work / "callback.hpp").write_text(
+        f"using ProbeCallback = double (__attribute__((sysv_abi)) *)({cb_signature}) noexcept;\n"
+        f"namespace probe {{ {cb_decl}; }}\n", encoding="utf-8")
+    numeric_args = ", ".join(map(str, values))
+    (work / "callback.cpp").write_text(
+        f'#include "callback.hpp"\nnamespace probe {{ {cb_decl} {{ return callback({numeric_args}); }} }}\n',
+        encoding="utf-8")
+    run(work, "g++", "-shared", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+        "callback.cpp", "-o", "callback.dll")
+    listed = output(work, converter, "--list-cpp", "--mingw", "callback.hpp", "./callback.dll")
+    symbol, = [line.split("\t", 1)[1] for line in listed.splitlines() if line.startswith("probe::invoke(")]
+    run(work, converter, "win-x64", "callback.hpp", "./callback.dll", "callback.thdmeta", "--mingw",
+        "--function-type", "ProbeCallback", f"invoke={symbol}")
+    assert (work / "callback.thdmeta").read_text(encoding="utf-8").startswith("thava-c-abi 36\n")
+    thava_args = ", ".join(f"<{'dbl' if kind == 'double' else 'int'}> {name}" for kind, name in pairs)
+    (work / "callback.thv").write_text(
+        '@cattach "callback.thdmeta" as "abi"\n'
+        f'<dbl> func cb({thava_args}) {{\n    return {body}\n}}\n'
+        '<ProbeCallback> wrapped = ProbeCallback(cb)\n'
+        'cons.out(abi.invoke(wrapped))\n'
+        f'cons.out(wrapped.call({numeric_args}))\n', encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"callback-{opt[1:]}.exe"
+        compile_thava(work, compiler, "callback.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe)).splitlines()
+        assert list(map(float, actual)) == [float(expected), float(expected)], (opt, actual)
+    header = """struct Mixed { double x; long long y; };
+struct Big { long long x, y, z; };
+namespace probe {
+#define ABI __declspec(dllexport) __attribute__((sysv_abi))
+ABI Mixed mixed(Mixed value, int tag) noexcept;
+ABI double spill(int a, int b, int c, int d, int e, int f, Mixed value, double tail) noexcept;
+ABI Big big(Big value, int delta) noexcept;
+#undef ABI
+}
+"""
+    (work / "record.hpp").write_text(header, encoding="utf-8")
+    (work / "record.cpp").write_text("""#include "record.hpp"
+namespace probe {
+Mixed __attribute__((sysv_abi)) mixed(Mixed value, int tag) noexcept {
+    return {value.x + tag, value.y - tag};
+}
+double __attribute__((sysv_abi)) spill(int a, int b, int c, int d, int e, int f,
+                                        Mixed value, double tail) noexcept {
+    return a + b + c + d + e + f + value.x + 2 * value.y + tail;
+}
+Big __attribute__((sysv_abi)) big(Big value, int delta) noexcept {
+    return {value.x + delta, value.y - delta, 2 * value.z};
+}
+}
+""", encoding="utf-8")
+    run(work, "g++", "-shared", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+        "record.cpp", "-o", "record.dll")
+    listed = output(work, converter, "--list-cpp", "--mingw", "record.hpp", "./record.dll")
+    selectors = [name.split("::")[-1].split("(")[0] + "=" + symbol
+                 for name, symbol in (line.split("\t", 1) for line in listed.splitlines())
+                 if name.startswith("probe::")]
+    assert len(selectors) == 3, listed
+    run(work, converter, "win-x64", "record.hpp", "./record.dll", "record.thdmeta", "--mingw", *selectors)
+    assert (work / "record.thdmeta").read_text(encoding="utf-8").startswith("thava-c-abi 36\n")
+    (work / "record.thv").write_text("""@cattach "record.thdmeta" as "abi"
+<Mixed> small = abi.mixed(abi.mixed(Mixed(8.5, 10), 2), 5)
+cons.out(small.x, small.y)
+cons.out(abi.spill(1, 2, 3, 4, 5, 6, small, 0.25))
+<Big> large = abi.big(Big(41, 52, 63), 3)
+cons.out(large.x, large.y, large.z)
+""", encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"record-{opt[1:]}.exe"
+        compile_thava(work, compiler, "record.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
+        assert actual == "15.5 3\n42.75\n44 49 126", (opt, actual)
+    print("F17 GNU sysv_abi direct, variadic, callback and flat record PASS -O0/-O3", flush=True)
 
 
 def gnu_virtuals(work, compiler, converter):

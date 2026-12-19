@@ -118,6 +118,36 @@ class CAttachPE {
         return false;
     }
 
+    bool sameMappedSections(const CAttachPE& other) const {
+        struct Section { std::uint32_t address, extent, raw, length, flags; };
+        const auto mapped = [](const CAttachPE& pe) {
+            std::vector<Section> result;
+            for (unsigned i = 0; i < pe.count; ++i) {
+                const auto h = pe.sections + i * 40;
+                const auto flags = pe.read(h + 36, 4);
+                const auto extent = pe.read(h + 8, 4);
+                if (!(flags & 0xe0000000) || (flags & 0x02000000) || !extent) continue;
+                result.push_back({pe.read(h + 12, 4), extent, pe.read(h + 20, 4),
+                                  std::min(extent, pe.read(h + 16, 4)), flags});
+            }
+            return result;
+        };
+        const auto left = mapped(*this);
+        const auto right = mapped(other);
+        if (left.size() != right.size()) return false;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            const auto& a = left[i];
+            const auto& b = right[i];
+            if (a.address != b.address || a.extent != b.extent || a.length != b.length || a.flags != b.flags)
+                return false;
+            check(a.raw, a.length);
+            other.check(b.raw, b.length);
+            if (!std::equal(bytes.begin() + a.raw, bytes.begin() + a.raw + a.length,
+                            other.bytes.begin() + b.raw)) return false;
+        }
+        return true;
+    }
+
     void readPrivateCatch(std::size_t pe, CAttachPEExports& exports) const {
         const auto symbols = std::size_t(read(pe + 12, 4));
         const auto entries = std::size_t(read(pe + 16, 4));
@@ -156,7 +186,8 @@ class CAttachPE {
 
 public:
     CAttachPEExports readExports(const std::filesystem::path& dll, bool arm64, bool inspectVirtualTables = false,
-                                 bool inspectTls = false, bool inspectPrivateCatch = false) {
+                                 bool inspectTls = false, bool inspectPrivateCatch = false,
+                                 const std::filesystem::path& privateSymbols = {}) {
         std::ifstream stream(dll, std::ios::binary);
         if (!stream) throw std::runtime_error("cannot open DLL");
         bytes.assign(std::istreambuf_iterator<char>(stream), {});
@@ -193,7 +224,17 @@ public:
         if (inspectPrivateCatch) {
             exports.timestamp = read(pe + 8, 4);
             exports.imageSize = read(opt + 56, 4);
-            readPrivateCatch(pe, exports);
+            if (privateSymbols.empty()) {
+                readPrivateCatch(pe, exports);
+            } else {
+                CAttachPE companion;
+                const auto named = companion.readExports(privateSymbols, arm64, false, false, true);
+                // Stripping can rewrite the PE timestamp and remove debug sections.
+                if (!sameMappedSections(companion))
+                    throw std::runtime_error("private symbol DLL does not match the stripped DLL image");
+                exports.catchBegin = named.catchBegin;
+                exports.catchEnd = named.catchEnd;
+            }
         }
         constexpr std::uint32_t readable = 0x40000000;
         constexpr std::uint32_t writable = 0x80000000;

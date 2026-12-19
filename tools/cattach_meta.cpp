@@ -323,10 +323,14 @@ std::string functionPointerSignature(CXType type, std::map<std::string, std::str
     if (variadic && !explicitlyNamed) return "";
     const auto convention = clang_getFunctionTypeCallingConv(type);
     const bool vectorcall = explicitlyNamed && convention == CXCallingConv_X86VectorCall;
-    if (convention != CXCallingConv_C && convention != CXCallingConv_Win64 && !vectorcall) return "";
+    const bool sysv = explicitlyNamed && convention == CXCallingConv_X86_64SysV;
+    if (convention != CXCallingConv_C && convention != CXCallingConv_Win64 && !vectorcall && !sysv) return "";
+    if (sysv && (variadic ||
+        clang_getExceptionSpecificationType(type) != CXCursor_ExceptionSpecificationKind_BasicNoexcept)) return "";
     const int count = clang_getNumArgTypes(type);
     if (count < (variadic ? 1 : 0) || count > cAttachMaxCallArgs || (vectorcall && variadic)) return "";
     const auto classify = [&](CXType value, bool result) {
+        if (sysv) return abiType(value, result);
         if (explicitlyNamed) {
             if (auto named = namedPointerType(value, layouts, pointerTypes); !named.empty()) return named;
         }
@@ -338,7 +342,7 @@ std::string functionPointerSignature(CXType type, std::map<std::string, std::str
     const auto resultType = clang_getResultType(type);
     auto result = classify(resultType, true);
     bool objectResult = false;
-    if (result.empty() && explicitlyNamed && !callback && !vectorcall && !variadic &&
+    if (result.empty() && explicitlyNamed && !callback && !vectorcall && !sysv && !variadic &&
         count < cAttachMaxCallArgs && hasIndirectSpecialMember(resultType)) {
         const auto alignment = clang_Type_getAlignOf(resultType);
         if (alignment <= 0 || alignment > (1 << 20) || (alignment & (alignment - 1))) return "";
@@ -347,7 +351,7 @@ std::string functionPointerSignature(CXType type, std::map<std::string, std::str
     }
     if (result.empty() || (!callback && !explicitlyNamed && count == 0 && result == "void")) return "";
     std::string encoding = (objectResult ? "fnobj:" : callback ? "cb:" : vectorcall ? "fnvec:" :
-                            variadic ? "fnvar:" : "fnptr:") + result;
+                            sysv ? "fnsys:" : variadic ? "fnvar:" : "fnptr:") + result;
     for (int i = 0; i < count; ++i) {
         const auto param = classify(clang_getArgType(type, i), false);
         if (param.empty() || param == "void") return "";
@@ -484,6 +488,8 @@ struct ParseResult {
     bool msvcExtras = false;
     bool gnuExtras = false;
     bool sysvCalls = false;
+    bool sysvExtensions = false;
+    std::map<std::pair<std::string, int>, std::set<int>> msvcVbptrLayouts;
     bool defaultSimd = false;
     bool extendedLayouts = false;
     std::set<std::string> cppGuards;
@@ -767,10 +773,10 @@ CXChildVisitResult visitCppSymbol(CXCursor cursor, CXCursorKind kind, ParseResul
         const auto thisAdjustment = output.cppThis.find(name);
         const auto memberPointer = output.cppMembers.find(name);
         const bool explicitValues = output.cppValues.count(name);
-        if (sysv && (member || variadic || explicitValues || selected.virtualSlot != -1 ||
+        if (sysv && (member || (variadic && count == 0) || explicitValues || selected.virtualSlot != -1 ||
                      output.cppCaptures.count(name) ||
                      clang_getCursorExceptionSpecificationType(cursor) != CXCursor_ExceptionSpecificationKind_BasicNoexcept))
-            return reject("sysv_abi requires a fixed noexcept free or static function");
+            return reject("sysv_abi requires a noexcept free or static function");
         const bool virtualDestructor = destructor && selected.virtualSlot != -1;
         const bool deletingDestructor = output.cppDeletingDestructors.count(name);
         if (deletingDestructor && (!virtualDestructor || selected.virtualSlot < 0))
@@ -844,7 +850,11 @@ CXChildVisitResult visitCppSymbol(CXCursor cursor, CXCursorKind kind, ParseResul
         const auto resultType = clang_getCursorResultType(cursor);
         bool objectStorage = false;
         const auto encode = [&](CXType value, bool result) {
-            if (sysv) return abiType(value, result);
+            if (sysv) {
+                if (auto named = namedPointerType(value, layouts, &output.pointerTypes); !named.empty()) return named;
+                if (auto scalar = abiType(value, result); !scalar.empty()) return scalar;
+                return abiRecord(value, layouts, false, &output.pointerTypes, &output.cppRecordAliases);
+            }
             if (vectorcall)
                 if (auto simd = vectorcallType(value, result, layouts); !simd.empty()) return simd;
             if (!vectorcall && !member && !variadic) {
@@ -978,7 +988,11 @@ CXChildVisitResult visitCppSymbol(CXCursor cursor, CXCursorKind kind, ParseResul
             memberPointer != output.cppMembers.end());
         output.cppObjects |= completeConstructor || baseConstructorFlag || virtualDestructor || objectStorage ||
             thisAdjustment != output.cppThis.end() || memberPointer != output.cppMembers.end();
-        if (sysv) output.sysvCalls = true;
+        if (sysv) {
+            output.sysvCalls = true;
+            output.sysvExtensions |= variadic || record.find(" record:") != std::string::npos ||
+                                     record.find(" fnref:") != std::string::npos;
+        }
         if (!selected.record.empty() && selected.record != record) return reject("conflicting C++ declarations");
         selected.record = std::move(record);
         selected.layouts = std::move(layouts);
@@ -993,6 +1007,59 @@ CXChildVisitResult visitCppFunction(CXCursor cursor, CXCursorKind kind, ParseRes
         (!output.listBaseStructors && output.cppBaseStructors.empty()) ||
         (kind != CXCursor_Constructor && kind != CXCursor_Destructor)) return status;
     return visitCppSymbol(cursor, kind, output, cppFunctionSymbol(cursor, kind, true, true), true);
+}
+
+// Prefer an offset reported by the compiler that produced the DLL. A
+// directly owned vbptr wins over an embedded one in a nonvirtual base.
+void readMsvcVbptrLayouts(const std::filesystem::path& path, ParseResult& result) {
+    std::ifstream stream(path);
+    if (!stream) throw std::runtime_error("cannot open MSVC class layout report");
+    std::string line, name;
+    int size = 0, depth = INT_MAX;
+    std::set<int> offsets;
+    const auto finish = [&] {
+        if (!name.empty() && !offsets.empty()) {
+            auto& known = result.msvcVbptrLayouts[{name, size}];
+            known.insert(offsets.begin(), offsets.end());
+        }
+        name.clear();
+        offsets.clear();
+        depth = INT_MAX;
+    };
+    while (std::getline(stream, line)) {
+        if (line.rfind("class ", 0) == 0 || line.rfind("struct ", 0) == 0) {
+            finish();
+            const auto start = line.find(' ') + 1;
+            const auto marker = line.find("\tsize(", start);
+            const auto end = line.find(')', marker);
+            if (marker == std::string::npos || end == std::string::npos) continue;
+            std::int32_t bytes;
+            if (!cAttachParseInt(std::string_view(line).substr(marker + 6, end - marker - 6), bytes) || bytes < 8)
+                continue;
+            name = line.substr(start, marker - start);
+            size = bytes;
+            continue;
+        }
+        if (name.empty()) continue;
+        if (line.empty() || line.find("(virtual base ") != std::string::npos) {
+            finish();
+            continue;
+        }
+        const auto vbptr = line.find("{vbptr}");
+        const auto column = line.find('\t');
+        if (vbptr == std::string::npos || column == std::string::npos || column >= vbptr) continue;
+        const auto first = line.find_first_not_of(" ");
+        std::int32_t offset;
+        if (first >= column || !cAttachParseInt(std::string_view(line).substr(first, column - first), offset) ||
+            offset < 0 || offset > size - 8) continue;
+        const auto nested = static_cast<int>(std::count(line.begin() + column, line.begin() + vbptr, '|'));
+        if (nested < depth) offsets.clear();
+        if (nested <= depth) offsets.insert(offset);
+        depth = std::min(depth, nested);
+    }
+    finish();
+    if (stream.bad() || result.msvcVbptrLayouts.empty())
+        throw std::runtime_error("no vbptr layouts found in MSVC class layout report");
 }
 
 // For a class with no vfptr and only plain, nonempty nonvirtual bases,
@@ -1087,6 +1154,15 @@ CXChildVisitResult visitDataMemberAlias(CXCursor cursor, ParseResult& output) {
         } else if (!output.mingw && width == 4 && entry.vbptr < 0) {
             mode = "ms-offset";
         } else if (!output.mingw && width == 8) {
+            if (entry.vbptr < 0 && !output.msvcVbptrLayouts.empty()) {
+                const auto ownerName = qualifiedName(definition, text(clang_getCursorSpelling(definition)));
+                const auto size = clang_Type_getSizeOf(clang_getCursorType(definition));
+                if (size <= INT_MAX) {
+                    const auto known = output.msvcVbptrLayouts.find({ownerName, static_cast<int>(size)});
+                    if (known != output.msvcVbptrLayouts.end() && known->second.size() == 1)
+                        entry.vbptr = *known->second.begin();
+                }
+            }
             if (entry.vbptr < 0) entry.vbptr = inferSimpleMicrosoftVbptr(definition);
             if (entry.vbptr < 0 || entry.vbptr % 8 != 0 ||
                 entry.vbptr + 8 > clang_Type_getSizeOf(clang_getCursorType(definition)))
@@ -1591,7 +1667,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-array] [--cpp-capture CALL=RTTI_EXPORT] [--cpp-observe THROW=RTTI_EXPORT,WHAT] [--cpp-temporary CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-temporary-move CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-data ALIAS=TYPEDEF[@VBPTR]]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-array] [--cpp-capture CALL=RTTI_EXPORT] [--cpp-observe THROW=RTTI_EXPORT,WHAT] [--cpp-temporary CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-temporary-move CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-data ALIAS=TYPEDEF[@VBPTR]] [--msvc-layout FILE]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -1614,9 +1690,24 @@ void generate(int argc, char** argv) {
     std::map<std::string, unsigned long> colors;
     bool allExports = false;
     bool privateCatch = false;
+    std::filesystem::path privateSymbols;
     result.mingw = mingw;
     int i = mingw ? 6 : 5;
     for (; i < argc && std::string(argv[i]) != "--"; ++i) {
+        if (std::string_view(argv[i]) == "--msvc-layout") {
+            if (mingw || target != "win-x64" || !result.msvcVbptrLayouts.empty() || i + 1 >= argc ||
+                std::string_view(argv[i + 1]).rfind("--", 0) == 0)
+                throw std::runtime_error("--msvc-layout requires one MSVC x64 class layout report");
+            readMsvcVbptrLayouts(argv[++i], result);
+            continue;
+        }
+        if (std::string_view(argv[i]) == "--cpp-private-eh-symbols") {
+            if (!mingw || !verifyDll || !privateSymbols.empty() || i + 1 >= argc ||
+                std::string_view(argv[i + 1]).rfind("--", 0) == 0)
+                throw std::runtime_error("--cpp-private-eh-symbols requires --mingw and an unstripped DLL path");
+            privateSymbols = argv[++i];
+            continue;
+        }
         if (std::string_view(argv[i]) == "--cpp-private-eh") {
             if (!mingw || !verifyDll || privateCatch)
                 throw std::runtime_error("--cpp-private-eh requires --mingw and a local unstripped DLL");
@@ -1871,6 +1962,7 @@ void generate(int argc, char** argv) {
             }
         }
     }
+    privateCatch = privateCatch || !privateSymbols.empty();
     const auto requireCpp = [&](const std::string& alias) {
         const auto found = result.functions.find(alias);
         if (found == result.functions.end() || !found->second.cpp)
@@ -1893,7 +1985,7 @@ void generate(int argc, char** argv) {
         try {
             const bool inspectVirtualTables = std::any_of(result.functions.begin(), result.functions.end(),
                 [](const auto& entry) { return entry.second.virtualSlot != -1; });
-            exports = CAttachPE{}.readExports(dllPath, target == "win-arm64", inspectVirtualTables, hasTlsVariables, privateCatch);
+            exports = CAttachPE{}.readExports(dllPath, target == "win-arm64", inspectVirtualTables, hasTlsVariables, privateCatch, privateSymbols);
             if (inspectVirtualTables) result.cppPE = &exports;
         } catch (const std::runtime_error& error) {
             throw std::runtime_error(dllPath.string() + ": " + error.what());
@@ -2144,7 +2236,10 @@ void generate(int argc, char** argv) {
             std::to_string(exports.timestamp) + " " + std::to_string(exports.imageSize) + " " +
             std::to_string(exports.catchBegin) + " " + std::to_string(exports.catchEnd) + "\n";
     }
-    const int version = privateCatch ? 35 : result.sysvCalls ? 34 : !observations.empty() ? 33 : !result.cppCaptures.empty() ? 32 : !temporaries.empty() ? 31 : result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool sysvPointers = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& item) {
+        return item.second.rfind("fntype ", 0) == 0 && item.second.find(" fnsys:") != std::string::npos;
+    });
+    const int version = (result.sysvExtensions || sysvPointers) ? 36 : privateCatch ? 35 : result.sysvCalls ? 34 : !observations.empty() ? 33 : !result.cppCaptures.empty() ? 32 : !temporaries.empty() ? 31 : result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n' << catchRecord;
     std::set<std::string> written;

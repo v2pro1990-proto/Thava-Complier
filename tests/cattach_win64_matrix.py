@@ -251,14 +251,17 @@ def verify_msvc24(compiler, converter, work):
     reference = work / "msvc24_fixture-reference.exe"
     metadata = source.with_suffix(".thdmeta")
     msvc = [flag for flag in MSVC if flag != "/std:c17"] + ["/std:c++17", "/EHsc"]
-    run([*msvc, "/LD", source, f"/Fe:{dll.name}"], work)
+    build = run([*msvc, "/LD", *(["/d1reportAllClassLayout"] if converter else []),
+                 source, f"/Fe:{dll.name}"], work)
     run([*msvc, "/DTHAVA_MSVC24_REFERENCE", source, dll.with_suffix(".lib"), f"/Fe:{reference.name}"], work)
     if converter:
         generated = work / metadata.name
         base = [converter, "win-x64", source.with_suffix(".hpp"), dll, generated]
         flags = ["--", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]
         options = msvc24_converter_args(metadata)
-        run([*base, *options, *flags], work)
+        layout = work / "msvc-layout.txt"
+        layout.write_text(build.stdout, encoding="utf-8")
+        run([*base, *options, "--msvc-layout", layout, *flags], work)
         if generated.read_text(encoding="utf-8") != metadata.read_text(encoding="utf-8"):
             raise RuntimeError("MSVC v24 metadata differs from the checked-in sidecar.")
         metadata = generated
