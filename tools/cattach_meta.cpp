@@ -148,7 +148,9 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts, 
     if (!vectorName(type).empty()) return "";
     type = clang_getCanonicalType(type);
     if (type.kind != CXType_Record || (!scalarClass && !clang_isPODType(type))) return "";
-    const auto record = clang_getTypeDeclaration(type);
+    // libclang can return a forward declaration for a complete canonical type.
+    const auto record = clang_getCursorDefinition(clang_getTypeDeclaration(type));
+    if (clang_Cursor_isNull(record)) return "";
     auto name = text(clang_getCursorSpelling(record));
     if (recordAliases && !recordAliases->empty()) {
         const auto alias = recordAliases->find(qualifiedName(record, name));

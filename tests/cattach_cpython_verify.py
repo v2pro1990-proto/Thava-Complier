@@ -10,6 +10,7 @@ from cattach_cpp26_verify import compile_thava, run
 
 
 HEADER = """#include <Python.h>
+struct MethodTable;
 struct MethodTable {
     PyMethodDef add;
     PyMethodDef twice;
