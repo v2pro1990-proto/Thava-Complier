@@ -1139,9 +1139,10 @@ cons.out(transform.call(21))
 ```
 
 A selected variadic C typedef can be called through `.call(...)`, with the
-usual C promotions for arguments after the fixed parameters. Provide an
-external C function or an address for a variadic callback. Thava-defined
-callbacks have fixed parameter lists.
+usual C promotions for arguments after the fixed parameters. A Thava callback
+declares its fixed parameters and a final `<int64>`. For the standard Win64
+convention this is a borrowed pointer to the first unnamed argument slot.
+For GNU `sysv_abi` this is a borrowed SysV `va_list` address.
 
 #### Direct MSVC C++ imports on Windows x64
 
@@ -1389,13 +1390,16 @@ in place. Version 21 adds these GNU C++ ABI modes:
   destroys the returned object. Match the DLL's standard-library configuration.
   For legacy libstdc++ `std::string`, pass `-- -D_GLIBCXX_USE_CXX11_ABI=0`
   to the converter, along with any header search flags.
-- GNU `sysv_abi` supports `noexcept` free and static C++ functions with
-  scalar or pointer signatures and flat POD structs by value. Numeric
-  variadic arguments use the SysV register-save convention. Fixed scalar
-  callbacks use a named function-pointer typedef selected with
-  `--function-type TYPEDEF`. Pass `--mingw` and select the decorated export
-  as usual. Nested aggregates, unions, and aggregate or variadic callbacks
-  are outside this support.
+- GNU `sysv_abi` supports `noexcept` free and static C++ functions on
+  Windows x64. Version 38 metadata covers POD structs with nested records
+  and fixed arrays, unions by value, and aggregate or variadic callbacks.
+  Select callback typedefs with `--function-type TYPEDEF` and pass
+  `--mingw`. A Thava variadic callback declares its fixed parameters and
+  a trailing `<int64>` containing a borrowed SysV `va_list` address. It can
+  pass the address to a compatible native function that reads the list.
+  The address is valid for the duration of that callback. Calling a variadic
+  function or pointer from Thava supports the existing scalar arguments
+  and C promotions for the unnamed arguments.
 
 To catch C++ exceptions, export a fixed-signature `extern "C" int ... noexcept`
 wrapper from the DLL and select it with `--cpp-guard NAME`. The header

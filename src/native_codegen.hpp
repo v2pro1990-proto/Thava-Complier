@@ -7161,7 +7161,7 @@ public:
         if (usesAvx) emitRequireCAttachAvx();
         const bool objectResult = namedSignature && namedSignature->cppCallbackObjectResult;
         const bool sysv = namedSignature && namedSignature->sysv;
-        std::string abiKey = sysv ? "sysv:" : vectorcall ? "vector:" :
+        std::string abiKey = sysv ? (variadic ? "sysv-variadic:" : "sysv:") : vectorcall ? "vector:" :
                              variadic ? "variadic:" : objectResult ? "cpp-object:" : "";
         for (const auto& type : signature) {
             abiKey += std::to_string(static_cast<int>(type.type)) + ":" + std::to_string(type.bits) +
@@ -7180,6 +7180,97 @@ public:
         cAttachThunks.push_back({thunk, fn->second.labelId, signature, namedSignature});
         enc.lea_rip_label(RAX, thunk);
         return ThavaType::FUNC;
+    }
+
+    enum class SysvClass { Padding, Sse, Integer };
+    using SysvClasses = std::array<SysvClass, 2>;
+    static constexpr x86::Reg sysvGp[] = {x86::RDI, x86::RSI, x86::RDX, x86::RCX, x86::R8, x86::R9};
+    static constexpr unsigned sysvSseCount = 8;
+
+    static const StructInfo* sysvLayout(const CAttachType& type) {
+        return type.recordName.empty() || type.byReference ? nullptr : &g_cRecordLayouts.at(type.recordName);
+    }
+
+    static SysvClasses classifySysvRecord(const StructInfo& layout) {
+        SysvClasses classes{};
+        if (layout.totalSize > 16) return {};
+        const auto classify = [&](const auto& visit, const StructInfo& record, int base) -> bool {
+            for (const auto& field : record.fields) {
+                const auto nested = field.type == ThavaType::CUSTOM && !field.cRecordPointer ?
+                    g_cRecordLayouts.find(field.customType) : g_cRecordLayouts.end();
+                const int start = base + field.offset;
+                if (field.bitWidth) {
+                    const int last = start + (field.bitOffset + field.bitWidth - 1) / 8;
+                    for (int lane = start / 8; lane <= last / 8; ++lane) classes[lane] = SysvClass::Integer;
+                    continue;
+                }
+                const int alignment = nested == g_cRecordLayouts.end() ? field.cBytes : nested->second.cAlignment;
+                if (start % alignment) return false;
+                for (int i = 0; i < std::max(1, field.arrayCount); ++i) {
+                    const int offset = start + i * field.cBytes;
+                    if (nested != g_cRecordLayouts.end()) {
+                        if (!visit(visit, nested->second, offset)) return false;
+                    } else {
+                        const auto kind = field.type == ThavaType::FLOAT || field.type == ThavaType::DOUBLE ?
+                            SysvClass::Sse : SysvClass::Integer;
+                        const int last = offset + field.cBytes - 1;
+                        for (int lane = offset / 8; lane <= last / 8; ++lane)
+                            classes[lane] = std::max(classes[lane], kind);
+                    }
+                }
+            }
+            return true;
+        };
+        return classify(classify, layout, 0) ? classes : SysvClasses{};
+    }
+
+    static bool sysvMemory(const SysvClasses& classes) {
+        return classes[0] == SysvClass::Padding && classes[1] == SysvClass::Padding;
+    }
+
+    struct SysvArgument {
+        const StructInfo* layout;
+        SysvClasses classes;
+        unsigned gp, sse;
+        int stack;
+    };
+
+    struct SysvArguments {
+        std::vector<SysvArgument> values;
+        unsigned gp = 0, sse = 0;
+        int stack = 0;
+
+        void add(const StructInfo* layout, bool floating) {
+            const auto classes = layout ? classifySysvRecord(*layout) :
+                SysvClasses{floating ? SysvClass::Sse : SysvClass::Integer, SysvClass::Padding};
+            const auto gpCount = static_cast<unsigned>(std::count(classes.begin(), classes.end(), SysvClass::Integer));
+            const auto sseCount = static_cast<unsigned>(std::count(classes.begin(), classes.end(), SysvClass::Sse));
+            SysvArgument arg{layout, classes, gp, sse, -1};
+            if (!sysvMemory(classes) && gp + gpCount <= std::size(sysvGp) && sse + sseCount <= sysvSseCount) {
+                gp += gpCount;
+                sse += sseCount;
+            } else {
+                const int align = layout ? std::max(8, layout->cAlignment) : 8;
+                arg.stack = (stack + align - 1) & -align;
+                stack = arg.stack + (layout ? (layout->totalSize + 7) & ~7 : 8);
+            }
+            values.push_back(arg);
+        }
+    };
+
+    // A Thava record can end midway through the last register-sized lane.
+    void loadSysvLane(x86::Reg dest, x86::Reg base, int offset, int size) {
+        if (size == 1 || size == 2 || size == 4 || size == 8) {
+            readCWord(dest, base, offset, size);
+            return;
+        }
+        int remaining = size;
+        readCWord(dest, base, offset + --remaining, 1);
+        while (remaining > 0) {
+            readCWord(x86::R10, base, offset + --remaining, 1);
+            enc.shl_ri(dest, 8);
+            enc.or_rr(dest, x86::R10);
+        }
     }
 
     void emitCAttachThunk(const CAttachThunk& thunk) {
@@ -7201,8 +7292,19 @@ public:
         enc.mov_rr(RBP, RSP);
         for (auto reg : win64Nonvolatile) unwindPush(prologue, reg);
         const auto& result = signature.front();
-        const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
-        const bool indirectResult = resultSize && !result.vectorCount && !cRecordInRegister(resultSize);
+        const auto* resultLayout = sysvLayout(result);
+        const int resultSize = resultLayout ? resultLayout->totalSize : 0;
+        const auto resultClasses = sysv && resultLayout ? classifySysvRecord(*resultLayout) : SysvClasses{};
+        const bool indirectResult = resultSize && !result.vectorCount &&
+                                    (sysv ? sysvMemory(resultClasses) : !cRecordInRegister(resultSize));
+        SysvArguments sysvArgs;
+        if (sysv) {
+            if (indirectResult) sysvArgs.add(nullptr, false);
+            for (size_t i = 0; i < count - variadic; ++i) {
+                const auto& param = signature[i + 1];
+                sysvArgs.add(sysvLayout(param), fp(param.type));
+            }
+        }
         const int outgoingBytes = static_cast<int>(std::max<size_t>(4, count) * 8);
         int stagedBytes = static_cast<int>((count + 1) * 8);
         constexpr int savedBytes = win64SavedBytes;
@@ -7215,13 +7317,32 @@ public:
             stagedBytes += param.vectorCount * param.vectorBytes;
             vectorSlots[i] = -savedBytes - stagedBytes;
         }
+        std::vector<int32_t> recordSlots(count);
+        for (size_t i = 0; sysv && i < count - variadic; ++i) {
+            const auto& arg = sysvArgs.values[i + indirectResult];
+            if (arg.layout && arg.stack < 0) {
+                stagedBytes += (arg.layout->totalSize + 7) & ~7;
+                recordSlots[i] = -savedBytes - stagedBytes;
+            }
+        }
+        int vaSave = 0, vaList = 0;
+        constexpr int gpSaveBytes = 8 * std::size(sysvGp);
+        if (sysv && variadic) {
+            // SysV va_list stores the offsets and addresses for both register banks and the stack.
+            const int registerSaveBytes = gpSaveBytes + 16 * sysvSseCount;
+            stagedBytes = ((savedBytes + stagedBytes + 15) & ~15) - savedBytes;
+            stagedBytes += registerSaveBytes;
+            vaSave = -savedBytes - stagedBytes;
+            stagedBytes += 24;
+            vaList = -savedBytes - stagedBytes;
+        }
         const int frame = ((outgoingBytes + stagedBytes + 15) & ~15) + 8;
         enc.sub_ri32(RSP, frame);
         prologue.allocation = frame;
         prologue.allocationEnd = static_cast<uint8_t>(enc.code.size() - prologue.begin);
         constexpr int resultSlot = -savedBytes - 8;
         const auto paramSlot = [first = resultSlot - 8](size_t index) { return first - static_cast<int32_t>(index * 8); };
-        if (indirectResult || objectResult) enc.mov_mr_rbp(resultSlot, RCX);
+        if (indirectResult || objectResult) enc.mov_mr_rbp(resultSlot, sysv ? RDI : RCX);
 
         constexpr Reg gp[] = {RCX, RDX, R8, R9};
         constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
@@ -7230,25 +7351,60 @@ public:
         // Win64 duplicates variadic floating-point arguments in the matching GP registers.
         const auto argumentOffset = [](size_t ordinal) { return static_cast<int32_t>(16 + ordinal * 8); };
         const size_t firstVariadic = variadic ? count - 1 + static_cast<size_t>(indirectResult) : 0;
-        if (variadic)
+        if (variadic && !sysv)
             for (size_t i = firstVariadic; i < 4; ++i)
                 enc.mov_mr_rbp(argumentOffset(i), gp[i]);
+        if (vaSave) {
+            for (unsigned i = 0; i < std::size(sysvGp); ++i)
+                enc.mov_mr_rbp(vaSave + i * 8, sysvGp[i]);
+            for (unsigned i = 0; i < sysvSseCount; ++i)
+                enc.movups_mr(RBP, vaSave + gpSaveBytes + i * 16, static_cast<Xmm>(i), false);
+            const uint64_t gpOffset = sysvArgs.gp * 8;
+            const uint64_t fpOffset = gpSaveBytes + sysvArgs.sse * 16;
+            enc.mov_ri64(RAX, gpOffset | (fpOffset << 32));
+            enc.mov_mr_rbp(vaList, RAX);
+            enc.lea_rm_rbp(RAX, 16 + sysvArgs.stack);
+            enc.mov_mr_rbp(vaList + 8, RAX);
+            enc.lea_rm_rbp(RAX, vaSave);
+            enc.mov_mr_rbp(vaList + 16, RAX);
+        }
 
-        constexpr Reg sysvGp[] = {RDI, RSI, RDX, RCX, R8, R9};
-        size_t integers = 0, floats = 0, spilled = 0;
         // Capture the incoming ABI slots before malloc or memmove can clobber them.
         for (size_t i = 0; i < count; ++i) {
             const auto& param = signature[i + 1];
             const size_t incoming = i + static_cast<size_t>(indirectResult);
             const auto slot = paramSlot(i);
-            if (sysv) {
-                if (fp(param.type) && floats < 8) {
-                    enc.movsd_mr_rbp(slot, static_cast<Xmm>(floats++));
-                } else if (!fp(param.type) && integers < std::size(sysvGp)) {
-                    enc.mov_mr_rbp(slot, sysvGp[integers++]);
-                } else {
-                    enc.mov_rm_rbp(RAX, argumentOffset(spilled++));
+            if (vaList && i + 1 == count) {
+                enc.lea_rm_rbp(RAX, vaList);
+                enc.mov_mr_rbp(slot, RAX);
+            } else if (sysv) {
+                const auto& arg = sysvArgs.values[incoming];
+                if (arg.layout) {
+                    int address = arg.stack + 16;
+                    if (arg.stack < 0) {
+                        address = recordSlots[i];
+                        auto integers = arg.gp;
+                        auto floats = arg.sse;
+                        for (int lane = 0; lane < 2; ++lane) {
+                            if (arg.classes[lane] == SysvClass::Integer)
+                                enc.mov_mr_rbp(address + lane * 8, sysvGp[integers++]);
+                            else if (arg.classes[lane] == SysvClass::Sse)
+                                enc.movsd_mr_rbp(address + lane * 8, static_cast<Xmm>(floats++));
+                            else if (lane * 8 < arg.layout->totalSize) {
+                                enc.xor_r32(RAX, RAX);
+                                enc.mov_mr_rbp(address + lane * 8, RAX);
+                            }
+                        }
+                    }
+                    enc.lea_rm_rbp(RAX, address);
                     enc.mov_mr_rbp(slot, RAX);
+                } else if (arg.stack >= 0) {
+                    enc.mov_rm_rbp(RAX, arg.stack + 16);
+                    enc.mov_mr_rbp(slot, RAX);
+                } else if (fp(param.type)) {
+                    enc.movsd_mr_rbp(slot, static_cast<Xmm>(arg.sse));
+                } else {
+                    enc.mov_mr_rbp(slot, sysvGp[arg.gp]);
                 }
             } else if (variadic && i + 1 == count) {
                 enc.lea_rm_rbp(RAX, argumentOffset(firstVariadic));
@@ -7281,7 +7437,7 @@ public:
             enc.call_iat_func("malloc");
             enc.mov_rr(R11, RAX);
             enc.mov_rm_rbp(RAX, slot);
-            if (cRecordInRegister(bytes)) {
+            if (!sysv && cRecordInRegister(bytes)) {
                 writeCWord(R11, 0, RAX, bytes);
                 enc.mov_rr(RAX, R11);
             } else {
@@ -7327,6 +7483,26 @@ public:
             copyCRecord(resultSize);
         } else if (objectResult) {
             enc.mov_rm_rbp(RAX, resultSlot);
+        } else if (sysv && resultLayout) {
+            constexpr Reg gpResult[] = {RAX, RDX};
+            enc.mov_rr(R11, RAX);
+            unsigned integers = 0, floats = 0;
+            for (int offset = 0; offset < resultSize; offset += 8) {
+                const int bytes = std::min(8, resultSize - offset);
+                const auto kind = resultClasses[offset / 8];
+                if (kind == SysvClass::Integer) {
+                    loadSysvLane(gpResult[integers++], R11, offset, bytes);
+                } else if (kind == SysvClass::Sse) {
+                    const auto reg = static_cast<Xmm>(floats++);
+                    if (bytes == 8) enc.movsd_rm(reg, R11, offset);
+                    else if (bytes == 4) enc.movss_rm(reg, R11, offset);
+                    else {
+                        loadSysvLane(RCX, R11, offset, bytes);
+                        enc.mov_mr_rbp(resultSlot, RCX);
+                        enc.movsd_rm_rbp(reg, resultSlot);
+                    }
+                }
+            }
         } else if (resultSize) {
             readCWord(RAX, RAX, 0, resultSize);
         } else if (result.type == ThavaType::FLOAT) {
@@ -8001,27 +8177,16 @@ public:
         const auto* resultLayout = result.recordName.empty() ? nullptr : &g_cRecordLayouts.at(result.recordName);
         const int resultSize = resultLayout ? resultLayout->totalSize : result.cppArrayExtent * 4;
         const bool microsoftReceiver = info.cppReceiver && !info.mingw;
-        // Two SysV eightbytes can travel in independent GP and SSE banks.
-        // Larger or unaligned aggregates travel entirely in memory.
-        const auto sysvClasses = [&](const StructInfo& layout) {
-            std::array<int, 2> classes{};
-            if (layout.totalSize > 16) return classes;
-            for (const auto& field : layout.fields) {
-                if (field.offset % field.cBytes) return std::array<int, 2>{};
-                auto& lane = classes.at(field.offset / 8);
-                lane = std::max(lane, fp(field.type) ? 1 : 2);
-            }
-            return classes;
-        };
         const bool sysvRecordResult = info.sysv && resultLayout;
-        const auto resultClasses = sysvRecordResult ? sysvClasses(*resultLayout) : std::array<int, 2>{};
+        const auto resultClasses = sysvRecordResult ? classifySysvRecord(*resultLayout) : SysvClasses{};
         const bool indirectResult = resultSize && !result.vectorCount &&
-            (sysvRecordResult ? resultClasses[0] == 0 : microsoftReceiver || !cRecordInRegister(resultSize));
+            (sysvRecordResult ? sysvMemory(resultClasses) : microsoftReceiver || !cRecordInRegister(resultSize));
         int32_t resultSlot = 0;
         int32_t memberPointerSlot = 0;
         if (indirectResult || result.vectorCount || sysvRecordResult) {
-            if (materialize && resultLayout) emitCRecordAllocation(resultSize, resultLayout->cAlignment);
-            else emitCRecordTemp(RAX, resultSize, resultLayout ? resultLayout->cAlignment : 4, call.span);
+            const int storage = sysvRecordResult ? (resultSize + 7) & ~7 : resultSize;
+            if (materialize && resultLayout) emitCRecordAllocation(storage, resultLayout->cAlignment);
+            else emitCRecordTemp(RAX, storage, resultLayout ? resultLayout->cAlignment : 4, call.span);
             resultSlot = allocateFrameSlot();
             if (indirectResult && !microsoftReceiver) slots.push_back({resultSlot, false});
             enc.mov_mr_rbp(resultSlot, RAX);
@@ -8066,7 +8231,12 @@ public:
             if (!info.sysv && bytes && cRecordInRegister(bytes) && (!directRecord || (inner->metadata()->cppReceiver && !inner->metadata()->mingw)))
                 readCWord(RAX, RAX, 0, bytes);
             if (bytes && (info.sysv || !cRecordInRegister(bytes))) {
-                emitCRecordTemp(R11, bytes, g_cRecordLayouts.at(record).cAlignment, call.span);
+                const int storage = info.sysv ? (bytes + 7) & ~7 : bytes;
+                emitCRecordTemp(R11, storage, g_cRecordLayouts.at(record).cAlignment, call.span);
+                if (storage != bytes) {
+                    enc.xor_r32(R10, R10);
+                    enc.mov_mr(R11, bytes & ~7, R10);
+                }
                 copyCRecord(bytes);
             }
             const auto slot = allocateFrameSlot();
@@ -8170,73 +8340,48 @@ public:
         int32_t frame;
         int32_t sysvPreserved = 0;
         if (info.sysv) {
-            constexpr Reg gp[] = {RDI, RSI, RDX, RCX, R8, R9};
-            constexpr unsigned floatRegisters = 8;
-            struct SysvArgument {
-                const StructInfo* layout = nullptr;
-                std::array<int, 2> classes{};
-                int stack = -1;
-            };
-            std::vector<SysvArgument> arguments;
-            unsigned integers = 0, floats = 0;
-            int spilled = 0;
-            for (size_t i = 0; i < slots.size(); ++i) {
-                const auto parameter = i - (indirectResult ? 1 : 0);
-                SysvArgument arg;
-                if (parameter < info.params.size() && !info.params[parameter].recordName.empty())
-                    arg.layout = &g_cRecordLayouts.at(info.params[parameter].recordName);
-                arg.classes = arg.layout ? sysvClasses(*arg.layout) :
-                    std::array<int, 2>{slots[i].floating ? 1 : 2, 0};
-                const auto gpCount = static_cast<unsigned>(std::count(arg.classes.begin(), arg.classes.end(), 2));
-                const auto sseCount = static_cast<unsigned>(std::count(arg.classes.begin(), arg.classes.end(), 1));
-                if (arg.classes[0] && integers + gpCount <= std::size(gp) && floats + sseCount <= floatRegisters) {
-                    integers += gpCount;
-                    floats += sseCount;
-                } else {
-                    const int alignment = arg.layout ? std::max(8, arg.layout->cAlignment) : 8;
-                    spilled = (spilled + alignment - 1) & -alignment;
-                    arg.stack = spilled;
-                    spilled += arg.layout ? (arg.layout->totalSize + 7) & ~7 : 8;
-                }
-                arguments.push_back(arg);
+            SysvArguments plan;
+            if (indirectResult) plan.add(nullptr, false);
+            for (size_t i = indirectResult; i < slots.size(); ++i) {
+                const auto parameter = i - indirectResult;
+                plan.add(parameter < info.params.size() ? sysvLayout(info.params[parameter]) : nullptr,
+                         slots[i].floating);
             }
-            sysvPreserved = (spilled + 15) & ~15;
+            sysvPreserved = (plan.stack + 15) & ~15;
             frame = sysvPreserved + 16 + 16 * 10;
             enc.sub_ri32(RSP, frame);
             enc.mov_mr_rsp(sysvPreserved, RDI);
             enc.mov_mr_rsp(sysvPreserved + 8, RSI);
             for (unsigned i = 0; i < 10; ++i)
                 enc.movups_mr(RSP, sysvPreserved + 16 + i * 16, static_cast<Xmm>(i + 6), false);
-            integers = floats = 0;
             for (size_t i = 0; i < slots.size(); ++i) {
                 const auto& slot = slots[i];
-                const auto& arg = arguments[i];
+                const auto& arg = plan.values[i];
                 if (arg.layout) {
                     enc.mov_rm_rbp(RAX, slot.offset);
+                    auto integers = arg.gp;
+                    auto floats = arg.sse;
                     for (int offset = 0; offset < arg.layout->totalSize; offset += 8) {
-                        const int width = std::min(8, arg.layout->totalSize - offset);
                         if (arg.stack >= 0) {
-                            readCWord(R10, RAX, offset, width);
+                            enc.mov_rm(R10, RAX, offset);
                             enc.mov_mr_rsp(arg.stack + offset, R10);
-                        } else if (arg.classes[offset / 8] == 2) {
-                            readCWord(gp[integers++], RAX, offset, width);
-                        } else if (arg.classes[offset / 8] == 1) {
-                            const auto reg = static_cast<Xmm>(floats++);
-                            if (width == 4) enc.movss_rm(reg, RAX, offset);
-                            else enc.movsd_rm(reg, RAX, offset);
+                        } else if (arg.classes[offset / 8] == SysvClass::Integer) {
+                            enc.mov_rm(sysvGp[integers++], RAX, offset);
+                        } else if (arg.classes[offset / 8] == SysvClass::Sse) {
+                            enc.movsd_rm(static_cast<Xmm>(floats++), RAX, offset);
                         }
                     }
                 } else if (arg.stack >= 0) {
                     enc.mov_rm_rbp(R10, slot.offset);
                     enc.mov_mr_rsp(arg.stack, R10);
                 } else if (slot.floating) {
-                    enc.movsd_rm_rbp(static_cast<Xmm>(floats++), slot.offset);
+                    enc.movsd_rm_rbp(static_cast<Xmm>(arg.sse), slot.offset);
                 } else {
-                    enc.mov_rm_rbp(gp[integers++], slot.offset);
+                    enc.mov_rm_rbp(sysvGp[arg.gp], slot.offset);
                 }
             }
             // SysV variadic functions use AL for the number of used SSE registers.
-            if (info.variadic) enc.mov_ri64(RAX, floats);
+            if (info.variadic) enc.mov_ri64(RAX, plan.sse);
         } else {
             constexpr Reg gp[] = {RCX, RDX, R8, R9};
             constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
@@ -8318,13 +8463,13 @@ public:
                 constexpr Reg resultGp[] = {RAX, RDX};
                 unsigned integers = 0, floats = 0;
                 for (int offset = 0; offset < resultSize; offset += 8) {
-                    const int width = std::min(8, resultSize - offset);
-                    if (resultClasses[offset / 8] == 2) {
-                        writeCWord(R11, offset, resultGp[integers++], width);
-                    } else if (resultClasses[offset / 8] == 1) {
-                        const auto reg = static_cast<Xmm>(floats++);
-                        if (width == 4) enc.movss_mr(R11, offset, reg);
-                        else enc.movsd_mr(R11, offset, reg);
+                    if (resultClasses[offset / 8] == SysvClass::Integer)
+                        enc.mov_mr(R11, offset, resultGp[integers++]);
+                    else if (resultClasses[offset / 8] == SysvClass::Sse)
+                        enc.movsd_mr(R11, offset, static_cast<Xmm>(floats++));
+                    else {
+                        enc.xor_r32(R10, R10);
+                        enc.mov_mr(R11, offset, R10);
                     }
                 }
             }

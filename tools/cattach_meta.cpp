@@ -344,12 +344,15 @@ std::string functionPointerSignature(CXType type, std::map<std::string, std::str
     const bool vectorcall = explicitlyNamed && convention == CXCallingConv_X86VectorCall;
     const bool sysv = explicitlyNamed && convention == CXCallingConv_X86_64SysV;
     if (convention != CXCallingConv_C && convention != CXCallingConv_Win64 && !vectorcall && !sysv) return "";
-    if (sysv && (variadic ||
-        clang_getExceptionSpecificationType(type) != CXCursor_ExceptionSpecificationKind_BasicNoexcept)) return "";
+    if (sysv && clang_getExceptionSpecificationType(type) !=
+                    CXCursor_ExceptionSpecificationKind_BasicNoexcept) return "";
     const int count = clang_getNumArgTypes(type);
     if (count < (variadic ? 1 : 0) || count > cAttachMaxCallArgs || (vectorcall && variadic)) return "";
     const auto classify = [&](CXType value, bool result) {
-        if (sysv) return abiType(value, result);
+        if (sysv) {
+            if (auto scalar = abiType(value, result); !scalar.empty()) return scalar;
+            return abiRecord(value, layouts, false, pointerTypes);
+        }
         if (explicitlyNamed) {
             if (auto named = namedPointerType(value, layouts, pointerTypes); !named.empty()) return named;
         }
@@ -370,7 +373,8 @@ std::string functionPointerSignature(CXType type, std::map<std::string, std::str
     }
     if (result.empty() || (!callback && !explicitlyNamed && count == 0 && result == "void")) return "";
     std::string encoding = (objectResult ? "fnobj:" : callback ? "cb:" : vectorcall ? "fnvec:" :
-                            sysv ? "fnsys:" : variadic ? "fnvar:" : "fnptr:") + result;
+                            sysv ? (variadic ? "fnsva:" : "fnsys:") :
+                            variadic ? "fnvar:" : "fnptr:") + result;
     for (int i = 0; i < count; ++i) {
         const auto param = classify(clang_getArgType(type, i), false);
         if (param.empty() || param == "void") return "";
@@ -514,6 +518,7 @@ struct ParseResult {
     bool gnuExtras = false;
     bool sysvCalls = false;
     bool sysvExtensions = false;
+    bool sysvRecords = false;
     std::map<std::pair<std::string, int>, std::set<int>> msvcVbptrLayouts;
     bool defaultSimd = false;
     bool extendedLayouts = false;
@@ -1015,8 +1020,8 @@ CXChildVisitResult visitCppSymbol(CXCursor cursor, CXCursorKind kind, ParseResul
             thisAdjustment != output.cppThis.end() || memberPointer != output.cppMembers.end();
         if (sysv) {
             output.sysvCalls = true;
-            output.sysvExtensions |= variadic || record.find(" record:") != std::string::npos ||
-                                     record.find(" fnref:") != std::string::npos;
+            output.sysvRecords |= record.find(" record:") != std::string::npos;
+            output.sysvExtensions |= variadic || record.find(" fnref:") != std::string::npos;
         }
         if (!selected.record.empty() && selected.record != record) return reject("conflicting C++ declarations");
         selected.record = std::move(record);
@@ -2292,7 +2297,14 @@ void generate(int argc, char** argv) {
     const bool sysvPointers = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& item) {
         return item.second.rfind("fntype ", 0) == 0 && item.second.find(" fnsys:") != std::string::npos;
     });
-    const int version = !result.typedRecords.empty() ? 37 : (result.sysvExtensions || sysvPointers) ? 36 : privateCatch ? 35 : result.sysvCalls ? 34 : !observations.empty() ? 33 : !result.cppCaptures.empty() ? 32 : !temporaries.empty() ? 31 : result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const bool sysvCallbackExtensions = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& item) {
+        const auto& line = item.second;
+        return line.rfind("fntype ", 0) == 0 &&
+               (line.find(" fnsva:") != std::string::npos ||
+                (line.find(" fnsys:") != std::string::npos && line.find("record:") != std::string::npos));
+    });
+    const int version = (result.sysvRecords || sysvCallbackExtensions) ? 38 :
+                        !result.typedRecords.empty() ? 37 : (result.sysvExtensions || sysvPointers) ? 36 : privateCatch ? 35 : result.sysvCalls ? 34 : !observations.empty() ? 33 : !result.cppCaptures.empty() ? 32 : !temporaries.empty() ? 31 : result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n' << catchRecord;
     std::set<std::string> written, visiting;
@@ -2310,7 +2322,8 @@ void generate(int argc, char** argv) {
         std::string token;
         while (fields >> token) {
             if (token.rfind("fnptr:", 0) == 0 || token.rfind("fnvec:", 0) == 0 ||
-                token.rfind("fnvar:", 0) == 0 || token.rfind("fnobj:", 0) == 0) {
+                token.rfind("fnvar:", 0) == 0 || token.rfind("fnobj:", 0) == 0 ||
+                token.rfind("fnsys:", 0) == 0 || token.rfind("fnsva:", 0) == 0) {
                 std::istringstream signature(token.substr(6));
                 std::string part;
                 while (std::getline(signature, part, ',')) dependency(part);

@@ -608,7 +608,7 @@ Big __attribute__((sysv_abi)) big(Big value, int delta) noexcept {
                  if name.startswith("probe::")]
     assert len(selectors) == 3, listed
     run(work, converter, "win-x64", "record.hpp", "./record.dll", "record.thdmeta", "--mingw", *selectors)
-    assert (work / "record.thdmeta").read_text(encoding="utf-8").startswith("thava-c-abi 36\n")
+    assert (work / "record.thdmeta").read_text(encoding="utf-8").startswith("thava-c-abi 38\n")
     (work / "record.thv").write_text("""@cattach "record.thdmeta" as "abi"
 <Mixed> small = abi.mixed(abi.mixed(Mixed(8.5, 10), 2), 5)
 cons.out(small.x, small.y)
@@ -622,6 +622,167 @@ cons.out(large.x, large.y, large.z)
         actual = output(work, str(work / exe))
         assert actual == "15.5 3\n42.75\n44 49 126", (opt, actual)
     print("F17 GNU sysv_abi direct, variadic, callback and flat record PASS -O0/-O3", flush=True)
+
+
+
+def gnu_sysv_extended(work, compiler, converter):
+    work.mkdir()
+    header = """struct Prefix { double x; };
+struct Nested { Prefix prefix; int tag; };
+union Choice { double real; long long integer; };
+union SseChoice { double real; float scalar; };
+struct __attribute__((packed)) Packed { unsigned char tag; int value; };
+using Register = Nested (__attribute__((sysv_abi)) *)(Choice, Nested) noexcept;
+using Aggregate = Packed (__attribute__((sysv_abi)) *)(int, int, int, int, int,
+                                                        Nested, Choice, Packed) noexcept;
+using Variadic = Packed (__attribute__((sysv_abi)) *)(int, Nested, Packed, ...) noexcept;
+namespace probe {
+#define ABI __declspec(dllexport) __attribute__((sysv_abi))
+ABI Nested nested(Nested value, Choice change) noexcept;
+ABI Choice integer_union(Choice value, int delta) noexcept;
+ABI SseChoice sse_union(SseChoice value, double delta) noexcept;
+ABI Packed packed(Packed value, int delta) noexcept;
+ABI Packed invoke_aggregate(Aggregate callback) noexcept;
+ABI Packed invoke_variadic(Variadic callback, int count) noexcept;
+__declspec(dllexport) int read_args(void* address, int count) noexcept;
+#undef ABI
+}
+"""
+    source = """#include "extended.hpp"
+namespace probe {
+Nested __attribute__((sysv_abi)) nested(Nested value, Choice change) noexcept {
+    return {{value.prefix.x + 0.5}, value.tag + static_cast<int>(change.integer)};
+}
+Choice __attribute__((sysv_abi)) integer_union(Choice value, int delta) noexcept {
+    Choice result{};
+    result.real = value.real + delta;
+    return result;
+}
+SseChoice __attribute__((sysv_abi)) sse_union(SseChoice value, double delta) noexcept {
+    SseChoice result{};
+    result.real = value.real + delta;
+    return result;
+}
+Packed __attribute__((sysv_abi)) packed(Packed value, int delta) noexcept {
+    return {value.tag, value.value + delta};
+}
+Packed __attribute__((sysv_abi)) invoke_aggregate(Aggregate callback) noexcept {
+    Choice change{};
+    change.integer = 9;
+    return callback(1, 2, 3, 4, 5, {{12.5}, 21}, change, {7, 41});
+}
+int read_args(void* address, int count) noexcept {
+    auto& args = *static_cast<__builtin_sysv_va_list*>(address);
+    int total = 0;
+    for (int i = 0; i < count; ++i) {
+        const double real = __builtin_va_arg(args, double);
+        const int integer = __builtin_va_arg(args, int);
+        total += static_cast<int>(real * 2) * integer;
+    }
+    return total;
+}
+Packed __attribute__((sysv_abi)) invoke_variadic(Variadic callback, int count) noexcept {
+    const Nested fixed{{5.5}, 13};
+    const Packed memory{3, 17};
+    if (count == 1) return callback(count, fixed, memory, 2.5, 19);
+    return callback(count, fixed, memory, 1.5, 1, 2.5, 2, 3.5, 3, 4.5, 4, 5.5, 5,
+                    6.5, 6, 7.5, 7, 8.5, 8, 9.5, 9, 10.5, 10);
+}
+}
+"""
+    reference = """#include "extended.hpp"
+#include <cstdio>
+Packed __attribute__((sysv_abi)) aggregate(int a, int b, int c, int d, int e,
+                                           Nested value, Choice change, Packed memory) noexcept {
+    return {memory.tag, memory.value + a + b + c + d + e + value.tag +
+                       static_cast<int>(value.prefix.x) + static_cast<int>(change.integer)};
+}
+Packed __attribute__((sysv_abi)) variadic(int count, Nested fixed, Packed memory, ...) noexcept {
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, memory);
+    const auto sum = probe::read_args(args, count);
+    __builtin_sysv_va_end(args);
+    return {memory.tag, memory.value + fixed.tag + static_cast<int>(fixed.prefix.x) + sum};
+}
+int main() {
+    Choice choice{};
+    choice.integer = 9;
+    const auto nested = probe::nested({{2.75}, 10}, choice);
+    std::printf("%g %d\\n", nested.prefix.x, nested.tag);
+    const auto via_registers = probe::nested({{1.25}, 4}, choice);
+    std::printf("%g %d\\n", via_registers.prefix.x, via_registers.tag);
+    choice.real = 7.25;
+    SseChoice sse{};
+    sse.real = 3.5;
+    std::printf("%g %g\\n", probe::integer_union(choice, 2).real, probe::sse_union(sse, 1.25).real);
+    for (const Packed value : {probe::packed({4, 30}, 12), probe::invoke_aggregate(aggregate),
+                               probe::invoke_variadic(variadic, 1), probe::invoke_variadic(variadic, 10),
+                               variadic(1, {{5.5}, 13}, {3, 17}, 2.5, 19)})
+        std::printf("%u %d\\n", static_cast<unsigned>(value.tag), value.value);
+}
+"""
+    for name, contents in (("extended.hpp", header), ("extended.cpp", source),
+                           ("reference.cpp", "#include <initializer_list>\n" + reference)):
+        (work / name).write_text(contents, encoding="utf-8")
+    cxx = ("g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror")
+    run(work, *cxx, "-shared", "extended.cpp", "-o", "extended.dll")
+    run(work, *cxx, "reference.cpp", "extended.cpp", "-o", "reference.exe")
+    expected = output(work, str(work / "reference.exe"))
+    listing = output(work, converter, "--list-cpp", "--mingw", "extended.hpp", "./extended.dll")
+    selectors = [name.split("::")[-1].split("(")[0] + "=" + symbol
+                 for name, symbol in (line.split("\t", 1) for line in listing.splitlines())
+                 if name.startswith("probe::")]
+    assert len(selectors) == 7, listing
+    run(work, converter, "win-x64", "extended.hpp", "./extended.dll", "extended.thdmeta", "--mingw",
+        "--function-type", "Register", "--function-type", "Aggregate", "--function-type", "Variadic", *selectors)
+    metadata = (work / "extended.thdmeta").read_text(encoding="utf-8")
+    assert metadata.startswith("thava-c-abi 38\n"), metadata
+    assert "fntype Aggregate fnsys:record:Packed," in metadata, metadata
+    assert "fntype Variadic fnsva:record:Packed," in metadata, metadata
+    (work / "extended.thv").write_text("""@cattach "extended.thdmeta" as "abi"
+<Packed> func aggregate(<int> a, <int> b, <int> c, <int> d, <int> e,
+                        <Nested> value, <Choice> change, <Packed> memory) {
+    return Packed(memory.tag, memory.value + a + b + c + d + e + value.tag +
+                   <int>value.prefix.x + change.integer)
+}
+<Packed> func variadic(<int> count, <Nested> fixed, <Packed> memory, <int64> args) {
+    return Packed(memory.tag, memory.value + fixed.tag + <int>fixed.prefix.x + abi.read_args(args, count))
+}
+<Choice> choice = Choice()
+choice.integer = 9
+<Nested> value = abi.nested(Nested(Prefix(2.75), 10), choice)
+cons.out(value.prefix.x, value.tag)
+<Nested> func registerCallback(<Choice> change, <Nested> input) {
+    return abi.nested(input, change)
+}
+<Register> throughRegisters = Register(registerCallback)
+<Nested> viaRegisters = throughRegisters.call(choice, Nested(Prefix(1.25), 4))
+cons.out(viaRegisters.prefix.x, viaRegisters.tag)
+choice.real = 7.25
+<SseChoice> sse = SseChoice()
+sse.real = 3.5
+<Choice> integerResult = abi.integer_union(choice, 2)
+<SseChoice> sseResult = abi.sse_union(sse, 1.25)
+cons.out(integerResult.real, sseResult.real)
+<Packed> packed = abi.packed(Packed(4, 30), 12)
+cons.out(packed.tag, packed.value)
+<Aggregate> aggregateCallback = Aggregate(aggregate)
+<Packed> aggregateResult = abi.invoke_aggregate(aggregateCallback)
+cons.out(aggregateResult.tag, aggregateResult.value)
+<Variadic> variadicCallback = Variadic(variadic)
+<Packed> first = abi.invoke_variadic(variadicCallback, 1)
+<Packed> second = abi.invoke_variadic(variadicCallback, 10)
+cons.out(first.tag, first.value)
+cons.out(second.tag, second.value)
+<Packed> selfCall = variadicCallback.call(1, Nested(Prefix(5.5), 13), Packed(3, 17), 2.5, 19)
+cons.out(selfCall.tag, selfCall.value)
+""", encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"extended-{opt[1:]}.exe"
+        compile_thava(work, compiler, "extended.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
+        assert actual == expected, (opt, actual, expected)
+    print("F17 nested POD, unions, aggregate and variadic callbacks match MinGW-w64 -O0/-O3", flush=True)
 
 
 def gnu_virtuals(work, compiler, converter):
@@ -760,6 +921,7 @@ def main():
         if args.mingw:
             gnu_virtuals(Path(temp) / "gnu-virtuals", compiler, converter)
             gnu_sysv(Path(temp) / "gnu-sysv", compiler, converter)
+            gnu_sysv_extended(Path(temp) / "gnu-sysv-extended", compiler, converter)
             gnu_hidden_catch(Path(temp) / "gnu-hidden", compiler, converter)
             string_lifetime(Path(temp) / "string-legacy", compiler, converter, True,
                             args.clang_resource_dir, legacy_gnu=True)
