@@ -1531,6 +1531,25 @@ information is unavailable, export the catch routines or use `--cpp-guard`.
 Windows hardware exceptions are outside this translation. The Win64
 unwind records are independent of the `.thdmeta` version.
 
+#### Typed Win64 records for native DLLs
+
+Pass `--record STRUCT` to `cattach-meta` to emit a named C struct or union
+even when it appears only through a pointer. This uses C ABI metadata v37.
+A `const char*` field can be initialized from a Thava string. A pointer to
+another selected mutable record holds that record's address and field
+access follows it. Select named callback typedefs with
+`--function-type TYPEDEF` to initialize function-pointer fields with native
+Thava callbacks. Unselected callback fields are opaque addresses.
+
+For a CPython 3.14 extension, select `PyModuleDef`, `PyMethodDef`,
+`PyCFunction`, `METH_VARARGS` and `PYTHON_API_VERSION` from the headers.
+A named table record can embed contiguous `PyMethodDef` entries with a
+zero-initialized last entry. Set `definition.m_methods` to the first entry
+and pass `definition` to `PyModule_Create2`. Export `PyInit_<name>` from a
+Native `--lib -o <name>.pyd` build. Keep the definition, method table and
+strings alive while CPython retains them. The CI fixture imports and calls
+two methods from the resulting DLL on CPython 3.14 x64.
+
 #### Windows x64 ABI verification
 
 Run the fixture matrix in an x64 Visual Studio developer shell with Python and

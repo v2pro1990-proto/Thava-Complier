@@ -143,7 +143,8 @@ std::string qualifiedName(CXCursor cursor, std::string name) {
 std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts, bool allowFlexible = false,
                       const std::set<std::string>* pointerTypes = nullptr,
                       const std::map<std::string, std::string>* recordAliases = nullptr,
-                      bool scalarClass = false, bool* extendedLayouts = nullptr) {
+                      bool scalarClass = false, bool* extendedLayouts = nullptr,
+                      const std::set<std::string>* typedRecords = nullptr) {
     if (!vectorName(type).empty()) return "";
     type = clang_getCanonicalType(type);
     if (type.kind != CXType_Record || (!scalarClass && !clang_isPODType(type))) return "";
@@ -169,9 +170,11 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts, 
         const std::map<std::string, std::string>* recordAliases;
         bool* extendedLayouts;
         bool needsExtended;
+        const std::set<std::string>* typedRecords;
+        std::string owner;
         bool hasFlexible = false;
     } fields{"", layouts, allowFlexible && kind == CXCursor_StructDecl, pointerTypes, recordAliases,
-             extendedLayouts, size > cAttachMaxRecordSize || align > 16};
+             extendedLayouts, size > cAttachMaxRecordSize || align > 16, typedRecords, name};
     const auto invalid = clang_visitChildren(record, [](CXCursor field, CXCursor, CXClientData data) {
         if (clang_getCursorKind(field) != CXCursor_FieldDecl) return CXChildVisit_Continue;
         const auto fieldName = text(clang_getCursorSpelling(field));
@@ -205,14 +208,28 @@ std::string abiRecord(CXType type, std::map<std::string, std::string>& layouts, 
                 elementType = clang_getArrayElementType(elementType);
             }
             auto element = abiType(elementType, true);
-            if (element.empty()) element = abiRecord(elementType, result.layouts, false, result.pointerTypes, result.recordAliases, false, result.extendedLayouts);
+            if (element.empty()) element = abiRecord(elementType, result.layouts, false, result.pointerTypes, result.recordAliases, false, result.extendedLayouts, result.typedRecords);
             if (element.empty()) return CXChildVisit_Break;
             const auto prefix = flexible ? "flex:" : shape.find('x') == std::string::npos ? "array:" : "arrayN:";
             encoding = prefix + element + ":" + shape;
             result.hasFlexible = flexible;
         } else if (encoding.empty()) {
             encoding = namedPointerType(declared, result.layouts, result.pointerTypes);
-            if (encoding.empty()) encoding = abiRecord(type, result.layouts, false, result.pointerTypes, result.recordAliases, false, result.extendedLayouts);
+            if (encoding.empty()) encoding = abiRecord(type, result.layouts, false, result.pointerTypes, result.recordAliases, false, result.extendedLayouts, result.typedRecords);
+        }
+        if (result.typedRecords && !bitField && type.kind == CXType_Pointer) {
+            const auto pointee = clang_getCanonicalType(clang_getPointeeType(type));
+            if (pointee.kind == CXType_Char_S && clang_isConstQualifiedType(pointee) &&
+                !clang_isVolatileQualifiedType(pointee)) {
+                encoding = "cstr";
+            } else if (pointee.kind == CXType_Record && !clang_isConstQualifiedType(pointee) &&
+                       !clang_isVolatileQualifiedType(pointee)) {
+                const auto name = text(clang_getCursorSpelling(clang_getTypeDeclaration(pointee)));
+                if (name != result.owner && result.typedRecords->count(name)) encoding = "rptr:" + name;
+            } else if (encoding.empty() && pointee.kind == CXType_FunctionProto) {
+                // Unselected callback types remain opaque. Selected typedefs use fnref.
+                encoding = "ptr";
+            }
         }
         if (encoding.empty()) return CXChildVisit_Break;
         result.text += " " + fieldName + " " + encoding + " " + std::to_string(bitField ? offset : offset / 8);
@@ -415,7 +432,8 @@ std::string win64ResultType(CXType type, std::map<std::string, std::string>& lay
 }
 
 std::string win64ParameterType(CXType type, std::map<std::string, std::string>& layouts,
-                               const std::set<std::string>& pointerTypes) {
+                               const std::set<std::string>& pointerTypes,
+                               const std::set<std::string>* typedRecords = nullptr) {
     if (const auto named = namedPointerType(type, layouts, &pointerTypes); !named.empty())
         return "cbref:" + named.substr(6);
     type = clang_getCanonicalType(type);
@@ -424,7 +442,11 @@ std::string win64ParameterType(CXType type, std::map<std::string, std::string>& 
         if (pointee.kind == CXType_FunctionProto) return functionPointerSignature(pointee, layouts, true, &pointerTypes);
         if (pointee.kind == CXType_Record && !clang_isVolatileQualifiedType(pointee)) {
             auto candidateLayouts = layouts;
-            const auto record = abiRecord(pointee, candidateLayouts, true, &pointerTypes);
+            const auto name = text(clang_getCursorSpelling(clang_getTypeDeclaration(pointee)));
+            const bool typed = typedRecords && typedRecords->count(name);
+            const auto record = abiRecord(pointee, candidateLayouts, true, &pointerTypes, nullptr,
+                                          false, nullptr, typed ? typedRecords : nullptr);
+            if (typed && record.empty()) return "";
             if (!record.empty()) {
                 layouts.swap(candidateLayouts);
                 return std::string(clang_isConstQualifiedType(pointee) ? "cref:" : "ref:") + record.substr(7);
@@ -463,6 +485,7 @@ struct VariableImport {
 
 struct ParseResult {
     std::set<std::string> pointerTypes;
+    std::set<std::string> typedRecords;
     std::multimap<std::string, std::string> cppAliases;
     std::map<std::string, std::string> cppThis;
     std::map<std::string, std::string> cppMembers;
@@ -1207,6 +1230,23 @@ CXChildVisitResult visitNamedField(CXCursor cursor, ParseResult& output) {
     return CXChildVisit_Continue;
 }
 
+CXChildVisitResult visitTypedRecord(CXCursor cursor, CXCursor, CXClientData data) {
+    auto& output = *static_cast<ParseResult*>(data);
+    const auto kind = clang_getCursorKind(cursor);
+    if (kind == CXCursor_LinkageSpec || kind == CXCursor_Namespace || kind == CXCursor_UnexposedDecl)
+        return CXChildVisit_Recurse;
+    if ((kind != CXCursor_StructDecl && kind != CXCursor_UnionDecl) || !clang_isCursorDefinition(cursor))
+        return CXChildVisit_Continue;
+    const auto name = text(clang_getCursorSpelling(cursor));
+    if (!output.typedRecords.count(name)) return CXChildVisit_Continue;
+    if (abiRecord(clang_getCursorType(cursor), output.pointerLayouts, false, &output.pointerTypes,
+                  nullptr, false, nullptr, &output.typedRecords).empty()) {
+        output.error = "unsupported C record " + name + declarationLocation(cursor);
+        return CXChildVisit_Break;
+    }
+    return CXChildVisit_Continue;
+}
+
 CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     auto& output = *static_cast<ParseResult*>(data);
     const auto kind = clang_getCursorKind(cursor);
@@ -1392,7 +1432,7 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
         auto encoding = vectorcall ? namedPointerType(arg, layouts, &output.pointerTypes) : "";
         if (!encoding.empty()) encoding.replace(0, 6, "cbref:");
         else encoding = vectorcall ? vectorcallType(arg, false, layouts) :
-            output.allowColor ? win64ParameterType(arg, layouts, output.pointerTypes) : abiType(arg, false);
+            output.allowColor ? win64ParameterType(arg, layouts, output.pointerTypes, &output.typedRecords) : abiType(arg, false);
         if (encoding.empty()) {
             return reject("unsupported parameter " + std::to_string(i + 1) +
                           " of type " + text(clang_getTypeSpelling(arg)));
@@ -1667,7 +1707,7 @@ void resolveColors(const std::string& header, const std::vector<const char*>& op
 
 void generate(int argc, char** argv) {
     if (argc < 6)
-        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-array] [--cpp-capture CALL=RTTI_EXPORT] [--cpp-observe THROW=RTTI_EXPORT,WHAT] [--cpp-temporary CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-temporary-move CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-data ALIAS=TYPEDEF[@VBPTR]] [--msvc-layout FILE]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
+        throw std::runtime_error("usage: cattach-meta TARGET HEADER DLL OUTPUT.thdmeta [--mingw] [FUNCTION[=EXPORT]...] [--all-exports [--skip-unsupported]] [--constant NAME]... [--variable NAME[=EXPORT]]... [--tls-variable NAME[=EXPORT]]... [--record-alias QUALIFIED_TYPE=ALIAS]... [--cpp-template QUALIFIED_FUNCTION<TYPE>]... [--function-type TYPEDEF]... [--record STRUCT]... [--cpp-virtual ALIAS=[SLOT:]EXPORT]... [--cpp-this ALIAS=ADJUSTMENT]... [--cpp-member ALIAS=MODEL]... [--cpp-delete ALIAS]... [--cpp-base ALIAS]... [--cpp-member-value TYPEDEF]... [--cpp-lifetime TYPE]... [--cpp-array] [--cpp-capture CALL=RTTI_EXPORT] [--cpp-observe THROW=RTTI_EXPORT,WHAT] [--cpp-temporary CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-temporary-move CALL=FACTORY,COPY,MOVE,DESTROY] [--cpp-data ALIAS=TYPEDEF[@VBPTR]] [--msvc-layout FILE]... [--cpp-field ALIAS=CLASS::FIELD]... [--cpp-data-object ALIAS=TYPEDEF[@VBPTR]]... [--cpp-value ALIAS]... [--cpp-guard DECLARATION]... [--color NAME]... [-- CLANG_FLAGS...]");
     const std::string target = argv[1];
     const std::string header = argv[2];
     const std::filesystem::path dllPath = argv[3];
@@ -1694,6 +1734,12 @@ void generate(int argc, char** argv) {
     result.mingw = mingw;
     int i = mingw ? 6 : 5;
     for (; i < argc && std::string(argv[i]) != "--"; ++i) {
+        if (std::string_view(argv[i]) == "--record") {
+            if (target != "win-x64" || i + 1 >= argc || !identifier(argv[i + 1]) ||
+                !result.typedRecords.insert(argv[++i]).second)
+                throw std::runtime_error("--record requires a unique Win64 C struct or union tag");
+            continue;
+        }
         if (std::string_view(argv[i]) == "--msvc-layout") {
             if (mingw || target != "win-x64" || !result.msvcVbptrLayouts.empty() || i + 1 >= argc ||
                 std::string_view(argv[i + 1]).rfind("--", 0) == 0)
@@ -1974,7 +2020,7 @@ void generate(int argc, char** argv) {
     if (result.skipUnsupported && !allExports)
         throw std::runtime_error("--skip-unsupported requires --all-exports");
     if (!allExports && result.functions.empty() && result.variables.empty() && result.constants.empty() &&
-        colors.empty() && result.pointerTypes.empty() && result.cppData.empty())
+        colors.empty() && result.pointerTypes.empty() && result.cppData.empty() && result.typedRecords.empty())
         throw std::runtime_error("select at least one function, variable, constant, or function-pointer typedef");
     if (allExports && !verifyDll) throw std::runtime_error("--all-exports requires a local DLL");
     if (!result.variables.empty() && !verifyDll) throw std::runtime_error("--variable requires a local DLL");
@@ -2021,6 +2067,11 @@ void generate(int argc, char** argv) {
     clang_TargetInfo_dispose(info);
     if (pointerWidth != 64 || actualTriple.rfind(triple, 0) != 0)
         throw std::runtime_error("Clang target does not match " + target);
+    if (!result.typedRecords.empty())
+        clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visitTypedRecord, &result);
+    if (!result.error.empty()) throw std::runtime_error(result.error);
+    for (const auto& name : result.typedRecords)
+        if (!result.pointerLayouts.count(name)) throw std::runtime_error("C record not found: " + name);
     clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visit, &result);
     if (!result.error.empty()) throw std::runtime_error(result.error);
     for (const auto& name : result.pointerTypes)
@@ -2032,7 +2083,7 @@ void generate(int argc, char** argv) {
         result.functions.erase(name);
     }
     if (result.functions.empty() && result.variables.empty() && result.constants.empty() &&
-        colors.empty() && result.pointerTypes.empty() && result.cppData.empty())
+        colors.empty() && result.pointerTypes.empty() && result.cppData.empty() && result.typedRecords.empty())
         throw std::runtime_error("no supported functions remain");
     auto recordLayouts = std::move(result.pointerLayouts);
     for (const auto& [name, entry] : result.functions) {
@@ -2239,17 +2290,19 @@ void generate(int argc, char** argv) {
     const bool sysvPointers = std::any_of(recordLayouts.begin(), recordLayouts.end(), [](const auto& item) {
         return item.second.rfind("fntype ", 0) == 0 && item.second.find(" fnsys:") != std::string::npos;
     });
-    const int version = (result.sysvExtensions || sysvPointers) ? 36 : privateCatch ? 35 : result.sysvCalls ? 34 : !observations.empty() ? 33 : !result.cppCaptures.empty() ? 32 : !temporaries.empty() ? 31 : result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
+    const int version = !result.typedRecords.empty() ? 37 : (result.sysvExtensions || sysvPointers) ? 36 : privateCatch ? 35 : result.sysvCalls ? 34 : !observations.empty() ? 33 : !result.cppCaptures.empty() ? 32 : !temporaries.empty() ? 31 : result.marshalledArray ? 30 : hasTlsVariables ? 29 : (!result.cppBaseStructors.empty() || extendedFields || objectCallbacks) ? 28 : result.extendedLayouts ? 27 : (result.defaultSimd || writableVariables || !result.cppDeletingDestructors.empty()) ? 26 : result.gnuExtras ? 25 : result.msvcExtras ? 24 : result.combinedCpp ? 23 : !result.cppData.empty() ? 22 : result.gnuObjects ? 21 : (mingw && !result.cppAliases.empty()) || !result.cppGuards.empty() ? 20 : result.cppObjects ? 19 : specialCpp ? 18 : !result.cppAliases.empty() ? 17 : extendedPointers ? 16 : !result.pointerTypes.empty() ? 15 : functionPointers ? 14 : flexibleArrays ? 13 : shapedArrays || recordCallbacks ? 12 : wideVectors ? 11 : vectors ? 10 : vectorcall ? 9 : !result.variables.empty() ? 8 : variadic ? 7 : foreignReferences ? 6 : extended ? 5 : !recordLayouts.empty() ? 4 : !colors.empty() ? 3 : (result.constants.empty() ? 1 : 2);
     file << "thava-c-abi " << version
          << "\ntarget " << target << "\nlibrary " << dll << '\n' << catchRecord;
-    std::set<std::string> written;
+    std::set<std::string> written, visiting;
     auto writeLayout = [&](const auto& emit, const std::string& name) -> void {
-        if (!written.insert(name).second) return;
+        if (written.count(name)) return;
+        if (!visiting.insert(name).second) throw std::runtime_error("cyclic C record dependency: " + name);
         const auto& layout = recordLayouts.at(name);
         std::istringstream fields(layout);
         const auto dependency = [&](const std::string& type) {
             if (type.rfind("record:", 0) == 0) emit(emit, type.substr(7));
             else if (type.rfind("fnref:", 0) == 0) emit(emit, type.substr(6));
+            else if (type.rfind("rptr:", 0) == 0) emit(emit, type.substr(5));
             else if (type.rfind("vec:", 0) == 0 || type.rfind("hva:", 0) == 0) emit(emit, type.substr(4));
         };
         std::string token;
@@ -2268,6 +2321,8 @@ void generate(int argc, char** argv) {
             }
         }
         file << layout << '\n';
+        visiting.erase(name);
+        written.insert(name);
     };
     for (const auto& [name, layout] : recordLayouts) writeLayout(writeLayout, name);
     for (const auto& [name, entry] : result.functions) file << entry.record << '\n';

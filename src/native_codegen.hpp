@@ -6519,7 +6519,8 @@ public:
 
     ThavaType readCField(const StructFieldInfo& field) {
         using namespace x86;
-        if (field.type == ThavaType::CUSTOM && !g_cFunctionPointerTypes.count(field.customType)) {
+        if (field.type == ThavaType::CUSTOM && !field.cRecordPointer &&
+            !g_cFunctionPointerTypes.count(field.customType)) {
             if (field.offset) enc.add_ri(RAX, field.offset);
         } else if (field.type == ThavaType::FLOAT) {
             enc.movss_rm(XMM0, RAX, field.offset);
@@ -6540,6 +6541,13 @@ public:
             else enc.shr_ri(RAX, static_cast<uint8_t>(64 - field.bitWidth));
         } else {
             readCWord(RAX, RAX, field.offset, field.cBytes, field.cSigned);
+            if (field.type == ThavaType::STRING) {
+                const auto nonnull = enc.createLabel();
+                enc.test_rr(RAX, RAX);
+                enc.jne(nonnull);
+                enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset(""));
+                enc.bindLabel(nonnull);
+            }
         }
         return field.type;
     }
@@ -6567,7 +6575,8 @@ public:
     // The destination is in RCX and the source value or address is in RAX.
     void writeCField(const StructFieldInfo& field) {
         using namespace x86;
-        if (field.type == ThavaType::CUSTOM && !g_cFunctionPointerTypes.count(field.customType)) {
+        if (field.type == ThavaType::CUSTOM && !field.cRecordPointer &&
+            !g_cFunctionPointerTypes.count(field.customType)) {
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
                 pe.addImport("msvcrt.dll", "memmove");
                 enc.mov_rr(RDX, RAX);

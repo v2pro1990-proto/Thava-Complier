@@ -210,6 +210,7 @@ struct StructFieldInfo {
     int bitWidth = 0;
     int bitOffset = 0;
     std::vector<int> arrayShape{};
+    bool cRecordPointer = false;
 
     bool isFlexibleArray() const { return !arrayShape.empty() && arrayShape.front() == 0; }
     size_t arrayRank() const { return arrayShape.empty() ? 1 : arrayShape.size(); }
@@ -4825,11 +4826,13 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                     const auto expected = field.type;
                     if (field.arrayCount)
                         diag::fail("C array fields are initialized by the C API or default to zero.", arg->span);
-                    if (expected == ThavaType::CUSTOM &&
+                    const bool nativeNull = actual == ThavaType::NONE &&
+                        (field.cRecordPointer || expected == ThavaType::STRING);
+                    if (!nativeNull && expected == ThavaType::CUSTOM &&
                         resolveTargetClass(arg, env, currentClassName, currentBaseClassName) != field.customType)
                         diag::fail("Expected C record <" + field.customType + ">.", arg->span);
                     const bool real = expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE;
-                    if (actual != expected && !(real && (actual == ThavaType::INT || actual == ThavaType::FLOAT ||
+                    if (!nativeNull && actual != expected && !(real && (actual == ThavaType::INT || actual == ThavaType::FLOAT ||
                                                          actual == ThavaType::DOUBLE)))
                         diag::fail("Invalid initializer for C record field '" + field.name + "'.",
                                    arg->span);
@@ -5036,13 +5039,17 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         std::string targetClass = resolveTargetClass(ma->target.get(), env, currentClassName, currentBaseClassName);
         if (const auto* field = cRecordField(targetClass, ma->memberName)) {
             if (field->arrayCount) diag::fail("C array fields are read-only.", expr->span);
-            if (field->type == ThavaType::CUSTOM &&
+            const auto actual = ma->expr->getType(env);
+            const bool nativeNull = actual == ThavaType::NONE &&
+                (field->cRecordPointer || field->type == ThavaType::STRING);
+            if (!nativeNull && field->type == ThavaType::CUSTOM &&
                 (ma->op != "=" || resolveTargetClass(ma->expr.get(), env, currentClassName, currentBaseClassName) != field->customType))
                 diag::fail("Expected C record <" + field->customType + ">.", ma->expr->span);
             if (field->bitWidth && ma->op != "=") diag::fail("Use '=' to assign a C bit field.", expr->span);
-            const auto actual = ma->expr->getType(env);
+            if ((nativeNull || field->type == ThavaType::STRING) && ma->op != "=")
+                diag::fail("Use '=' to assign a C pointer field.", ma->span);
             const bool real = field->type == ThavaType::FLOAT || field->type == ThavaType::DOUBLE;
-            if (actual != field->type && !(real && (actual == ThavaType::INT ||
+            if (!nativeNull && actual != field->type && !(real && (actual == ThavaType::INT ||
                     actual == ThavaType::FLOAT || actual == ThavaType::DOUBLE)))
                 diag::fail("Incompatible value for C record field '" + field->name + "'.", ma->expr->span);
         }

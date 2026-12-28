@@ -81,6 +81,12 @@ jobs:
             mingw-w64-ucrt-x86_64-clang
             mingw-w64-ucrt-x86_64-gcc
 
+      - name: Set up CPython 3.14 for extension testing
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          architecture: x64
+
       - name: Build the sidecar converter and verify Windows x64 C++ ABI additions
         env:
           MSYS2_LOCATION: ${{ steps.abi-msys2.outputs.msys2-location }}
@@ -111,6 +117,8 @@ jobs:
           python tests/cattach_cpp33_verify.py ./thavac.exe ./cattach-meta.exe --clang-resource-dir $resourceDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/cattach_cpp33_verify.py ./thavac.exe ./cattach-meta.exe --clang-resource-dir $resourceDir --mingw
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/cattach_cpython_verify.py ./thavac.exe ./cattach-meta.exe --clang-resource-dir $resourceDir
 
       - name: Set up MSVC for i686
         uses: ilammy/msvc-dev-cmd@v1

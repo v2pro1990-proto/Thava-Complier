@@ -144,6 +144,7 @@ inline void addCAttachRecord(StructInfo layout, SourceSpan span) {
     const auto sameField = [](const StructFieldInfo& a, const StructFieldInfo& b) {
         return a.name == b.name && a.type == b.type && a.customType == b.customType && a.offset == b.offset &&
                a.cBytes == b.cBytes && a.cSigned == b.cSigned && a.arrayCount == b.arrayCount &&
+               a.cRecordPointer == b.cRecordPointer &&
                a.bitWidth == b.bitWidth && a.bitOffset == b.bitOffset && a.arrayShape == b.arrayShape;
     };
     if (previous.totalSize != layout.totalSize || previous.cAlignment != layout.cAlignment ||
@@ -373,7 +374,8 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     std::string line;
     if (!std::getline(file, line)) error("empty file.");
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    const bool sysvExtended = line == "thava-c-abi 36";
+    const bool typedRecords = line == "thava-c-abi 37";
+    const bool sysvExtended = typedRecords || line == "thava-c-abi 36";
     const bool privateGnuCatch = sysvExtended || line == "thava-c-abi 35";
     const bool sysvCalls = privateGnuCatch || line == "thava-c-abi 34";
     const bool cppObserve = sysvCalls || line == "thava-c-abi 33";
@@ -408,7 +410,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
     const bool records = extended || line == "thava-c-abi 4";
     const bool colors = records || line == "thava-c-abi 3";
     const bool constants = colors || line == "thava-c-abi 2";
-    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 36.");
+    if (!constants && line != "thava-c-abi 1") error("expected thava-c-abi version 1 through 37.");
     if (colors && target != "win-x64") error("record metadata currently requires win-x64.");
     auto readField = [&](const std::string& key) {
         if (!std::getline(file, line)) error("missing " + key + " record.");
@@ -548,8 +550,14 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 auto dependencies = &declaredRecords;
                 if (!extended || bits) dependencies = nullptr;
                 if (typeName == "record:" + layout.name) error("recursive C record layout.");
-                const auto fieldType = parseCAttachType(typeName, true, input.span, false, dependencies, &declaredPointers);
-                const int bytes = !fieldType.recordName.empty() ? g_cRecordLayouts.at(fieldType.recordName).totalSize :
+                const bool cstr = typedRecords && typeName == "cstr" && !array && !bits;
+                const bool recordPointer = typedRecords && typeName.rfind("rptr:", 0) == 0 && !array && !bits;
+                if (recordPointer && !declaredRecords.count(typeName.substr(5)))
+                    error("unknown C record pointer target " + typeName.substr(5) + ".");
+                const auto fieldType = cstr ? CAttachType{ThavaType::STRING, 64} :
+                    recordPointer ? CAttachType{ThavaType::CUSTOM, 64, false, typeName.substr(5)} :
+                    parseCAttachType(typeName, true, input.span, false, dependencies, &declaredPointers);
+                const int bytes = recordPointer ? 8 : !fieldType.recordName.empty() ? g_cRecordLayouts.at(fieldType.recordName).totalSize :
                                   fieldType.type == ThavaType::FLOAT ? 4 :
                                   fieldType.type == ThavaType::DOUBLE ? 8 : fieldType.bits / 8;
                 if (offset < 0 || offset > (bits ? layout.totalSize * 8 : layout.totalSize) || bytes <= 0 ||
@@ -563,7 +571,7 @@ inline void loadCAttachMetadata(const CAttachFile& input, const std::string& tar
                 layout.fields.push_back({field, fieldType.type, fieldType.unsigned64 ? "uint64" :
                                          !fieldType.pointerName.empty() ? fieldType.pointerName : fieldType.recordName,
                                          firstBit / 8, bytes,
-                                         fieldType.signedInteger, array ? extent : 0, bits ? extent : 0, firstBit % 8, std::move(shape)});
+                                         fieldType.signedInteger, array ? extent : 0, bits ? extent : 0, firstBit % 8, std::move(shape), recordPointer});
                 endBit = lastBit;
             }
             if (layout.fields.empty()) error("empty C record " + layout.name + ".");
