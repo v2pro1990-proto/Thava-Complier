@@ -287,7 +287,7 @@ A comma-separated `return a, b` produces a tuple in a `<tple>` function or in a 
 * `and`, `or`, `not` : Boolean logical conjunction, disjunction, and negation.
 * `==`, `!=` : Equality and inequality (supports deep equality for collections).
 * `<`, `<=`, `>`, `>=` : Relational comparisons.
-* `in` : Collection membership test (`if 3 in [1, 2, 3] { ... }`).
+* `in` tests collection membership or case-sensitive substring membership. `not in` negates the result. For example, `"ava" not in "thavac"` is `false`.
 
 ### Ternary Conditional Expression
 Thava supports Pythonic inline conditional expressions:

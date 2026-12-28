@@ -226,7 +226,8 @@ with tempfile.TemporaryDirectory() as tmp:
             ("i686_os_spawn.thv", ["true 0 true [] true"], None),
             ("file_arm64.thv", ["[alpha][17]", "18", "4 [2.5][true]"], None),
             ("i686_file_scope.thv", ["42 return|continue|break"], None),
-            ("membership_rand.thv", ["true false true false true false true -4 true only"], None),
+            ("membership_rand.thv", ["not in branch", "true false true false",
+                                     "true false true false true false true -4 true only"], None),
             ("weighted_arm64.thv", ["pick 7 fallback"], None),
             ("i686_collections.thv", [
                 "[5, 21, 11] 3 11 37 9 true false",

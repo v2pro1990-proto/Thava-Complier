@@ -1221,7 +1221,7 @@ public:
                         break;
                     case '!':
                         if (peek() == '=') { advance(); tokens.push_back({TokenType::NOT_EQ, "!=", line}); }
-                        else tokens.push_back({TokenType::NOT, "not", line});
+                        else tokens.push_back({TokenType::NOT, "!", line});
                         break;
                     case '/':
                         if (peek() == '/') { advance(); tokens.push_back({TokenType::FLOOR_DIV, "//", line}); }
@@ -6329,13 +6329,21 @@ class Parser {
 
     ASTPtr comparison() {
         ASTPtr expr = relational();
-        while (check(TokenType::EQ) || check(TokenType::NOT_EQ) || check(TokenType::IN)) {
-            if (check(TokenType::IN)) {
-                const auto op = advance();
-                expr = located(op.span, std::make_unique<InNode>(std::move(expr), relational()));
-            } else {
-                Token op = advance();
+        for (;;) {
+            const auto op = peek();
+            const bool negatedMembership = op.type == TokenType::NOT && op.lexeme == "not" &&
+                                           peekAt(1).type == TokenType::IN;
+            if (op.type == TokenType::IN || negatedMembership) {
+                advance();
+                const auto inToken = negatedMembership ? advance() : op;
+                expr = located(inToken.span, std::make_unique<InNode>(std::move(expr), relational()));
+                if (negatedMembership)
+                    expr = located(op.span, std::make_unique<UnaryNotNode>(std::move(expr)));
+            } else if (op.type == TokenType::EQ || op.type == TokenType::NOT_EQ) {
+                advance();
                 expr = located(op.span, std::make_unique<BinaryOpNode>(std::move(expr), op.lexeme, relational()));
+            } else {
+                break;
             }
         }
         return expr;
