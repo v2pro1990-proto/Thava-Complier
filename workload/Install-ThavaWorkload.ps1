@@ -58,6 +58,7 @@ function New-CleanZip([string]$sourceDir, [string]$zipPath) {
 }
 
 New-CleanZip (Join-Path $WorkloadRoot "ProjectTemplates\ThavaConsoleApp") (Join-Path $distProj "ThavaConsoleApp.zip")
+New-CleanZip (Join-Path $WorkloadRoot "ProjectTemplates\ThavaBlankProject") (Join-Path $distProj "ThavaBlankProject.zip")
 New-CleanZip (Join-Path $WorkloadRoot "ProjectTemplates\ThavaDynamicLibrary") (Join-Path $distProj "ThavaDynamicLibrary.zip")
 New-CleanZip (Join-Path $WorkloadRoot "ItemTemplates\ThavaSourceFile") (Join-Path $distItem "ThavaSourceFile.zip")
 New-CleanZip (Join-Path $WorkloadRoot "ItemTemplates\ThavaHeaderModule") (Join-Path $distItem "ThavaHeaderModule.zip")
@@ -304,7 +305,7 @@ Write-Host "  Thava Visual Studio Workload & SDK Installed Successfully! " -Fore
 Write-Host "============================================================" -ForegroundColor Green
 Write-Host "  SDK Path        : $SdkDir"
 Write-Host "  VSIX Package    : $vsixFile"
-Write-Host "  Templates       : Thava Console Application, Thava Dynamic Library (.thdl)"
+Write-Host "  Templates       : Thava Blank Project, Thava Console Application, Thava Dynamic Library (.thdl)"
 Write-Host "  Editor Support  : .thv, .thvh Syntax Highlighting & Snippets"
 Write-Host "  MSBuild Support : Ctrl+Shift+B to Build, F5 to Run, Error List navigation"
 Write-Host "============================================================" -ForegroundColor Green
