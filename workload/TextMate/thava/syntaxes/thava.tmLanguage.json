@@ -62,19 +62,13 @@
       "patterns": [
         {
           "name": "meta.preprocessor.include.thava",
-          "match": "^\\s*(@(?:attach|cattach|dlattach))\\s+((?:<[^>]+>|\"[^\"]+\"))(?:\\s+(as)\\s+(\"[A-Za-z_][A-Za-z0-9_]*\"))?",
+          "match": "^\\s*(@(?:attach|cattach|dlattach))\\s+((?:<[^>]+>|\"[^\"]+\"))",
           "captures": {
             "1": {
               "name": "keyword.control.directive.include.thava"
             },
             "2": {
               "name": "string.quoted.other.include.thava"
-            },
-            "3": {
-              "name": "keyword.control.directive.thava"
-            },
-            "4": {
-              "name": "entity.name.namespace.thava"
             }
           }
         },
@@ -120,9 +114,6 @@
                 }
               },
               "patterns": [
-                {
-                  "include": "#interpolation-braces"
-                },
                 {
                   "include": "$self"
                 }
@@ -186,9 +177,6 @@
               },
               "patterns": [
                 {
-                  "include": "#interpolation-braces"
-                },
-                {
                   "include": "$self"
                 }
               ]
@@ -225,19 +213,22 @@
     "declarations": {
       "patterns": [
         {
-          "match": "(?:(<[A-Za-z_][A-Za-z0-9_]*>)\\s+)?\\b(func|fdfunc|cfunc)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "name": "meta.function.declaration.thava",
+          "match": "\\b(?:(inline|public|private|protected)\\s+)*(?:(<[A-Za-z_][A-Za-z0-9_]*>)\\s+)?(func|fdfunc|cfunc)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
           "captures": {
             "1": {
-              "name": "storage.type.return.thava"
+              "name": "storage.modifier.thava"
             },
             "2": {
-              "name": "keyword.declaration.function.thava"
+              "name": "storage.type.return.thava"
             },
             "3": {
+              "name": "keyword.declaration.function.thava"
+            },
+            "4": {
               "name": "entity.name.function.thava"
             }
-          },
-          "name": "meta.function.declaration.thava"
+          }
         },
         {
           "name": "meta.class.declaration.thava",
@@ -250,31 +241,6 @@
               "name": "entity.name.type.class.thava"
             }
           }
-        },
-        {
-          "match": "(<[A-Za-z_][A-Za-z0-9_]*>)\\s+(?:(const)\\s+)?([A-Za-z_][A-Za-z0-9_]*)(?=\\s*=(?!=))",
-          "captures": {
-            "1": {
-              "name": "storage.type.thava"
-            },
-            "2": {
-              "name": "storage.modifier.thava"
-            },
-            "3": {
-              "name": "variable.other.declaration.thava"
-            }
-          }
-        },
-        {
-          "match": "(<[A-Za-z_][A-Za-z0-9_]*>)\\s+([A-Za-z_][A-Za-z0-9_]*)(?=\\s*(?:[,)]|\\bin\\b))",
-          "captures": {
-            "1": {
-              "name": "storage.type.thava"
-            },
-            "2": {
-              "name": "variable.parameter.thava"
-            }
-          }
         }
       ]
     },
@@ -282,7 +248,7 @@
       "patterns": [
         {
           "name": "keyword.control.flow.thava",
-          "match": "\\b(?:if|elif|else|while|for|return|break|continue|skip|try|except|throw|raise_error|defer|as|is)\\b"
+          "match": "\\b(?:if|elif|else|while|for|in|return|break|continue|skip|try|except|throw|raise_error|defer|as)\\b"
         },
         {
           "name": "storage.modifier.thava",
@@ -294,22 +260,19 @@
         },
         {
           "name": "keyword.operator.logical.thava",
-          "match": "\\b(?:not[ \\t]+in|in|and|or|not|band|bor|bxor|bnot|bshl|bshr)\\b"
+          "match": "\\b(?:not[ \t]+in|and|or|not|band|bor|bxor|bnot|bshl|bshr)\\b"
         }
       ]
     },
     "builtins": {
       "patterns": [
         {
-          "match": "\\b(cons|key|file|os|time|clib)\\.([A-Za-z_][A-Za-z0-9_]*)\\b(?=\\s*\\()",
-          "captures": {
-            "1": {
-              "name": "entity.name.namespace.thava"
-            },
-            "2": {
-              "name": "support.function.builtin.thava"
-            }
-          }
+          "name": "support.function.io.thava",
+          "match": "\\b(?:cons\\.(?:out|clear)|key\\.(?:input|press)|file\\.open)\\b"
+        },
+        {
+          "name": "support.class.namespace.thava",
+          "match": "\\b(?:os|time|clib|c)\\.(?:[A-Za-z_][A-Za-z0-9_]*)\\b"
         },
         {
           "name": "support.function.builtin.thava",
@@ -368,57 +331,8 @@
     "functions": {
       "patterns": [
         {
-          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(\\.)([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()",
-          "captures": {
-            "1": {
-              "name": "variable.other.receiver.thava"
-            },
-            "2": {
-              "name": "punctuation.accessor.thava"
-            },
-            "3": {
-              "name": "entity.name.function.thava"
-            }
-          }
-        },
-        {
-          "match": "(\\.)([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()",
-          "captures": {
-            "1": {
-              "name": "punctuation.accessor.thava"
-            },
-            "2": {
-              "name": "entity.name.function.thava"
-            }
-          }
-        },
-        {
-          "match": "(\\.)([A-Za-z_][A-Za-z0-9_]*)\\b",
-          "captures": {
-            "1": {
-              "name": "punctuation.accessor.thava"
-            },
-            "2": {
-              "name": "variable.other.member.thava"
-            }
-          }
-        },
-        {
           "name": "entity.name.function.call.thava",
-          "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=\\s*\\()"
-        }
-      ]
-    },
-    "interpolation-braces": {
-      "name": "meta.group.braces.thava",
-      "begin": "\\{",
-      "end": "\\}",
-      "patterns": [
-        {
-          "include": "#interpolation-braces"
-        },
-        {
-          "include": "$self"
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()"
         }
       ]
     }
