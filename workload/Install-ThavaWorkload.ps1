@@ -217,29 +217,32 @@ Write-Host "[5/6] Installing Project Templates, Item Templates & IntelliSense Sn
 $docs = [Environment]::GetFolderPath('MyDocuments')
 $vsVersions = @("Visual Studio 18", "Visual Studio 2022")
 
+function Install-ThavaTemplates([string]$Source, [string]$Destination, [string]$Backup) {
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    $legacy = Join-Path $Destination "Visual C++ Project"
+    foreach ($template in Get-ChildItem -LiteralPath $Source -Filter "*.zip" -File) {
+        $installed = Join-Path $Destination $template.Name
+        $duplicate = Join-Path $legacy $template.Name
+        if ((Test-Path -LiteralPath $installed -PathType Leaf) -and
+            (Test-Path -LiteralPath $duplicate -PathType Leaf) -and
+            (Get-FileHash -LiteralPath $installed).Hash -eq (Get-FileHash -LiteralPath $duplicate).Hash) {
+            New-Item -ItemType Directory -Path $Backup -Force | Out-Null
+            $backupName = [Guid]::NewGuid().ToString("N") + "-" + $template.Name
+            Move-Item -LiteralPath $duplicate -Destination (Join-Path $Backup $backupName)
+        }
+        Copy-Item -LiteralPath $template.FullName -Destination $installed -Force
+    }
+}
+
 foreach ($vsVer in $vsVersions) {
     $vsDocRoot = Join-Path $docs $vsVer
     if (-not (Test-Path $vsDocRoot)) {
         New-Item -ItemType Directory -Path $vsDocRoot -Force | Out-Null
     }
 
-    $projTplDirs = @(
-        (Join-Path $vsDocRoot "Templates\ProjectTemplates"),
-        (Join-Path $vsDocRoot "Templates\ProjectTemplates\Visual C++ Project")
-    )
-    foreach ($ptDir in $projTplDirs) {
-        New-Item -ItemType Directory -Path $ptDir -Force | Out-Null
-        Copy-Item (Join-Path $distProj "*.zip") $ptDir -Force
-    }
-
-    $itemTplDirs = @(
-        (Join-Path $vsDocRoot "Templates\ItemTemplates"),
-        (Join-Path $vsDocRoot "Templates\ItemTemplates\Visual C++ Project")
-    )
-    foreach ($itDir in $itemTplDirs) {
-        New-Item -ItemType Directory -Path $itDir -Force | Out-Null
-        Copy-Item (Join-Path $distItem "*.zip") $itDir -Force
-    }
+    $backup = Join-Path $SdkDir "TemplateBackups\$vsVer"
+    Install-ThavaTemplates $distProj (Join-Path $vsDocRoot "Templates\ProjectTemplates") (Join-Path $backup "ProjectTemplates")
+    Install-ThavaTemplates $distItem (Join-Path $vsDocRoot "Templates\ItemTemplates") (Join-Path $backup "ItemTemplates")
 
     $snippetDir = Join-Path $vsDocRoot "Code Snippets\Visual C++\My Code Snippets"
     New-Item -ItemType Directory -Path $snippetDir -Force | Out-Null
