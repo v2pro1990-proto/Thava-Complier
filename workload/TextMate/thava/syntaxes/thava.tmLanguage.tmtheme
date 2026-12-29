@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>name</key>
+	<string>Thava Syntax Colors</string>
+	<key>settings</key>
+	<array>
+		<dict>
+			<key>scope</key>
+			<string>source.thava keyword.control.flow</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>keyword - control</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava keyword.declaration</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>keyword</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava keyword.control.directive, source.thava keyword.control.directive.include</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>preprocessor keyword</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava storage.type, source.thava entity.name.type</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>type</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava entity.name.namespace</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>type</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava support.function, source.thava entity.name.function</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>method name</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava variable.other, source.thava variable.parameter</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>local name</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava variable.other.member</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>property name</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava constant.language</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>keyword</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava constant.numeric</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>number</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava punctuation.section.interpolation, source.thava constant.character.escape</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>string - escape character</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava keyword.operator, source.thava punctuation.accessor</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>operator</string>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>
