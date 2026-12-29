@@ -1413,14 +1413,18 @@ extern "C" __declspec(dllexport) int read_value(int input, int* output) noexcept
 
 Import it with `cattach-meta win-x64 model.hpp model.dll model.thdmeta read_value --cpp-guard read_value`.
 With a MinGW DLL, add `--mingw` immediately after the output filename if
-the sidecar also imports GNU C++ declarations. The guarded import returns
+the sidecar also imports GNU C++ declarations. With a local DLL, `--all-exports`
+can discover the wrapper named by `--cpp-guard`. The converter checks that
+the wrapper is exported and has a supported signature even with
+`--skip-unsupported`. The guarded import returns
 `void` in Thava. Read results through output parameters after success.
 The DLL returns `0` on success, `1` for `std::exception`, and `2` for a
 nonstandard C++ exception. Thava turns a failure status into a catchable
 `RuntimeError` with a category message. The C++ runtime unwinds DLL frames
 and runs destructors before reporting failure. Keep the entire C++ throw path
 on the DLL side of the guard. OS exceptions and unwinding through generated
-Thava frames are outside this mechanism.
+Thava frames are outside this mechanism. Catch the translated error in the
+calling Thava function when its callers depend on `defer` cleanup.
 
 #### C++ pointers to data members
 

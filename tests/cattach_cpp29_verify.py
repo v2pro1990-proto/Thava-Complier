@@ -418,16 +418,18 @@ cons.out(abi.during_lifetime(call), abi.reference())
 
 def gnu_hidden_catch(work, compiler, converter):
     work.mkdir()
+    tools = Path(__file__).resolve().parents[1] / "tools"
     (work / "fixture.hpp").write_text("""using Action = int (*)();
 extern "C" {
 __declspec(dllexport) int hidden_origin();
 __declspec(dllexport) void mark() noexcept;
 __declspec(dllexport) int run_action(Action callback) noexcept;
+__declspec(dllexport) int guarded_origin() noexcept;
 __declspec(dllexport) int state() noexcept;
 }
 """, encoding="utf-8")
     (work / "fixture.cpp").write_text("""#include "fixture.hpp"
-#include <exception>
+#include "cattach_exception_guard.hpp"
 static int trace;
 struct Local { ~Local() { trace = trace * 10 + 1; } };
 int hidden_origin() { Local local; throw 24; }
@@ -437,10 +439,11 @@ int run_action(Action callback) noexcept {
     try { return callback(); }
     catch (int value) { return value; }
 }
+int guarded_origin() noexcept { return thava::cppGuard([] { hidden_origin(); }); }
 int state() noexcept { return trace * 10 + std::uncaught_exceptions(); }
 """, encoding="utf-8")
     run(work, "g++", "-shared", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-        "-static-libstdc++", "-static-libgcc", "fixture.cpp", "-o", "fixture.dll")
+        "-I", tools, "-static-libstdc++", "-static-libgcc", "fixture.cpp", "-o", "fixture.dll")
     run(work, converter, "win-x64", "fixture.hpp", "./fixture.dll", "hidden.thdmeta",
         "--mingw", "--cpp-private-eh", "hidden_origin", "mark", "run_action", "state")
     run(work, "strip", "--strip-all", "-o", "stripped.dll", "fixture.dll")
@@ -453,7 +456,7 @@ int state() noexcept { return trace * 10 + std::uncaught_exceptions(); }
     changed = (work / "fixture.cpp").read_text(encoding="utf-8").replace("throw 24", "throw 25")
     (work / "other.cpp").write_text(changed, encoding="utf-8")
     run(work, "g++", "-shared", "-std=c++17", "-O2", "-static-libstdc++", "-static-libgcc",
-        "other.cpp", "-o", "other.dll")
+        "-I", tools, "other.cpp", "-o", "other.dll")
     wrong = run(work, converter, "win-x64", "fixture.hpp", "./stripped.dll", "wrong.thdmeta",
                 "--mingw", "--cpp-private-eh-symbols", "./other.dll", *names, ok=False)
     assert wrong.returncode and "does not match" in wrong.stderr, wrong
@@ -483,7 +486,33 @@ cons.out(abi.run_action(catch_native), abi.state())
             compile_thava(work, compiler, "main.thv", "--target", "win-x64", "--native", opt, "-o", exe)
             actual = output(work, str(work / exe))
             assert actual == expected, (sidecar, opt, actual)
-    print("F14 static GNU catch, stripped DLL and stale metadata PASS -O0/-O3", flush=True)
+    guard_args = (converter, "win-x64", "fixture.hpp", "./stripped.dll", "guarded.thdmeta",
+                  "--mingw", "--all-exports", "--skip-unsupported", "--cpp-guard")
+    for guard, diagnostic in (
+        ("missing_guard", "requires a selected C declaration"),
+        ("hidden_origin", "requires an extern C fixed int function declared noexcept"),
+    ):
+        failed = run(work, *guard_args, guard, ok=False)
+        assert failed.returncode and diagnostic in failed.stderr, failed
+        assert not (work / "guarded.thdmeta").exists()
+    run(work, *guard_args, "guarded_origin")
+    guarded = (work / "guarded.thdmeta").read_text(encoding="utf-8")
+    assert "cppguard guarded_origin guarded_origin void" in guarded, guarded
+    assert "gnu-private-eh " not in guarded, guarded
+    (work / "guarded.thv").write_text("""@cattach "guarded.thdmeta" as "abi"
+try {
+    abi.guarded_origin()
+} except RuntimeError as message {
+    cons.out(message)
+}
+cons.out(abi.state())
+""", encoding="utf-8")
+    for opt in ("-O0", "-O3"):
+        exe = f"guarded-{opt[1:]}.exe"
+        compile_thava(work, compiler, "guarded.thv", "--target", "win-x64", "--native", opt, "-o", exe)
+        actual = output(work, str(work / exe))
+        assert actual == "C++ DLL reported an unknown exception.\n10", (opt, actual)
+    print("F14 static GNU catch, stripped DLL, stale metadata and guard fallback PASS -O0/-O3", flush=True)
 
 
 def gnu_sysv(work, compiler, converter):

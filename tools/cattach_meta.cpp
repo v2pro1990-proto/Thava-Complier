@@ -1394,9 +1394,10 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     }
     auto& selected = found->second;
     if (selected.cpp || output.skippedFunctions.count(name)) return CXChildVisit_Continue;
+    const bool guarded = output.cppGuards.count(name) != 0;
     auto reject = [&](std::string reason) {
         reason += declarationLocation(cursor);
-        if (output.skipUnsupported && !selected.explicitlySelected) {
+        if (output.skipUnsupported && !selected.explicitlySelected && !guarded) {
             output.skippedFunctions.emplace(name, std::move(reason));
             return CXChildVisit_Continue;
         }
@@ -1427,7 +1428,6 @@ CXChildVisitResult visit(CXCursor cursor, CXCursor parent, CXClientData data) {
     }
     if (!vectorcall && !identifier(selected.symbol) && !cAttachImportOrdinal(selected.symbol))
         return reject("decorated exports require a __vectorcall declaration");
-    const bool guarded = output.cppGuards.count(name) != 0;
     if (guarded && (vectorcall || variadic || returned != "i32" ||
         clang_getCursorExceptionSpecificationType(cursor) != CXCursor_ExceptionSpecificationKind_BasicNoexcept))
         return reject("--cpp-guard requires an extern C fixed int function declared noexcept");
@@ -2055,11 +2055,6 @@ void generate(int argc, char** argv) {
         if (function == result.functions.end() || function->second.virtualSlot < 0)
             throw std::runtime_error("--cpp-delete requires --cpp-virtual ALIAS=SLOT:EXPORT for " + name);
     }
-    for (const auto& name : result.cppGuards) {
-        const auto selected = result.functions.find(name);
-        if (selected == result.functions.end() || selected->second.cpp)
-            throw std::runtime_error("--cpp-guard requires a selected C declaration: " + name);
-    }
     if (allExports) result.discoverExports = &exports.names;
     std::string targetFlag = "--target=" + triple;
     std::vector<const char*> options{"-x", "c++", "-std=c++17"};
@@ -2081,6 +2076,13 @@ void generate(int argc, char** argv) {
         if (!result.pointerLayouts.count(name)) throw std::runtime_error("C record not found: " + name);
     clang_visitChildren(clang_getTranslationUnitCursor(tu.unit), visit, &result);
     if (!result.error.empty()) throw std::runtime_error(result.error);
+    for (const auto& name : result.cppGuards) {
+        const auto selected = result.functions.find(name);
+        if (selected == result.functions.end() || selected->second.record.rfind("cppguard ", 0) != 0)
+            throw std::runtime_error("--cpp-guard requires a selected C declaration: " + name);
+        if (exports.data.count(selected->second.symbol))
+            throw std::runtime_error("--cpp-guard requires a callable export: " + selected->second.symbol);
+    }
     for (const auto& name : result.pointerTypes)
         if (!result.pointerLayouts.count(name)) throw std::runtime_error("C function pointer typedef not found: " + name);
     if (allExports && result.functions.empty() && result.variables.empty() && result.pointerTypes.empty())
