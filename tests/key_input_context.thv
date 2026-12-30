@@ -1,0 +1,23 @@
+<int> func read_number() {
+    return key.input("")
+}
+<int> func twice(<int> value) {
+    return value * 2
+}
+
+<str> label = "Score"
+<int> score = key.input("@{label}: ")
+<int16> small = key.input("")
+<int64> large = key.input("")
+<fl> single = key.input("")
+<dbl> real = key.input("")
+<flr> precise = key.input("")
+<bl> accepted = key.input("")
+<str> text = key.input("")
+<int> oldAdjacent = key.input(<int>"")
+<int> oldComma = key.input(<int>, "")
+cons.out(score, small, large, single, real, precise, accepted, text, oldAdjacent, oldComma)
+
+score = key.input("")
+cons.out(score, read_number(), twice(key.input("")))
+cons.out(key.input(""))

@@ -171,7 +171,7 @@ Decimal literals such as `1000000.25` start as `<dbl>`. When formatting finite r
 
 ### High-precision decimal (`<flr>`)
 
-A decimal literal used in an `<flr>` expression retains its base-10 digits. Integers can participate directly. Use `<flr>(text)` to parse a string in decimal notation, with an optional sign, or read a decimal directly with `key.input(<flr>, "Amount: ")`. A previously computed `<fl>` or `<dbl>` value cannot be promoted implicitly.
+A decimal literal used in an `<flr>` expression retains its base-10 digits. Integers can participate directly. Use `<flr>(text)` to parse a string in decimal notation, with an optional sign, or read it directly with `<flr> amount = key.input("Amount: ")`. A previously computed `<fl>` or `<dbl>` value cannot be promoted implicitly.
 
 ```thava
 <flr> exact = 0.1 + 0.2
@@ -321,7 +321,7 @@ cons.out(message)
     return "@{name}: @{points} points"
 }
 
-<str> answer = key.input(<str>, "@{player}, continue? ")
+<str> answer = key.input("@{player}, continue? ")
 ```
 
 Use `\@{` to write a literal `@{`, and escape quotes inside the enclosing string as `\"`. String, numeric, boolean, and `none` values can be interpolated in string expressions. Formatting collections in string expressions depends on the backend.
@@ -1651,13 +1651,13 @@ cons.out(count)
   }
   ```
 
-* `key.input(<type>, prompt)`: Displays `prompt` to standard output and reads input from standard input, parsing it into the requested type `<int>`, `<fl>`, `<dbl>`, `<flr>`, `<bl>`, or `<str>`.
+* `key.input(prompt)` writes the prompt and reads a line. A typed variable, function parameter or return value can determine how to parse it as an integer, `<fl>`, `<dbl>`, `<flr>` or `<bl>`. With no such context, it returns `<str>`. Both legacy forms, `key.input(<type>"prompt")` and `key.input(<type>, "prompt")`, still use their explicit input type.
 * `key.input.upper(<str>, prompt)`: Reads a line of input and converts all characters to uppercase.
 * `key.input.lower(<str>, prompt)`: Reads a line of input and converts all characters to lowercase.
 * `key.input.title(<str>, prompt)` applies Unicode titlecase on native i686 and the C++ backend. Native x86-64 and ARM64 return the line unchanged for this form. To apply titlecase on every backend, use `key.input(<str>, prompt).title()`.
 
 ```thava
-<int> age = key.input(<int>, "Enter your age: ")
+<int> age = key.input("Enter your age: ")
 <str> command = key.input.lower(<str>, "Action [run/stop]: ")
 ```
 

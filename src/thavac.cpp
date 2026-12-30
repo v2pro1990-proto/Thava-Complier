@@ -2879,7 +2879,10 @@ class InputNode : public ASTNode {
 public:
     ThavaType inputType;
     ASTPtr prompt;
-    InputNode(ThavaType t, ASTPtr p) : inputType(t), prompt(std::move(p)) {}
+    bool inferType;
+    InputNode(ThavaType type, ASTPtr p)
+        : inputType(type == ThavaType::UNKNOWN ? ThavaType::STRING : type),
+          prompt(std::move(p)), inferType(type == ThavaType::UNKNOWN) {}
 
     std::string generateCode() override {
         std::string cppType;
@@ -3138,6 +3141,17 @@ static const UnionTypes* unionOfExpression(ASTNode* expr, const std::shared_ptr<
 
 static ThavaType checkValueContext(ASTPtr& expr, ThavaType expected,
                                     const std::shared_ptr<Environment>& env) {
+    if (auto* input = dynamic_cast<InputNode*>(expr.get()); input && input->inferType) {
+        if (expected == ThavaType::DECIMAL) {
+            const auto span = input->span;
+            input->inferType = false;
+            expr = located(span, std::make_unique<DecimalParseNode>(std::move(expr)));
+        } else if (expected == ThavaType::INT || expected == ThavaType::FLOAT ||
+                   expected == ThavaType::DOUBLE || expected == ThavaType::BOOL) {
+            input->inputType = expected;
+            input->inferType = false;
+        }
+    }
     const auto actual = expr->getType(env);
     if (actual == ThavaType::UNION)
         diag::fail("Check the current union member with type(value) is <type> before using it here.", expr->span);
@@ -5844,8 +5858,9 @@ class Parser {
                 diag::fail("Expected ')' after the key.press() arguments", peek().span);
             return std::make_unique<KeyPressNode>(std::move(filter), std::move(prompt));
         }
-        if (match(TokenType::KEY_INPUT)) {
-            if (!match(TokenType::LPAREN)) { std::cerr << "Parser Error: Missing '(' after key.input at line " << peek().line << "\n"; exit(1); }
+        if (check(TokenType::KEY_INPUT)) {
+            const auto input = advance();
+            if (!match(TokenType::LPAREN)) diag::fail("Missing '(' after key.input.", peek().span);
 
             ThavaType inputType = ThavaType::UNKNOWN;
             if (match(TokenType::TYPE_INT)) inputType = ThavaType::INT;
@@ -5856,17 +5871,18 @@ class Parser {
             else if (match(TokenType::TYPE_FLR)) inputType = ThavaType::DECIMAL;
             else if (match(TokenType::TYPE_BL)) inputType = ThavaType::BOOL;
             else if (match(TokenType::TYPE_STR)) inputType = ThavaType::STRING;
-            else { std::cerr << "Parser Error: key.input requires type specification <type> at line " << peek().line << "\n"; exit(1); }
 
-            match(TokenType::COMMA); // docs use key.input(<int>, "prompt")
-            if (!check(TokenType::STR_LIT)) { std::cerr << "Parser Error: key.input requires prompt string at line " << peek().line << "\n"; exit(1); }
+            if (inputType != ThavaType::UNKNOWN) match(TokenType::COMMA);
+            if (!check(TokenType::STR_LIT)) diag::fail("Expected a prompt string for key.input.", peek().span);
             auto prompt = parseStringLiteral(advance());
 
-            if (!match(TokenType::RPAREN)) { diag::fail("Missing ')' after key.input", previous().span.end()); }
+            if (!match(TokenType::RPAREN)) diag::fail("Missing ')' after key.input.", previous().span.end());
 
+            auto read = located(input.span, std::make_unique<InputNode>(
+                inputType == ThavaType::DECIMAL ? ThavaType::STRING : inputType, std::move(prompt)));
             if (inputType == ThavaType::DECIMAL)
-                return std::make_unique<DecimalParseNode>(std::make_unique<InputNode>(ThavaType::STRING, std::move(prompt)));
-            return std::make_unique<InputNode>(inputType, std::move(prompt));
+                return located(input.span, std::make_unique<DecimalParseNode>(std::move(read)));
+            return read;
         }
 
         if (match(TokenType::LPAREN)) {

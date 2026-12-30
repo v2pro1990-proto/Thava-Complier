@@ -234,6 +234,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 "2 8 99 true false b|c 13",
                 "đẹp 2 4 một||hai|",
             ], None),
+            ("key_input_context.thv", [
+                "Score: 42 -12 5000000000 -3.25 2.5 9007199254740993.99 true chào -7 8",
+                "19 20 42", "007",
+            ], "42\n-12\n5000000000\n-3.25\n2.5\n9007199254740993.99\ntrue\nchào\n-7\n8\n19\n20\n21\n007\n"),
             ("i686_scalars.thv", [
                 "3.75 4.5 -4 true -4.5",
                 "hôm nay trời mát êêêßß true",
