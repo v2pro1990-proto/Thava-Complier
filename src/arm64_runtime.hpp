@@ -4291,11 +4291,9 @@ public:
         // 15. Console input (key.input) for Windows ARM64
         //
         // The shared ARM64 codegen calls lblInputLine(prompt, mode),
-        // lblAtoi(str) and lblAtoD(str) for key.input. msvcrt provides all
-        // three behaviours, so the helpers are thin wrappers:
-        //   - scanf(" %1023[^\n]", buf) reads exactly one line and leaves the
-        //     rest of stdin untouched (same format the x86-64 PE backend uses),
-        //   - _atoi64 / atof parse the line into int / double.
+        // lblAtoi(str) and lblAtoD(str) for key.input. ReadConsoleW reads
+        // from consoles, and scanf reads from redirected input. _atoi64 and
+        // atof parse the line into an integer or a double.
         // ==========================================
         {
             uint32_t iatAtoi64 = pe.getFuncIatOffsetInRdata("_atoi64");
@@ -4306,9 +4304,15 @@ public:
 
             uint32_t iatAtof = pe.getFuncIatOffsetInRdata("atof");
             enc.bindLabel(lblAtoD);
+            enc.stp_pre(arm64::FP, arm64::LR, arm64::SP, -16);
+            enc.mov_rr(arm64::FP, arm64::SP);
             enc.adr_data(arm64::X16, iatAtof);
             enc.ldr_imm(arm64::X16, arm64::X16, 0);
-            enc.br(arm64::X16);
+            enc.blr(arm64::X16);
+            // Windows returns a double in D0. The input helper returns its bits in X0.
+            enc.fmov_xd(arm64::X0, arm64::D0);
+            enc.ldp_post(arm64::FP, arm64::LR, arm64::SP, 16);
+            enc.ret();
 
             uint32_t iatScanf  = pe.getFuncIatOffsetInRdata("scanf");
             uint32_t iatFflush = pe.getFuncIatOffsetInRdata("fflush");
