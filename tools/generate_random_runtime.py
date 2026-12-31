@@ -1,5 +1,6 @@
 """Build the embedded native random runtime for native and C++ targets."""
 from pathlib import Path
+from runtime_data_header import update_runtime_data
 import subprocess
 import tempfile
 
@@ -50,4 +51,4 @@ with tempfile.TemporaryDirectory() as temporary:
         header.append("};")
 
 header.extend(["}", ""])
-(root / "random_runtime_data.hpp").write_text("\n".join(header), encoding="ascii")
+update_runtime_data(root, "random_runtime", "\n".join(header))

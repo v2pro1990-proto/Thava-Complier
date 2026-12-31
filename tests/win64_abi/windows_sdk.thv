@@ -1,0 +1,23 @@
+@cattach "windows_sdk.thdmeta" as "win"
+
+<_SYSTEMTIME> leap_day = _SYSTEMTIME(2024, 2, 0, 29, 12, 34, 56, 789)
+<_FILETIME> encoded = _FILETIME()
+<_FILETIME> creation = _FILETIME()
+<_FILETIME> exit_time = _FILETIME()
+<_FILETIME> kernel = _FILETIME()
+<_FILETIME> user = _FILETIME()
+<_SYSTEMTIME> decoded = _SYSTEMTIME()
+<_SYSTEM_INFO> info = _SYSTEM_INFO()
+if win.SystemTimeToFileTime(leap_day, encoded) == 0 { exit(1) }
+if win.FileTimeToSystemTime(encoded, decoded) == 0 { exit(1) }
+if win.GetProcessTimes(win.GetCurrentProcess(), creation, exit_time, kernel, user) == 0 { exit(1) }
+win.GetSystemInfo(info)
+<int> pid_ok = 1 if win.GetCurrentProcessId() != 0 else 0
+<int> tid_ok = 1 if win.GetCurrentThreadId() != 0 else 0
+<int> creation_ok = 1 if creation.dwHighDateTime != 0 else 0
+cons.out("text @{win.GetACP()} @{win.lstrlenA(\"Thava ABI\")}")
+cons.out("ids @{pid_ok} @{tid_ok}")
+cons.out("system @{info.dwPageSize} @{info.dwAllocationGranularity}")
+cons.out("filetime @{encoded.dwHighDateTime} @{encoded.dwLowDateTime} @{win.CompareFileTime(encoded, encoded)}")
+cons.out("roundtrip @{decoded.wYear} @{decoded.wMonth} @{decoded.wDay} @{decoded.wHour} @{decoded.wMinute} @{decoded.wSecond} @{decoded.wMilliseconds}")
+cons.out("creation @{creation_ok}")

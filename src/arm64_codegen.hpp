@@ -1,14 +1,12 @@
 #pragma once
 
-#include "random_runtime_data.hpp"
+#include "runtime_data.hpp"
 
-#include "linux_message_box_data.hpp"
 
-#include "elf_arm64_emitter.hpp"
+#include "elf_emitter.hpp"
 #include "pe_emitter.hpp"
 #include "arm64_encoder.hpp"
 #include "arm64_runtime.hpp"
-#include "arm64_win_runtime.hpp"
 #include <string>
 #include <vector>
 #include <map>
@@ -421,6 +419,7 @@ public:
     size_t randomIntEntry = 0;
     size_t randomRealEntry = 0;
     size_t randomSecureEntry = 0;
+    std::optional<size_t> bytesEntry;
 
     std::optional<size_t> linuxMessageBoxEntry;
     std::optional<size_t> keyPressEntry;
@@ -1257,7 +1256,75 @@ public:
         return ThavaType::BOOL;
     }
 
+    void emitBytes(BytesOperation op, std::initializer_list<ASTNode*> args) {
+        using namespace arm64;
+        if (!bytesEntry) bytesEntry = enc.createLabel();
+        enc.sub_rri(SP, SP, bytesRequestSize);
+        int slot = 8;
+        for (auto* arg : args) {
+            compileExpression(arg);
+            enc.str_imm(X0, SP, slot);
+            slot += 8;
+        }
+        for (; slot <= 24; slot += 8) enc.str_imm(XZR, SP, slot);
+        enc.str_imm(XZR, SP, 40);
+        enc.str_imm(XZR, SP, 56);
+        enc.movz(X0, static_cast<unsigned>(op), 0);
+        enc.str_imm(X0, SP, 0);
+        enc.adr(X0, runtime.lblMalloc);
+        enc.str_imm(X0, SP, 32);
+        if constexpr (std::is_same_v<TRuntime, Arm64WinRuntime>) {
+            if (bytesFileOperation(op)) {
+                const char* names[] = {"fopen", "fread", "fwrite", "ferror", "fclose"};
+                for (int i = 0; i < 5; ++i) {
+                    enc.adr(X0, runtime.importFunction("msvcrt.dll", names[i]));
+                    enc.str_imm(X0, SP, 56 + 8 * i);
+                }
+            }
+        }
+        enc.add_rri(X0, SP, 0);
+        enc.bl(*bytesEntry);
+        const auto success = enc.createLabel();
+        enc.cbz(X0, success);
+        enc.add_rri(SP, SP, bytesRequestSize);
+        for (int i = 1; i < 4; ++i) {
+            const auto next = enc.createLabel();
+            enc.cmp_ri(X0, i);
+            enc.b_cond(NE, next);
+            emitThrowCall(nullptr, nullptr, bytesErrors[i]);
+            enc.bindLabel(next);
+        }
+        emitThrowCall(nullptr, nullptr, bytesErrors[4]);
+        enc.bindLabel(success);
+        enc.ldr_imm(X0, SP, 48);
+        enc.add_rri(SP, SP, bytesRequestSize);
+    }
+
     ThavaType compileExpression(ASTNode* node, ThavaType expected = ThavaType::UNKNOWN) {
+        if (auto* value = dynamic_cast<BytesLiteralNode*>(node)) {
+            enc.adr_data(arm64::X0, emitter.addStringLiteralOffset(value->nativeData()));
+            return ThavaType::BYTES;
+        }
+        if (auto* bytes = dynamic_cast<BytesCallNode*>(node)) {
+            const auto& args = bytes->args;
+            if (args.size() == 1) emitBytes(bytes->operation, {args[0].get()});
+            else if (args.size() == 2) emitBytes(bytes->operation, {args[0].get(), args[1].get()});
+            else emitBytes(bytes->operation, {args[0].get(), args[1].get(), args[2].get()});
+            return bytes->resultType();
+        }
+        if (auto* join = dynamic_cast<BinaryOpNode*>(node); join && join->bytesJoin) {
+            emitBytes(BytesOperation::Join, {join->left.get(), join->right.get()});
+            return ThavaType::BYTES;
+        }
+        if (auto* index = dynamic_cast<IndexNode*>(node); index && index->bytesIndex) {
+            emitBytes(BytesOperation::Index, {index->base.get(), index->indexExpr.get()});
+            return ThavaType::INT;
+        }
+        if (auto* len = dynamic_cast<LenNode*>(node); len && len->bytesSize) {
+            emitBytes(BytesOperation::Size, {len->arg.get()});
+            return ThavaType::INT;
+        }
+
         if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
             const bool names = test->tested == ThavaType::UNKNOWN;
             if (!test->members.empty())
@@ -4320,8 +4387,67 @@ public:
             return;
         }
 
-        // 3. ConsOutNode (cons.out(expr))
+        // 3. Console output
         if (auto cout = dynamic_cast<ConsOutNode*>(node)) {
+            const auto collectionElement = [&](ASTNode* value) {
+                if (const auto* variable = dynamic_cast<VarNode*>(value)) {
+                    const auto found = listElemTypes.find(variable->getName());
+                    return found == listElemTypes.end() ? ThavaType::INT : found->second;
+                }
+                return lastCollectionElemType;
+            };
+            const auto writeValue = [&](ThavaType t, bool unsignedValue, ThavaType element, bool newline) {
+                if (t == ThavaType::INT && unsignedValue) {
+                    emitStringCast(t, true);
+                    enc.bl(newline ? runtime.lblPrintStrNL : runtime.lblPrintStr);
+                } else if (!newline && t == ThavaType::DICT) {
+                    emitPrintDict(false);
+                } else if (!newline && t != ThavaType::LIST && t != ThavaType::TUPLE) {
+                    emitPrintValueRaw(t);
+                } else if (t == ThavaType::BOXED || t == ThavaType::MULTYPE) {
+                    if (t == ThavaType::BOXED) emitBoxedString();
+                    else emitMultypeString();
+                    enc.bl(runtime.lblPrintStrNL);
+                } else if (t == ThavaType::STRING || t == ThavaType::DECIMAL) {
+                    enc.bl(runtime.lblPrintStrNL);
+                } else if (t == ThavaType::BOOL) {
+                    enc.bl(runtime.lblPrintBoolNL);
+                } else if (t == ThavaType::FLOAT || t == ThavaType::DOUBLE) {
+                    // Doubles live as raw 64-bit patterns in X0; move them into D0 for printing
+                    x0BitsToD0();
+                    enc.bl(runtime.lblPrintDoubleNL);
+                } else if (t == ThavaType::DICT) {
+                    emitPrintDict();
+                } else if (t == ThavaType::LIST || t == ThavaType::TUPLE) {
+                    emitPrintList(element, newline);
+                } else {
+                    enc.bl(runtime.lblPrintIntNL);
+                }
+            };
+            if (cout->usePreparedOutput()) {
+                struct Value {
+                    int32_t slot;
+                    ThavaType type, element;
+                    bool unsignedValue;
+                };
+                cout->writePrepared([&](ASTNode* value) {
+                    const auto type = compileExpression(value);
+                    currentFrameOffset -= 8;
+                    enc.str_imm(arm64::X0, arm64::FP, currentFrameOffset);
+                    return Value{currentFrameOffset, type, collectionElement(value), value->unsignedBits != 0};
+                }, [&](const Value& value) {
+                    enc.ldr_imm(arm64::X0, arm64::FP, value.slot);
+                    writeValue(value.type, value.unsignedValue, value.element, false);
+                }, [&](const std::string& text) {
+                    if (text == "\n") enc.bl(runtime.lblPrintNL);
+                    else {
+                        LiteralNode space(text, ThavaType::STRING);
+                        compileExpression(&space, ThavaType::STRING);
+                        enc.bl(runtime.lblPrintStr);
+                    }
+                });
+                return;
+            }
             auto* ending = cout->getEnding();
             if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(cout->getExpr())) {
                 for (const auto& part : interpolation->parts)
@@ -4333,43 +4459,9 @@ public:
                 return;
             }
 
-            ThavaType t = compileExpression(cout->getExpr());
-            if (t == ThavaType::INT && cout->getExpr()->unsignedBits) {
-                emitStringCast(t, true);
-                enc.bl(ending ? runtime.lblPrintStr : runtime.lblPrintStrNL);
-            } else if (ending && t == ThavaType::DICT) {
-                emitPrintDict(false);
-            } else if (ending && t != ThavaType::LIST && t != ThavaType::TUPLE) {
-                emitPrintValueRaw(t);
-            } else if (t == ThavaType::BOXED || t == ThavaType::MULTYPE) {
-                if (t == ThavaType::BOXED) emitBoxedString();
-                else emitMultypeString();
-                enc.bl(runtime.lblPrintStrNL);
-            } else if (t == ThavaType::STRING || t == ThavaType::DECIMAL) {
-                enc.bl(runtime.lblPrintStrNL);
-            } else if (t == ThavaType::BOOL) {
-                enc.bl(runtime.lblPrintBoolNL);
-            } else if (t == ThavaType::FLOAT || t == ThavaType::DOUBLE) {
-                // Doubles live as raw 64-bit patterns in X0; move them into D0 for printing
-                enc.sub_rri(arm64::SP, arm64::SP, 16);
-                enc.str_imm(arm64::X0, arm64::SP, 0);
-                enc.fldr_imm(arm64::D0, arm64::SP, 0);
-                enc.add_rri(arm64::SP, arm64::SP, 16);
-                enc.bl(runtime.lblPrintDoubleNL);
-            } else if (t == ThavaType::DICT) {
-                emitPrintDict();
-            } else if (t == ThavaType::LIST || t == ThavaType::TUPLE) {
-                ThavaType elemT = ThavaType::INT;
-                if (auto pv = dynamic_cast<VarNode*>(cout->getExpr())) {
-                    auto it = listElemTypes.find(pv->getName());
-                    if (it != listElemTypes.end()) elemT = it->second;
-                } else {
-                    elemT = lastCollectionElemType;
-                }
-                emitPrintList(elemT, !ending);
-            } else {
-                enc.bl(runtime.lblPrintIntNL);
-            }
+            auto* value = cout->getExpr();
+            const auto type = compileExpression(value);
+            writeValue(type, value->unsignedBits != 0, collectionElement(value), !ending);
             if (ending) {
                 compileExpression(ending, ThavaType::STRING);
                 enc.bl(runtime.lblPrintStr);
@@ -5226,6 +5318,15 @@ public:
             enc.code.insert(enc.code.end(), first, entry);
             enc.bindLabel(*decimalEntry);
             enc.code.insert(enc.code.end(), entry, last);
+        }
+        if (bytesEntry) {
+            constexpr size_t alignment = 4096;
+            enc.code.resize((enc.code.size() + alignment - 1) & ~(alignment - 1));
+            const auto first = std::begin(bytes_runtime::arm64);
+            enc.code.insert(enc.code.end(), first, first + bytes_runtime::arm64Entry);
+            enc.bindLabel(*bytesEntry);
+            enc.code.insert(enc.code.end(), first + bytes_runtime::arm64Entry, std::end(bytes_runtime::arm64));
+            enc.code.resize((enc.code.size() + 3) & ~size_t{3});
         }
         if (randomState) {
             using namespace random_runtime;

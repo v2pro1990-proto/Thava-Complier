@@ -1,0 +1,19 @@
+thava-c-abi 2
+target win-x64
+library fixture.dll
+fn fixture_check fixture_check bool ptr bool
+fn fixture_mixed fixture_mixed f32 i32 f32 f64 str f32 f64
+fn fixture_mode fixture_mode i8 i8
+fn fixture_pointer fixture_pointer ptr
+fn fixture_reset fixture_reset void
+fn fixture_signed fixture_signed i32 i32
+fn fixture_size fixture_size u64 i32 i32 i32 i32 i32 i32 i32 i32 u64
+fn fixture_u64 fixture_u64 u64 u64
+fn fixture_unsigned fixture_unsigned u32
+fn fixture_wide fixture_wide u32 u32
+const FIXTURE_FLAGS 36
+const FIXTURE_LARGE 1099511627776
+const FIXTURE_NEGATIVE -5
+const FIXTURE_OFF -9
+const FIXTURE_ON 7
+const FIXTURE_WIDE 4000000000

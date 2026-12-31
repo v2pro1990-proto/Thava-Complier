@@ -1,0 +1,65 @@
+@cattach "bridge.thdmeta" as "abi"
+
+<int> func leaf(<int> mode) {
+    <int> digit = 5
+    defer abi.bridge_mark(digit)
+    return abi.bridge_origin(mode)
+}
+
+class Relay {
+    <int> digit = 6
+
+    <int> func middle(<int> mode) {
+        defer abi.bridge_mark(locvar.digit)
+        <int> local = 7
+        defer abi.bridge_mark(local)
+        return abi.bridge_relay(leaf, mode)
+    }
+}
+
+func main() {
+    <Relay> relay = Relay()
+    <int> mode = 0
+    while mode < 5 {
+        abi.bridge_reset()
+        try {
+            <int> result = relay.middle(mode)
+            cons.out("result", result, abi.bridge_trace())
+        } except RuntimeError {
+            abi.bridge_mark(9)
+        }
+        cons.out("done", abi.bridge_trace())
+        mode += 1
+    }
+}
+
+func nested() {
+    defer abi.bridge_mark(8)
+    try {
+        try {
+            defer abi.bridge_mark(7)
+            abi.bridge_origin(1)
+        } except RuntimeError as message {
+            if message != "C++ DLL raised an MSVC exception." {
+                cons.out("unexpected exception message", message)
+            }
+            abi.bridge_mark(5)
+            abi.bridge_origin(2)
+        }
+    } except RuntimeError {
+        abi.bridge_mark(6)
+    }
+    cons.out("nested", abi.bridge_trace())
+}
+
+main()
+abi.bridge_reset()
+try {
+    <int> result = abi.bridge_inner_catch(leaf, 1)
+    cons.out("inner", result, abi.bridge_trace())
+} except RuntimeError {
+    cons.out("unexpected Thava handler")
+}
+abi.bridge_reset()
+nested()
+cons.out("deferred", abi.bridge_trace())

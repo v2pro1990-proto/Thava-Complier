@@ -1,0 +1,11 @@
+thava-c-abi 13
+target win-x64
+library flex_fixture.dll
+record FlexPacket 16 8 stamp u64 0 marker u8 8 payload flex:u8:0 9
+record FlexPoint 4 2 x i16 0 y u16 2
+record FlexRows 4 4 count u32 0 points flex:record:FlexPoint:0x2 4
+fn flex_fill_packet flex_fill_packet void ref:FlexPacket u32
+fn flex_fill_rows flex_fill_rows void ref:FlexRows u32
+fn flex_packet_layout flex_packet_layout i32
+fn flex_read_packet flex_read_packet u32 cref:FlexPacket u32
+fn flex_read_point flex_read_point i32 cref:FlexRows u32 u32

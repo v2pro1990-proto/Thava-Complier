@@ -9,7 +9,8 @@
 #include <iostream>
 #include <algorithm>
 #include <filesystem>
-#include "windows_controls_manifest.hpp"
+#include "windows_message_box_codegen.hpp"
+#include "cattach_abi_limits.hpp"
 
 class PeEmitter {
 public:
@@ -41,6 +42,39 @@ public:
         exportList.push_back({ name, textOffset });
     }
 
+    struct Amd64CppFrame {
+        struct State { int32_t parent; uint32_t cleanup = 0; };
+        struct StateAtIp { uint32_t offset; int32_t state; };
+        struct TryBlock {
+            int32_t first, last, catchState;
+            uint32_t catcher;
+            uint32_t begin, end, gnuLanding;
+            int32_t record;
+        };
+        // Language-specific data after the MSVC FuncInfo RVA.
+        static constexpr int gnuCleanup = 4, gnuCleanupBegin = 8, gnuCount = 12, gnuFirstTry = 16;
+        static constexpr int gnuTrySize = 16, gnuTryEnd = 4, gnuTryLanding = 8, gnuTryRecord = 12;
+        uint32_t handler = 0;
+        int32_t unwindHelp = 0;
+        std::vector<State> states;
+        std::vector<StateAtIp> ipMap;
+        std::vector<TryBlock> tries;
+    };
+
+    struct Amd64Prologue {
+        uint32_t begin;
+        std::vector<uint16_t> pushes{};
+        uint32_t allocation = 0;
+        uint8_t allocationEnd = 0;
+        uint8_t frame = 0;
+        uint8_t frameEnd = 0;
+        Amd64CppFrame cpp{};
+    };
+
+    void addAmd64Unwind(Amd64Prologue prologue, uint32_t end) {
+        amd64Unwind.push_back({std::move(prologue), end});
+    }
+
     struct ImportedFunc {
         std::string dllName;
         std::string funcName;
@@ -51,6 +85,11 @@ private:
     std::vector<uint8_t> textBytes;
     std::vector<uint8_t> rdataBytes;
     bool commonControlsV6 = false;
+    struct Amd64Unwind {
+        Amd64Prologue prologue;
+        uint32_t end;
+    };
+    std::vector<Amd64Unwind> amd64Unwind;
 
     // String literals and constants pool in .rdata
     // Map string content -> offset in rdataBytes
@@ -266,8 +305,15 @@ public:
         appendVal<uint32_t>(rdataBytes, rva);
     }
 
-    void appendImportThunk(uint32_t rva) {
-        if (rva) appendRdataRva(rva);
+    void appendImportThunk(uint64_t value) {
+        if (value >> 63) {
+            // Ordinals are immediate ILT/IAT values. Unlike name RVAs they
+            // must survive the import section's RVA fixups unchanged.
+            if (isI686) appendVal<uint32_t>(rdataBytes, (uint32_t{1} << 31) | (value & 0xffff));
+            else appendVal<uint64_t>(rdataBytes, value);
+            return;
+        }
+        if (value) appendRdataRva(static_cast<uint32_t>(value));
         else appendVal<uint32_t>(rdataBytes, 0);
         if (!isI686) appendVal<uint32_t>(rdataBytes, 0);
     }
@@ -284,7 +330,7 @@ public:
         struct FuncEntry {
             std::string dll;
             std::string name;
-            uint32_t hintNameRva = 0;
+            uint64_t thunk = 0;
             uint32_t iatRva = 0;
         };
 
@@ -295,16 +341,18 @@ public:
             if (it == importFuncs.end()) continue;
 
             for (const auto& fn : it->second) {
-                // 2-byte align for Hint/Name table
-                while (rdataBytes.size() % 2 != 0) rdataBytes.push_back(0);
-                uint32_t hnOffset = (uint32_t)rdataBytes.size();
-                appendVal<uint16_t>(rdataBytes, 0); // Hint = 0
-                appendBytes(rdataBytes, fn.c_str(), fn.size() + 1);
-
                 FuncEntry fe;
                 fe.dll = dll;
                 fe.name = fn;
-                fe.hintNameRva = rdataRva + hnOffset;
+                if (const auto ordinal = cAttachImportOrdinal(fn)) {
+                    fe.thunk = (uint64_t{1} << 63) | ordinal;
+                } else {
+                    // 2-byte align for Hint/Name table
+                    while (rdataBytes.size() % 2 != 0) rdataBytes.push_back(0);
+                    fe.thunk = rdataRva + static_cast<uint32_t>(rdataBytes.size());
+                    appendVal<uint16_t>(rdataBytes, 0); // Hint = 0
+                    appendBytes(rdataBytes, fn.c_str(), fn.size() + 1);
+                }
                 dllEntries[dll].push_back(fe);
             }
         }
@@ -318,7 +366,7 @@ public:
 
         for (const auto& pair : dllEntries) {
             iltRvas[pair.first] = rdataRva + static_cast<uint32_t>(rdataBytes.size());
-            for (const auto& entry : pair.second) appendImportThunk(entry.hintNameRva);
+            for (const auto& entry : pair.second) appendImportThunk(entry.thunk);
             appendImportThunk(0);
         }
 
@@ -334,7 +382,7 @@ public:
                 else
                     funcToIatRva.emplace(entry.name, slot);
                 qualifiedIatRvas[{pair.first, entry.name}] = slot;
-                appendImportThunk(entry.hintNameRva);
+                appendImportThunk(entry.thunk);
             }
             appendImportThunk(0);
         }
@@ -440,6 +488,105 @@ private:
     uint32_t iatSizeCached = 0;
     std::vector<uint32_t> rdataRvaFields;
 
+    uint32_t writeAmd64CppFrame(const Amd64CppFrame& cpp, uint32_t rdataRva) {
+        const auto here = [&] { return rdataRva + static_cast<uint32_t>(rdataBytes.size()); };
+        const auto write = [&](uint32_t value) { appendVal(rdataBytes, value); };
+        const uint32_t unwindMap = here();
+        for (const auto& state : cpp.states) {
+            write(state.parent);
+            write(state.cleanup ? textRva + state.cleanup : 0);
+        }
+        const uint32_t ipMap = here();
+        for (const auto& ip : cpp.ipMap) {
+            write(textRva + ip.offset);
+            write(ip.state);
+        }
+        const uint32_t handlers = here();
+        constexpr uint32_t handlerSize = 5 * sizeof(uint32_t);
+        for (const auto& scope : cpp.tries) {
+            write(0x40); // MSVC catch (...) with /EHs.
+            write(0);    // No type descriptor or destination object.
+            write(0);
+            write(textRva + scope.catcher);
+            write(0);    // Leaf catch funclet does not throw and needs no parent-frame slot.
+        }
+        const uint32_t tryMap = here();
+        for (size_t index = 0; index < cpp.tries.size(); ++index) {
+            const auto& scope = cpp.tries[index];
+            write(scope.first);
+            write(scope.last);
+            write(scope.catchState);
+            write(1);
+            write(handlers + static_cast<uint32_t>(index) * handlerSize);
+        }
+        const uint32_t info = here();
+        write(0x19930522); // __CxxFrameHandler3 FuncInfo.
+        write(static_cast<uint32_t>(cpp.states.size()));
+        write(unwindMap);
+        write(static_cast<uint32_t>(cpp.tries.size()));
+        write(cpp.tries.empty() ? 0 : tryMap);
+        write(static_cast<uint32_t>(cpp.ipMap.size()));
+        write(ipMap);
+        write(cpp.unwindHelp);
+        write(0); // No dynamic exception specification.
+        write(1); // EHs: ignore non-C++ exceptions during handler search.
+        return info;
+    }
+
+    std::pair<uint32_t, uint32_t> writeAmd64ExceptionDirectory(uint32_t rdataRva) {
+        if (isI686 || isArm64 || amd64Unwind.empty()) return {};
+        std::sort(amd64Unwind.begin(), amd64Unwind.end(), [](const auto& a, const auto& b) {
+            return a.prologue.begin < b.prologue.begin;
+        });
+        rdataBytes.resize(alignUp(rdataBytes.size(), 4), 0);
+        std::vector<uint8_t> table;
+        for (const auto& entry : amd64Unwind) {
+            const auto& frame = entry.prologue;
+            const uint32_t cppInfo = frame.cpp.states.empty() ? 0 : writeAmd64CppFrame(frame.cpp, rdataRva);
+            const auto unwindRva = rdataRva + static_cast<uint32_t>(rdataBytes.size());
+            std::vector<uint16_t> codes;
+            if (frame.frameEnd)
+                codes.push_back(frame.frameEnd | (3u << 8)); // UWOP_SET_FPREG
+            if (frame.allocation) {
+                if (frame.allocation <= 128) {
+                    codes.push_back(static_cast<uint16_t>(frame.allocationEnd | (2u << 8) |
+                        ((frame.allocation / 8 - 1) << 12))); // UWOP_ALLOC_SMALL
+                } else {
+                    codes.push_back(frame.allocationEnd | (1u << 8)); // UWOP_ALLOC_LARGE, scaled size
+                    codes.push_back(static_cast<uint16_t>(frame.allocation / 8));
+                }
+            }
+            codes.insert(codes.end(), frame.pushes.rbegin(), frame.pushes.rend());
+            rdataBytes.push_back(cppInfo ? 0x19 : 1); // Version 1, optional EHANDLER | UHANDLER.
+            rdataBytes.push_back(std::max(frame.frameEnd, frame.allocationEnd));
+            rdataBytes.push_back(static_cast<uint8_t>(codes.size()));
+            rdataBytes.push_back(frame.frame);
+            for (uint16_t code : codes) appendVal(rdataBytes, code);
+            rdataBytes.resize(alignUp(rdataBytes.size(), 4), 0);
+            if (cppInfo) {
+                appendVal(rdataBytes, textRva + frame.cpp.handler);
+                appendVal(rdataBytes, cppInfo);
+                const auto& cpp = frame.cpp;
+                const auto cleanup = cpp.states.front().cleanup;
+                appendVal<uint32_t>(rdataBytes, cleanup ? textRva + cleanup : 0);
+                appendVal<uint32_t>(rdataBytes, textRva + cpp.ipMap.front().offset);
+                appendVal<uint32_t>(rdataBytes, static_cast<uint32_t>(cpp.tries.size()));
+                for (const auto& scope : cpp.tries) {
+                    appendVal<uint32_t>(rdataBytes, textRva + scope.begin);
+                    appendVal<uint32_t>(rdataBytes, textRva + scope.end);
+                    appendVal<uint32_t>(rdataBytes, textRva + scope.gnuLanding);
+                    appendVal<int32_t>(rdataBytes, scope.record);
+                }
+            }
+            appendVal(table, textRva + frame.begin);
+            appendVal(table, textRva + entry.end);
+            appendVal(table, unwindRva);
+        }
+        const uint32_t tableRva = rdataRva + static_cast<uint32_t>(rdataBytes.size());
+        rdataBytes.insert(rdataBytes.end(), table.begin(), table.end());
+        return {tableRva, static_cast<uint32_t>(table.size())};
+    }
+
 public:
     void requireCommonControlsV6() { commonControlsV6 = true; }
 
@@ -469,6 +616,7 @@ public:
             appendBytes(rdataBytes, manifest.data(), manifest.size());
         }
 
+        const auto [exceptionRva, exceptionSize] = writeAmd64ExceptionDirectory(rdataRva);
         uint32_t textVirtualSize  = (uint32_t)textBytes.size();
         uint32_t textRawSize      = (uint32_t)alignUp(textVirtualSize == 0 ? 1 : textVirtualSize, FILE_ALIGN);
         uint32_t rdataVirtualSize = (uint32_t)rdataBytes.size();
@@ -587,6 +735,7 @@ public:
         writeDirectory(0, exportRvaCached, exportSizeCached);
         writeDirectory(1, idtRvaCached, idtSizeCached);
         if (resourceRva) writeDirectory(2, resourceRva, resourceSize);
+        if (exceptionRva) writeDirectory(3, exceptionRva, exceptionSize);
         if (hasRelocations) writeDirectory(5, relocRva, relocVirtualSize);
         writeDirectory(12, iatRvaCached, iatSizeCached);
 

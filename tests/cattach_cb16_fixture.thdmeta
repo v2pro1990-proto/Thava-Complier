@@ -1,0 +1,16 @@
+thava-c-abi 16
+target win-x64
+library cb16_fixture.dll
+record __m128 16 16 x f32 0 y f32 4 z f32 8 w f32 12
+record CallbackPair 32 16 first record:__m128 0 second record:__m128 16
+fntype LeafFn fnptr:i64,i64
+fntype FactoryFn fnptr:fnref:LeafFn,fnref:LeafFn,i64
+fntype PairFn fnvec:hva:CallbackPair,i32,hva:CallbackPair,f32,f32,f32,f32
+fntype VariadicFn fnvar:f64,i32
+fn cb16_get_factory cb16_get_factory fnref:FactoryFn
+fn cb16_get_pair cb16_get_pair fnref:PairFn
+fn cb16_get_sum cb16_get_sum fnref:VariadicFn
+fn cb16_invoke_factory cb16_invoke_factory i64 cbref:FactoryFn cbref:LeafFn i64
+vcfn cb16_invoke_pair cb16_invoke_pair@@40 hva:CallbackPair cbref:PairFn hva:CallbackPair
+fn cb16_run_workers cb16_run_workers i64 i64
+fn cb16_set_worker cb16_set_worker i32 cbref:LeafFn

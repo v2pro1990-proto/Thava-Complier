@@ -1,19 +1,132 @@
 #pragma once
 
-#include "random_runtime_data.hpp"
-
-#include "linux_message_box_data.hpp"
-
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <vector>
+#include "runtime_data.hpp"
 #include "windows_message_box_codegen.hpp"
-
-#include "elf_i686_emitter.hpp"
-#include "i686_encoder.hpp"
-#include "i686_runtime_data.hpp"
-#include "i686_os_ops.h"
-#include "i686_value_kinds.h"
+#include "elf_emitter.hpp"
+#include "i686_runtime_abi.h"
 #include "unicode_case.hpp"
 #include <stdexcept>
 
+// i686 instruction encoder.
+namespace i686 {
+
+enum Reg : uint8_t { EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI };
+enum Alu : uint8_t { Add, Or, Adc, Sbb, And, Sub, Xor, Cmp };
+enum Cond : uint8_t { Below = 2, AboveEqual, Equal, NotEqual, BelowEqual, Above,
+                      Sign, NotSign, Less = 12, GreaterEqual, LessEqual, Greater };
+
+class Encoder {
+    struct Branch { size_t displacement, label; };
+    std::vector<size_t> labels;
+    std::vector<Branch> branches;
+
+    void modrm(uint8_t mode, uint8_t field, Reg operand) {
+        bytes({uint8_t((mode << 6) | (field << 3) | operand)});
+    }
+    void address(uint8_t field, Reg base, int32_t displacement) {
+        const bool noDisplacement = displacement == 0 && base != EBP;
+        const bool smallDisplacement = displacement >= -128 && displacement <= 127;
+        modrm(noDisplacement ? 0 : smallDisplacement ? 1 : 2, field, base);
+        if (base == ESP) bytes({0x24});
+        if (noDisplacement) return;
+        if (smallDisplacement) bytes({static_cast<uint8_t>(displacement)});
+        else word(displacement);
+    }
+    void branchTo(size_t label) {
+        branches.push_back({code.size(), label});
+        word(0);
+    }
+    size_t displacementFixup(Reg dest, Reg base) {
+        modrm(2, dest, base);
+        if (base == ESP) bytes({0x24});
+        const size_t offset = code.size();
+        word(0);
+        return offset;
+    }
+
+public:
+    std::vector<uint8_t> code;
+
+    void bytes(std::initializer_list<uint8_t> values) {
+        code.insert(code.end(), values);
+    }
+    void word(uint32_t value) {
+        for (int i = 0; i < 4; ++i) code.push_back(uint8_t(value >> (8 * i)));
+    }
+    void patch(size_t at, uint32_t value) {
+        for (int i = 0; i < 4; ++i) code.at(at + i) = uint8_t(value >> (8 * i));
+    }
+
+    size_t label() { labels.push_back(size_t(-1)); return labels.size() - 1; }
+    void bind(size_t label) { labels.at(label) = code.size(); }
+    void bindAt(size_t label, size_t offset) { labels.at(label) = offset; }
+    size_t offset(size_t label) const { return labels.at(label); }
+    bool resolveBranches() {
+        for (const auto& branch : branches) {
+            const auto target = labels.at(branch.label);
+            if (target == size_t(-1)) return false;
+            patch(branch.displacement, uint32_t(target - (branch.displacement + 4)));
+        }
+        return true;
+    }
+    void jump(size_t label) { bytes({0xe9}); branchTo(label); }
+    void jumpReg(Reg target) { bytes({0xff}); modrm(3, 4, target); }
+    void jump(Cond cond, size_t label) { bytes({0x0f, uint8_t(0x80 + cond)}); branchTo(label); }
+    void call(size_t label) { bytes({0xe8}); branchTo(label); }
+    void callReg(Reg target) { bytes({0xff}); modrm(3, 2, target); }
+    size_t callImport() { bytes({0xff, 0x93}); const auto at = code.size(); word(0); return at; }
+    void ret() { bytes({0xc3}); }
+    void leave() { bytes({0xc9}); }
+    void syscall() { bytes({0xcd, 0x80}); }
+
+    void mov(Reg dest, Reg src) { bytes({0x89}); modrm(3, src, dest); }
+    void imm(Reg dest, uint32_t value) { bytes({uint8_t(0xb8 + dest)}); word(value); }
+    void load(Reg dest, Reg base, int32_t off = 0) { bytes({0x8b}); address(dest, base, off); }
+    void store(Reg base, int32_t off, Reg src) { bytes({0x89}); address(src, base, off); }
+    void loadByte(Reg dest, Reg base) { bytes({0x0f, 0xb6}); address(dest, base, 0); }
+    // Only the four low byte registers are available in 32-bit mode.
+    void storeByte(Reg base, Reg src) { bytes({0x88}); address(src, base, 0); }
+    void lea(Reg dest, Reg base, int32_t off) { bytes({0x8d}); address(dest, base, off); }
+    size_t loadWithDisplacementFixup(Reg dest, Reg base) {
+        bytes({0x8b});
+        return displacementFixup(dest, base);
+    }
+    size_t leaWithDisplacementFixup(Reg dest, Reg base) {
+        bytes({0x8d});
+        return displacementFixup(dest, base);
+    }
+    void push(Reg value) { bytes({uint8_t(0x50 + value)}); }
+    void pushImm(uint32_t value) {
+        if (value <= 127 || value >= 0xFFFFFF80u) {
+            bytes({0x6a, static_cast<uint8_t>(value)});
+        } else {
+            bytes({0x68});
+            word(value);
+        }
+    }
+    void pop(Reg value) { bytes({uint8_t(0x58 + value)}); }
+    void decrement(Reg base, int32_t off) { bytes({0xff}); address(1, base, off); }
+
+    void alu(Alu op, Reg dest, Reg src) { bytes({uint8_t(op * 8 + 1)}); modrm(3, src, dest); }
+    void alu(Alu op, Reg dest, uint32_t value) { bytes({0x81}); modrm(3, op, dest); word(value); }
+    void unary(uint8_t op, Reg value) { bytes({0xf7}); modrm(3, op, value); }
+    void shift(uint8_t op, Reg value, uint8_t count) { bytes({0xc1}); modrm(3, op, value); bytes({count}); }
+    void shiftCL(uint8_t op, Reg value) { bytes({0xd3}); modrm(3, op, value); }
+    void shiftPairCL(bool right, Reg dest, Reg src) {
+        bytes({0x0f, uint8_t(right ? 0xad : 0xa5)}); modrm(3, src, dest);
+    }
+    void imul(Reg dest, Reg src) { bytes({0x0f, 0xaf}); modrm(3, dest, src); }
+    void signExtend() { bytes({0x99}); } // CDQ
+    void signExtendWord() { bytes({0x0f, 0xbf, 0xc0}); }
+};
+
+} // namespace i686
+
+// i686 code generation.
 namespace i686 {
 
 // Thava's internal i686 convention uses EDX:EAX for scalar results and one
@@ -113,6 +226,7 @@ class Codegen {
     size_t randomIntEntry = 0;
     size_t randomRealEntry = 0;
     size_t randomSecureEntry = 0;
+    std::optional<size_t> bytesEntry;
     uint32_t randomState = UINT32_MAX;
     size_t allocateLabel = enc.label();
     bool allocatorUsed = false;
@@ -141,7 +255,8 @@ class Codegen {
     }
 
     static bool slotType(ThavaType type) {
-        return scalar(type) || collection(type) || type == ThavaType::CUSTOM || type == ThavaType::FUNC;
+        return scalar(type) || collection(type) || type == ThavaType::BYTES ||
+               type == ThavaType::CUSTOM || type == ThavaType::FUNC;
     }
 
     static uint32_t valueKind(ThavaType type) {
@@ -186,8 +301,7 @@ class Codegen {
     }
 
     void dataAddress(Reg reg, uint32_t offset) {
-        enc.lea(reg, EBX, 0);
-        dataFixups.push_back({enc.code.size() - 4, offset});
+        dataFixups.push_back({enc.leaWithDisplacementFixup(reg, EBX), offset});
     }
 
     void callWindows(const std::string& name) {
@@ -202,8 +316,7 @@ class Codegen {
     }
 
     void codeAddress(Reg reg, size_t label) {
-        enc.lea(reg, EBX, 0);
-        textFixups.push_back({enc.code.size() - 4, static_cast<uint32_t>(label)});
+        textFixups.push_back({enc.leaWithDisplacementFixup(reg, EBX), static_cast<uint32_t>(label)});
     }
 
     std::optional<size_t> messageBoxHook;
@@ -1098,8 +1211,7 @@ class Codegen {
 
     void loadOsImport(const char* library, const char* name, int32_t offset) {
         pe.addImport(library, name);
-        enc.load(EAX, EBX);
-        importFixups.emplace_back(enc.code.size() - 4, name);
+        importFixups.emplace_back(enc.loadWithDisplacementFixup(EAX, EBX), name);
         enc.store(ESP, offset, EAX);
     }
 
@@ -1727,7 +1839,78 @@ class Codegen {
         return ThavaType::BOOL;
     }
 
+    void emitBytes(BytesOperation op, std::initializer_list<ASTNode*> args) {
+        if (!bytesEntry) bytesEntry = enc.label();
+        allocatorUsed = true;
+        enc.alu(Sub, ESP, bytesRequestSize);
+        int32_t slot = 8;
+        for (auto* arg : args) {
+            expression(arg);
+            storeArgument(slot);
+            slot += 8;
+        }
+        integer(0);
+        for (; slot <= 24; slot += 8) storeArgument(slot);
+        storeArgument(32);
+        storeArgument(40);
+        for (int i = 0; i < 5; ++i) storeArgument(56 + 8 * i);
+        integer(static_cast<unsigned>(op));
+        storeArgument(0);
+        codeAddress(EAX, allocateLabel);
+        enc.store(ESP, 32, EAX);
+        enc.store(ESP, 40, EBX);
+        if (windows && bytesFileOperation(op)) {
+            const char* names[] = {"fopen", "fread", "fwrite", "ferror", "fclose"};
+            for (int i = 0; i < 5; ++i) loadOsImport("msvcrt.dll", names[i], 56 + 8 * i);
+        }
+        enc.push(ESP);
+        enc.call(*bytesEntry);
+        enc.alu(Add, ESP, 4);
+        const auto success = enc.label();
+        enc.alu(Cmp, EAX, 0);
+        enc.jump(Equal, success);
+        enc.alu(Add, ESP, bytesRequestSize);
+        for (int i = 1; i < 4; ++i) {
+            const auto next = enc.label();
+            enc.alu(Cmp, EAX, i);
+            enc.jump(NotEqual, next);
+            LiteralNode message(bytesErrors[i], ThavaType::STRING);
+            raiseException(&message);
+            enc.bind(next);
+        }
+        LiteralNode message(bytesErrors[4], ThavaType::STRING);
+        raiseException(&message);
+        enc.bind(success);
+        enc.load(EAX, ESP, 48);
+        enc.load(EDX, ESP, 52);
+        enc.alu(Add, ESP, bytesRequestSize);
+    }
+
     ThavaType expression(ASTNode* node) {
+        if (auto* value = dynamic_cast<BytesLiteralNode*>(node)) {
+            stringValue(value->nativeData());
+            return ThavaType::BYTES;
+        }
+        if (auto* bytes = dynamic_cast<BytesCallNode*>(node)) {
+            const auto& args = bytes->args;
+            if (args.size() == 1) emitBytes(bytes->operation, {args[0].get()});
+            else if (args.size() == 2) emitBytes(bytes->operation, {args[0].get(), args[1].get()});
+            else emitBytes(bytes->operation, {args[0].get(), args[1].get(), args[2].get()});
+            return bytes->resultType();
+        }
+        if (auto* join = dynamic_cast<BinaryOpNode*>(node); join && join->bytesJoin) {
+            emitBytes(BytesOperation::Join, {join->left.get(), join->right.get()});
+            return ThavaType::BYTES;
+        }
+        if (auto* index = dynamic_cast<IndexNode*>(node); index && index->bytesIndex) {
+            emitBytes(BytesOperation::Index, {index->base.get(), index->indexExpr.get()});
+            return ThavaType::INT;
+        }
+        if (auto* len = dynamic_cast<LenNode*>(node); len && len->bytesSize) {
+            emitBytes(BytesOperation::Size, {len->arg.get()});
+            return ThavaType::INT;
+        }
+
         if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
             const bool names = test->tested == ThavaType::UNKNOWN;
             if (!test->members.empty())
@@ -2444,7 +2627,31 @@ class Codegen {
             }
             printText("\x1b[2J\x1b[H");
         } else if (auto out = dynamic_cast<ConsOutNode*>(node)) {
-            printLine(out->getExpr(), out->getEnding());
+            if (!out->usePreparedOutput()) {
+                printLine(out->getExpr(), out->getEnding());
+            } else {
+                struct Value {
+                    int32_t slot;
+                    ThavaType type;
+                    bool unsignedValue;
+                };
+                const auto bytes = static_cast<int32_t>((out->values.size() + out->options.size()) * 8);
+                enc.alu(Sub, ESP, bytes);
+                int32_t slot = 0;
+                out->writePrepared([&](ASTNode* value) {
+                    const auto type = expression(value);
+                    const Value captured{slot, type, value->unsignedBits != 0};
+                    enc.store(ESP, slot, EAX);
+                    enc.store(ESP, slot + 4, EDX);
+                    slot += 8;
+                    return captured;
+                }, [&](const Value& value) {
+                    enc.load(EAX, ESP, value.slot);
+                    enc.load(EDX, ESP, value.slot + 4);
+                    print(value.type, value.unsignedValue);
+                }, [&](const std::string& text) { printText(text); });
+                enc.alu(Add, ESP, bytes);
+            }
         } else if (auto ret = dynamic_cast<ReturnNode*>(node)) {
             if (inDefer) unsupported("Returning from a deferred action");
             if (!currentFunction) unsupported("Return outside a function");
@@ -3731,6 +3938,11 @@ public:
             enc.code.resize((enc.code.size() + 15) & ~size_t{15});
             enc.bindAt(*linuxMessageBoxEntry, enc.code.size() + i686Entry);
             enc.code.insert(enc.code.end(), std::begin(linux_message_box::i686), std::end(linux_message_box::i686));
+        }
+        if (bytesEntry) {
+            const auto base = enc.code.size();
+            enc.bindAt(*bytesEntry, base + bytes_runtime::i686Entry);
+            enc.code.insert(enc.code.end(), std::begin(bytes_runtime::i686), std::end(bytes_runtime::i686));
         }
         if (scalarRandomState) {
             using namespace random_runtime;

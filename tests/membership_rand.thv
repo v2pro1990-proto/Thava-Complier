@@ -11,6 +11,14 @@
 <bl> noNumber = 7 in numbers
 <bl> word = blue in words
 <bl> noWord = green in words
+<bl> listMissing = 7 not in numbers
+<bl> avaMissing = "ava" not in "thavac"
+<bl> uppercaseMissing = "AVA" not in "thavac"
+<bl> emptyMissing = "" not in ""
+if missing not in text and !avaMissing {
+    cons.out("not in branch")
+}
+cons.out("@{listMissing} @{avaMissing} @{uppercaseMissing} @{emptyMissing}")
 <dbl> sample = rand()
 <bl> sampleRange = sample >= 0.0 and sample <= 1.0
 <int> fixed = randint(-4, -4)

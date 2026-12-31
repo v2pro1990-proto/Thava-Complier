@@ -37,9 +37,11 @@ def verify(generator, dll, target):
         assert selected[:3] == ["thava-c-abi 2", *explicit[1:3]]
         assert {line.split()[1] for line in selected if line.startswith("fn ")} == {
             "fixture_signed", "fixture_unsigned", "fixture_mixed", "fixture_pointer",
-            "fixture_check", "fixture_reset", "fixture_mode", "fixture_wide",
+            "fixture_check", "fixture_reset", "fixture_mode", "fixture_wide", "fixture_u64", "fixture_size",
         }
         assert "const FIXTURE_FLAGS 36" in selected
+        assert "fn fixture_u64 fixture_u64 u64 u64" in selected
+        assert "fn fixture_size fixture_size u64 i32 i32 i32 i32 i32 i32 i32 i32 u64" in selected
         alias = generate("fixture_alias=fixture_signed")
         assert alias == [*explicit[:3], "fn fixture_alias fixture_signed i32 i32"]
         combined = generate("fixture_alias=fixture_signed", "--all-exports", "--constant", "FIXTURE_FLAGS")
@@ -52,24 +54,37 @@ def verify(generator, dll, target):
         generate("--all-exports", selected_target=wrong, error="expected a Windows")
 
         header.write_text('extern "C" int fixture_signed(int, ...);\n', encoding="utf-8")
-        generate("--all-exports", error="fixture_signed: expected an external C-ABI function")
+        if target == "win-x64":
+            assert generate("--all-exports") == [
+                "thava-c-abi 7", *explicit[1:3], "fn fixture_signed fixture_signed i32 i32 ...",
+            ]
+        else:
+            generate("--all-exports", error="variadic C functions require win-x64")
+        header.write_text('extern "C" int fixture_signed(long double, ...);\n', encoding="utf-8")
+        generate("--all-exports", error="fixture_signed:")
         generate("--all-exports", "--skip-unsupported", error="no supported functions remain")
         generate("--skip-unsupported", error="--skip-unsupported requires --all-exports")
         header.write_text(
             'struct Unsupported { unsigned long long field : 40; };\n'
-            'extern "C" int fixture_signed(int, ...);\n'
+            'extern "C" int fixture_signed(long double);\n'
             'extern "C" Unsupported fixture_unsigned();\n'
             'extern "C" bool fixture_check(const void*, bool);\n',
             encoding="utf-8",
         )
         partial = generate("--all-exports", "--skip-unsupported", report=(
-            "skipped fixture_signed:", "(variadic function)",
+            "skipped fixture_signed: unsupported parameter 1",
+            "fixture.hpp:",
             "skipped fixture_unsigned: unsupported return type Unsupported",
             "imported 1 function(s), skipped 2 unsupported function(s)",
         ))
         assert partial == [*explicit[:3], "fn fixture_check fixture_check bool ptr bool"]
         generate("--all-exports", "--skip-unsupported", "fixture_unsigned",
                  error="fixture_unsigned: unsupported return type Unsupported")
+        if target == "win-x64":
+            header.write_text('extern "C" { extern int fixture_signed; }\n', encoding="utf-8")
+            generate("--variable", "fixture_signed", error="expected a named data export")
+            generate("--variable", "fixture_signed", library="absent.dll", error="requires a local DLL")
+            generate("--variable", error="--variable requires a name")
         header.write_text('extern "C" int unknown(int);\n', encoding="utf-8")
         generate("--all-exports", error="no DLL exports match")
 

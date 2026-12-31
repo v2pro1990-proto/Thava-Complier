@@ -1,0 +1,10 @@
+thava-c-abi 15
+target win-x64
+library namedptr_fixture.dll
+fntype ScaleFn fnptr:f64,f32,i32
+record FnHolder 16 8 tag u32 0 action fnref:ScaleFn 8
+fntype OtherFn fnptr:i32,i32
+fn named_address named_address fnaddr i32
+fn named_get named_get fnref:ScaleFn
+fn named_holder named_holder record:FnHolder
+fn named_invoke named_invoke f64 cbref:ScaleFn f32 i32

@@ -204,8 +204,12 @@ public:
             xor_r32(dst, dst);
             return;
         }
-        // If fits in 32-bit signed: mov r/m64, imm32 (sign extended) -> 7 bytes
-        if (imm >= -2147483648LL && imm <= 2147483647LL) {
+        // A 32-bit register write zero-extends into its 64-bit register.
+        if (imm > 0 && imm <= 0xFFFFFFFFLL) {
+            if (dst >= 8) emit8(0x41);
+            emit8(0xB8 + (dst & 7));
+            emit32(static_cast<uint32_t>(imm));
+        } else if (imm >= -2147483648LL && imm < 0) {
             emit8(makeRex(true, false, false, dst >= 8));
             emit8(0xC7);
             emit8(makeModRm(3, 0, dst & 7));
@@ -244,7 +248,7 @@ public:
         }
     }
 
-    // mov dst, [base + disp] (general register base, no SIB if base != RSP/R12)
+    // mov dst, [base + disp] (general register base)
     void mov_rm(Reg dst, Reg base, int32_t disp) {
         if (base == RBP || base == R13) {
             emit8(makeRex(true, dst >= 8, false, base >= 8));
@@ -263,11 +267,14 @@ public:
         emit8(0x8B);
         if (disp == 0 && (base & 7) != 5) {
             emit8(makeModRm(0, dst & 7, base & 7));
+            if ((base & 7) == 4) emit8(0x24); // no index, RSP/R12 base
         } else if (disp >= -128 && disp <= 127) {
             emit8(makeModRm(1, dst & 7, base & 7));
+            if ((base & 7) == 4) emit8(0x24); // no index, RSP/R12 base
             emit8((uint8_t)(int8_t)disp);
         } else {
             emit8(makeModRm(2, dst & 7, base & 7));
+            if ((base & 7) == 4) emit8(0x24); // no index, RSP/R12 base
             emit32(disp);
         }
     }
@@ -420,6 +427,15 @@ public:
             emit8(makeModRm(2, dst & 7, 5)); // mod=10, rm=5 (RBP)
             emit32(disp);
         }
+    }
+
+    // lea dst, [RSP + small disp]
+    void lea_rm_rsp(Reg dst, int8_t disp) {
+        emit8(makeRex(true, dst >= 8, false, false));
+        emit8(0x8D);
+        emit8(makeModRm(1, dst & 7, 4));
+        emit8(0x24); // No index, RSP base.
+        emit8(static_cast<uint8_t>(disp));
     }
 
     // --- Arithmetic & Logic ---
@@ -925,6 +941,32 @@ public:
         emit8(0x5A);
         emit8(makeModRm(3, dst & 7, src & 7));
     }
+
+    void movups_mem(Xmm xmm, Reg base, int32_t disp, bool store, bool wide) {
+        if (wide) {
+            emit8(0xC4);
+            // VEX map 0F, with inverted R/X/B, unused vvvv and L=1.
+            emit8(0x41 | (xmm < 8 ? 0x80 : 0) | (base < 8 ? 0x20 : 0));
+            emit8(0x7C);
+        } else {
+            if (xmm >= 8 || base >= 8) emit8(makeRex(false, xmm >= 8, false, base >= 8));
+            emit8(0x0F);
+        }
+        emit8(store ? 0x11 : 0x10);
+        const auto rm = base & 7;
+        const uint8_t mode = disp == 0 && rm != 5 ? 0 : (disp >= -128 && disp <= 127 ? 1 : 2);
+        emit8(makeModRm(mode, xmm & 7, rm));
+        if (rm == 4) emit8(0x24);  // SIB with no index.
+        if (mode == 1) emit8(static_cast<uint8_t>(disp));
+        else if (mode == 2) emit32(disp);
+    }
+
+    void movups_rm(Xmm dst, Reg base, int32_t disp, bool wide) { movups_mem(dst, base, disp, false, wide); }
+    void movups_mr(Reg base, int32_t disp, Xmm src, bool wide) { movups_mem(src, base, disp, true, wide); }
+
+    void vzeroupper() { emit8(0xC5); emit8(0xF8); emit8(0x77); }
+    void cpuid() { emit8(0x0F); emit8(0xA2); }
+    void xgetbv() { emit8(0x0F); emit8(0x01); emit8(0xD0); }
 
     // movss [base + disp], xmm_src (store 32-bit float)
     void movss_mr(Reg base, int32_t disp, Xmm src) {

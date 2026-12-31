@@ -1,5 +1,6 @@
 """Build the embedded Linux message box runtime for native and C++ targets."""
 from pathlib import Path
+from runtime_data_header import update_runtime_data
 import subprocess
 import tempfile
 
@@ -49,4 +50,4 @@ with tempfile.TemporaryDirectory() as temporary:
 
 body = (root / "linux_message_box.c").read_text(encoding="ascii")
 header.extend(['inline constexpr char cppSource[] = R"thava_msg(', body, ')thava_msg";', "}", ""])
-(root / "linux_message_box_data.hpp").write_text("\n".join(header), encoding="ascii")
+update_runtime_data(root, "linux_message_box", "\n".join(header))

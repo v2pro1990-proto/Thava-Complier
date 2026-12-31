@@ -4,6 +4,7 @@
   <Default Extension="pkgdef" ContentType="text/plain" />
   <Default Extension="json" ContentType="application/json" />
   <Default Extension="tmSnippet" ContentType="text/xml" />
+  <Default Extension="tmtheme" ContentType="text/xml" />
   <Default Extension="ico" ContentType="image/x-icon" />
   <Default Extension="zip" ContentType="application/zip" />
   <Default Extension="xml" ContentType="text/xml" />

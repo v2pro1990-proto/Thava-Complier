@@ -1,5 +1,6 @@
 """Generate the packed UTF-8 mappings from a fixed Unicode Character Database."""
 from pathlib import Path
+from runtime_data_header import update_runtime_data
 from urllib.request import urlopen
 
 VERSION = "17.0.0"
@@ -70,4 +71,4 @@ header.extend([
 ])
 root = Path(__file__).resolve().parents[1]
 source = root / "src" if (root / "src").is_dir() else root
-(source / "unicode_case_data.hpp").write_text("\n".join(header) + "\n", encoding="ascii")
+update_runtime_data(source, "unicode_case", "\n".join(header) + "\n")

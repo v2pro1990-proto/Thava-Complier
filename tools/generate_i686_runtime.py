@@ -1,5 +1,6 @@
 """Build the position-independent i686 runtime bytes with Linux GCC/binutils."""
 from pathlib import Path
+from runtime_data_header import update_runtime_data
 import subprocess
 import tempfile
 
@@ -49,4 +50,4 @@ header = [
 for i in range(0, len(code), 16):
     header.append("    " + ", ".join(f"0x{byte:02x}" for byte in code[i:i + 16]) + ",")
 header += ["};", "", *sorted(offsets), "", "} // namespace i686::runtime", ""]
-(src / "i686_runtime_data.hpp").write_text("\n".join(header), encoding="ascii")
+update_runtime_data(src, "i686_runtime", "\n".join(header))

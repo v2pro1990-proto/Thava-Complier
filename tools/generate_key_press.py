@@ -1,5 +1,6 @@
 """Build the embedded key.press runtime for native and C++ targets."""
 from pathlib import Path
+from runtime_data_header import update_runtime_data
 import subprocess
 import tempfile
 
@@ -52,4 +53,4 @@ with tempfile.TemporaryDirectory() as temporary:
 spec = (root / "key_press.h").read_text(encoding="ascii").removeprefix("#pragma once\n")
 body = (root / "key_press.c").read_text(encoding="ascii").removeprefix('#include "key_press.h"\n')
 header.extend(['inline constexpr char cppSource[] = R"key_press(', spec, body, ')key_press";', "}", ""])
-(root / "key_press_data.hpp").write_text("\n".join(header), encoding="ascii")
+update_runtime_data(root, "key_press", "\n".join(header))

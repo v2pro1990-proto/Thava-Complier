@@ -120,6 +120,28 @@ Thava uses angle brackets for type annotations. Write `<type> name = value` for 
 | Decimal | `<flr>` | | Base-10 decimal with up to 128 digits. |
 | Boolean | `<bl>` | `<bool>` | `true` or `false`. |
 | String | `<str>` | `<string>` | UTF-8 text. See [String Manipulation](#string-manipulation-str) for indexing and lengths. |
+| Byte buffer | `<bytes>` | | Raw binary data. See [Byte buffers](#byte-buffers-bytes). |
+
+### Byte buffers (`<bytes>`)
+
+`<bytes>` stores raw byte values from 0 through 255. Use `b"..."` for literals. Supported escapes are `\xNN`, `\0`, `\n`, `\r`, `\t`, `\"`, and `\\`. Unescaped UTF-8 source characters contribute their UTF-8 bytes. Byte literals do not interpolate values.
+
+```thava
+<bytes> packet = b"A\x00\xFF"
+<uint8> first = packet[0]
+<bytes> payload = packet.slice(1, 3) + b"\n"
+cons.out(payload.len())
+bytes.write("payload.bin", payload)
+<bytes> copy = bytes.read("payload.bin")
+cons.out(bytes.from_utf8("Chào").to_utf8())
+```
+
+Byte buffers are immutable. Indexing starts at zero. `slice(first, last)` includes `first` and excludes `last`. Invalid indices and ranges raise `RuntimeError`. Concatenation uses `+` or `+=`.
+
+`bytes.read(path)` reads the entire file as bytes. `bytes.write(path, value)` replaces the file and returns the number of bytes written. I/O failures raise `RuntimeError`.
+
+`bytes.from_utf8(text)` encodes a `<str>`. `.to_utf8()` decodes a buffer and raises `RuntimeError` for malformed UTF-8 or a NUL byte, because `<str>` cannot represent embedded NUL.
+
 
 Integer widths apply to declared values. Use `<int64>` to keep a value such as `5000000000` or a 64-bit native handle.
 
@@ -149,7 +171,7 @@ Decimal literals such as `1000000.25` start as `<dbl>`. When formatting finite r
 
 ### High-precision decimal (`<flr>`)
 
-A decimal literal used in an `<flr>` expression retains its base-10 digits. Integers can participate directly. Use `<flr>(text)` to parse a string in decimal notation, with an optional sign, or read a decimal directly with `key.input(<flr>, "Amount: ")`. A previously computed `<fl>` or `<dbl>` value cannot be promoted implicitly.
+A decimal literal used in an `<flr>` expression retains its base-10 digits. Integers can participate directly. Use `<flr>(text)` to parse a string in decimal notation, with an optional sign, or read it directly with `<flr> amount = key.input("Amount: ")`. A previously computed `<fl>` or `<dbl>` value cannot be promoted implicitly.
 
 ```thava
 <flr> exact = 0.1 + 0.2
@@ -265,7 +287,7 @@ A comma-separated `return a, b` produces a tuple in a `<tple>` function or in a 
 * `and`, `or`, `not` : Boolean logical conjunction, disjunction, and negation.
 * `==`, `!=` : Equality and inequality (supports deep equality for collections).
 * `<`, `<=`, `>`, `>=` : Relational comparisons.
-* `in` : Collection membership test (`if 3 in [1, 2, 3] { ... }`).
+* `in` tests collection membership or case-sensitive substring membership. `not in` negates the result. For example, `"ava" not in "thavac"` is `false`.
 
 ### Ternary Conditional Expression
 Thava supports Pythonic inline conditional expressions:
@@ -274,6 +296,19 @@ Thava supports Pythonic inline conditional expressions:
 ```
 
 ### String Manipulation & Interpolation
+Use three double quotes to write a multiline `<str>`. The value keeps
+indentation and leading and trailing newlines. A line ending written as CRLF
+in the source becomes a single newline in the string. Escapes and
+`@{expression}` work as in ordinary strings. One or two consecutive double
+quotes can appear directly in the body. Write `\"\"\"` for three literal double quotes.
+
+```thava
+<str> title = "Thava"
+<str> message = """Hello from "@{title}".
+  This line starts with two spaces."""
+cons.out(message)
+```
+
 Use `@{expression}` in a string literal to insert a value when the string is evaluated. Interpolated strings can initialize variables, be passed as arguments, be returned by functions, and appear in collections or input prompts. The expressions are evaluated once each, from left to right.
 
 ```thava
@@ -286,7 +321,7 @@ cons.out(message)
     return "@{name}: @{points} points"
 }
 
-<str> answer = key.input(<str>, "@{player}, continue? ")
+<str> answer = key.input("@{player}, continue? ")
 ```
 
 Use `\@{` to write a literal `@{`, and escape quotes inside the enclosing string as `\"`. String, numeric, boolean, and `none` values can be interpolated in string expressions. Formatting collections in string expressions depends on the backend.
@@ -860,11 +895,11 @@ cons.out(c.vendor_add(20, 22))
 
 Build with `thavac example.thv --target win-x64 --native -o example.exe` and place the matching DLL alongside the executable. Windows resolves the DLL and its named exports when starting the executable. Consumers need only Thava and the DLL with its runtime dependencies. The metadata sidecar and libclang are build inputs for their respective steps.
 
-The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Variadic functions, by-value structs, callbacks, unsigned 64-bit values and mangled C++ functions are outside this format. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
+The first format covers fixed signatures for unmangled C exports, including C++ declarations under `extern "C"`. It supports signed 8/16/32/64-bit and unsigned 8/16/32-bit integers, `bool`, `float`, `double`, pointer handles, `const char*` input as `<str>`, and `void` results. Use `<int64>` for pointers and unsigned 32-bit results that may exceed the signed `<int>` range. A pointer return uses a handle even when the C type points to characters. Standalone 64-bit unsigned parameters and results such as `uint64_t` and `size_t` use `u64`, with results exposed as `<uint64>`. Existing `u8`, `u16` and `u32` signatures keep their current Thava types. Version 17 adds selected decorated MSVC C++ exports on Native Windows x64. Static `.a` archives require a linker. Linux and Windows i686 native metadata imports are outside this version.
 
 The original header form of `@cattach` retains its C++ backend behavior. Use one import form per build. C ABI sidecars and Thava module sidecars both use `.thdmeta` and have distinct contents and directives.
 
-Enums in function signatures use their underlying C integer type. Existing ABI width rules apply, including the current restriction on unsigned 64-bit parameters and return values. To import a member's integer value from the header, pass `--constant MEMBER` before the optional Clang flags. Repeat this option for each member. Member names must be unambiguous and values must fit in a signed 64-bit integer. Use `<int64>` to store a value outside the signed 32-bit range.
+Enums in function signatures use their underlying C integer type. Enums used as parameters and return values can have unsigned 64-bit storage. To import a member's integer value from the header, pass `--constant MEMBER` before the optional Clang flags. Repeat this option for each member. Member names must be unambiguous and values must fit in a signed 64-bit integer. Use `<int64>` to store a value outside the signed 32-bit range.
 
 ```sh
 ./cattach-meta win-x64 vendor.h vendor.dll vendor.thdmeta vendor_set_mode --constant VENDOR_FAST
@@ -891,21 +926,664 @@ directly, assign it to a `<Color>` variable, or use `Color(24, 28, 38, 255)`.
 Previous sidecars with `rgba8` parameters also support these forms.
 
 Windows x64 supports passing and returning named C structs by value through
-version 4 or 5 metadata. The converter records the size, alignment, field types
+version 4 or newer metadata. The converter records the size, alignment, field types
 and field offsets. Version 5 adds named unions, embedded records, fixed arrays
-of scalar or pointer elements, and integer bit fields up to 32 bits. The layout
-limit is 64 bytes with alignment up to 16 bytes. Previous sidecar versions
-remain readable.
+of scalar, pointer, or named record elements, and integer bit fields up to
+32 bits. Unsigned 64-bit members, including `uint64_t` and 64-bit `size_t`, retain
+`<uint64>` semantics when read directly or through a fixed array index.
+Records can occupy up to 512 bytes with alignment up to 16 bytes. The converter
+records offsets and alignment for packed structs, including unaligned fields
+from `#pragma pack(1)` on Windows x64.
+Previous sidecar versions remain readable.
 
-Read a fixed array with a zero-based index such as `result.v[0]`. Indexes
+Read a fixed array with a zero-based index such as `result.v[0]` or
+`config.projection[0].m0`. Indexes
 outside the array raise a runtime error. C fills arrays returned by the DLL,
 and default-constructed records start with zeroed array storage. Bit fields
 support direct assignment with `=`. For a C union, a positional constructor
 initializes its first member. Set the intended member explicitly before sending
 the union to a C API that expects a particular member.
 
-Callbacks, variadic functions, arrays of records, multidimensional arrays
-and flexible array members remain outside these metadata formats.
+An array parameter declared as `T values[N]` uses the ABI of a pointer.
+The converter emits `str` for a const character buffer and `ptr` for other
+element types. The caller must provide enough storage for what the C function
+reads or writes.
+
+Windows x64 metadata version 6 supports pointers to complete named C records as
+parameters. Pass a matching Thava record to provide its address. DLL writes through
+a mutable pointer update that record, and a `const` binding is only accepted for
+a pointer to const. Pass `none` for a null record pointer. Opaque pointers, record
+pointer returns and scalar buffers use numeric handles. Pass a C pointer result
+or an explicit `<int64>` handle to a record-pointer parameter when the C API
+expects an address it previously returned, such as `UnloadImageColors`.
+The caller is responsible for the validity and lifetime of numeric handles.
+For a writable byte buffer,
+use `clib.alloc`, pass its handle and capacity, read it with `clib.peek_u8`, and
+call `clib.free_mem` after the DLL stops using it. The caller supplies the capacity
+specified by the C API.
+
+Version 6 also supports Windows x64 C callback parameters with fixed scalar
+signatures. Pass a locally defined Thava function by name, for example
+`lib.run(handler, userdata)`. Use `<int64>` for pointer arguments inside the
+callback and signed 64-bit values, or the matching unsigned width for an unsigned
+value. The callback address is stable for a given function and C signature, so it
+can be passed again to an unregister function. Use `none` when the C API accepts
+a null callback. A DLL can invoke a callback immediately, store it for later,
+or call it on one of its worker threads after Thava initializes. Keep the
+callback and its userdata alive until registration is cleared and all pending
+calls finish. Coordinate shared mutable state with the DLL. Handle Thava
+exceptions inside the callback. An unhandled exception terminates the process
+with the normal runtime diagnostic.
+
+Windows x64 metadata version 7 supports C variadic exports with at least one fixed
+parameter. Call them with regular Thava syntax. Extra `<fl>` values are promoted to
+C `double`, and booleans and narrow integers use the C integer promotions.
+Use `<int64>` or `<uint64>` when the C API expects 64-bit integers, `<str>` for
+C string pointers, and `none` for a null pointer. For printf-style functions,
+the arguments must match the format string. A metadata signature can use up to
+64 parameter slots, including any hidden parameters represented in the signature.
+
+Windows x64 metadata version 8 can import exported C variables for reading.
+Select each variable with `--variable NAME` or `--variable DECLARATION=EXPORT`.
+This option requires the matching local DLL. The converter checks that the
+symbol points to a readable data section. It accepts scalar integer, boolean
+and floating-point variables and pointer-valued variables. Array, struct,
+thread-local and forwarded data exports remain outside this support.
+
+```sh
+./cattach-meta win-x64 vendor.h ./vendor.dll vendor.thdmeta --variable vendor_counter
+```
+
+```thava
+@cattach "vendor.thdmeta" as "vendor"
+cons.out(vendor.vendor_counter)
+```
+
+Each access reads the current value from the DLL. C variables remain read-only
+in Thava. Use a DLL-provided function to change a C variable.
+
+To select a C++ variable or static data member, pass
+`--variable ALIAS=DECORATED_EXPORT`. With metadata version 26, a mutable C++
+declaration in a writable PE section supports plain assignment such as
+`vendor.counter = 10`. A const declaration or a read-only section permits reads
+only.
+
+For a constant-initialized C++ thread-local scalar on Windows x64, pass
+`--tls-variable ALIAS=DECORATED_EXPORT` instead. The converter verifies the
+local DLL and emits metadata version 29. MSVC and MinGW-w64 with native
+TLS can publish the TLS symbol as a DATA export in a module definition
+file. For MinGW-w64 emulated TLS,
+publish the `__emutls_v.` descriptor with DATA and link against the shared
+`libgcc_s_seh-1.dll`. Pass the decorated name of the C++ declaration to the
+converter. Each access resolves the calling thread's storage. A mutable
+declaration allows assignment, and a const declaration allows reads.
+
+Windows x64 metadata version 9 supports C `__vectorcall` exports with
+fixed scalar and pointer signatures. Version 10 adds 128-bit SIMD values and
+homogeneous vector aggregates (HVAs). Version 11 adds 256-bit AVX vectors and
+HVAs. The converter reads the decorated DLL
+export, and Thava calls it through the declaration name as usual.
+Use `DECLARATION=EXPORT` when the DLL exposes an alias.
+
+Thava exposes these vector types as imported records:
+
+| C type | Thava constructor | Fields |
+| --- | --- | --- |
+| `__m128` | `__m128(x, y, z, w)` | Four 32-bit floats |
+| `__m128d` | `__m128d(x, y)` | Two 64-bit floats |
+| `__m128i` | `__m128i(lo, hi)` | Two unsigned 64-bit lanes |
+| `__m256` | `__m256(x0, x1, x2, x3, x4, x5, x6, x7)` | Eight 32-bit floats |
+| `__m256d` | `__m256d(x, y, z, w)` | Four 64-bit floats |
+| `__m256i` | `__m256i(x, y, z, w)` | Four unsigned 64-bit lanes |
+
+An HVA uses the original C struct name. The converter accepts one to four
+contiguous vectors of the same type, as individual fields or fixed-size array
+fields. Thava can pass and return those structs by value and access their
+fields. Executing a call with 256-bit vectors requires AVX support from the
+CPU and operating system. Thava reports a runtime error if AVX is unavailable
+when the call is reached. The ABI uses AVX instructions for register transfers.
+The DLL determines any additional instruction set requirements for its code.
+SIMD arithmetic is handled by the imported functions.
+
+Windows x64 metadata version 12 adds fixed multidimensional array fields
+and C callbacks that take or return named structs and unions by value.
+
+Index a multidimensional array with one zero-based index for each dimension,
+for example `grid.cells[row][column].value`. Thava checks each dimension
+against its own bounds. Fixed array fields are read-only in Thava, and the
+DLL can fill or update the fields through a mutable record pointer.
+
+Declare a callback's record parameters and return value with the matching
+imported type name. Thava copies by-value inputs into its own records.
+Changes inside a callback therefore apply to its copy. Returning a record
+passes its bytes back according to the Windows x64 C ABI.
+
+Windows x64 metadata version 13 supports a final flexible array in a C struct.
+The first constructor argument sets the array capacity. The remaining
+arguments initialize fixed fields in declaration order. A declaration without
+an initializer or a constructor with no arguments gives zero capacity.
+
+```thava
+@cattach "flex.thdmeta" as "abi"
+<int> capacity = 128
+<FlexPacket> packet = FlexPacket(capacity, 0xFEDCBA9876543210, 7)
+abi.flex_fill_packet(packet, capacity)
+cons.out(packet.payload[127])
+```
+
+The converter preserves the fixed header size and the array's byte offset
+separately. Thava allocates zeroed storage and checks indexes against the
+constructor capacity, even if the DLL changes a count field in the header.
+For `T rows[][N]`, the capacity counts rows, and each inner index is checked
+against its fixed extent.
+
+Pass a flexible record to the DLL through a pointer parameter. Supply a count
+within the allocated capacity and keep ownership with Thava. DLL-owned pointers
+returned by C functions use numeric handles.
+
+With `--skip-unsupported`, the converter reports the function name, reason,
+and declaration location when available.
+
+Windows x64 C ABI metadata version 14 preserves the fixed signature of a
+function pointer returned by a C export. Use `.call(...)` directly on the
+export's result. Thava checks arguments against the C declaration, uses the
+declared return type, and raises `RuntimeError` on a null function pointer.
+
+```thava
+@cattach "vendor.thdmeta" as "vendor"
+<dbl> result = vendor.get_transform().call(3, 2.5)
+```
+
+With version 14 metadata, a returned address can also be stored as `<int64>`. A call needs the signature
+on the original import expression. Generic, unprototyped, and unsupported
+function-pointer returns are address handles. This includes the generic
+`void (*)(void)` shape used by SDL3.
+
+On Windows x64, pass `--function-type Name` to `cattach-meta` for each C
+function-pointer typedef you want to use as a Thava type. Version 15 metadata
+preserves the signature for assignments, function parameters and return values,
+and fields of imported C structs. Invoke the pointer with `.call(...)`.
+
+For example, a header that includes `windows.h` can also declare
+`typedef DWORD (WINAPI *ProcessIdFn)(void);`. Convert it with
+`--function-type ProcessIdFn` and include `GetProcAddress` and
+`GetModuleHandleA` among the exports.
+
+```thava
+@cattach "kernel32.thdmeta" as "win"
+<ProcessIdFn> get_id = ProcessIdFn(win.GetProcAddress(
+    win.GetModuleHandleA("kernel32.dll"), "GetCurrentProcessId"))
+cons.out(get_id.call())
+```
+
+The same explicit binding works with addresses from `SDL_LoadFunction`. Choose
+the typedef that matches the actual C function and keep its library loaded while
+the pointer is in use. A call through a null pointer raises `RuntimeError`.
+
+Version 16 extends selected typedefs to signatures that take or return other
+selected function pointers, plus `__vectorcall` typedefs for 128-bit and
+256-bit vectors and homogeneous vector aggregates. Pass `--function-type`
+for each typedef used by such a signature. Use the existing binding
+`Type(function)` with a locally defined Thava function to create a callback
+with that signature, then store it, pass it to the DLL or call it with
+`.call(...)`. Passing the function by name to a C parameter with that
+signature uses the same callback entry point.
+
+```thava
+<int64> func double_value(<int64> value) {
+    return value * 2
+}
+
+<TransformFn> transform = TransformFn(double_value)
+cons.out(transform.call(21))
+```
+
+A selected variadic C typedef can be called through `.call(...)`, with the
+usual C promotions for arguments after the fixed parameters. A Thava callback
+declares its fixed parameters and a final `<int64>`. For the standard Win64
+convention this is a borrowed pointer to the first unnamed argument slot.
+For GNU `sysv_abi` this is a borrowed SysV `va_list` address.
+
+#### Direct MSVC C++ imports on Windows x64
+
+Use `cattach-meta --list-cpp HEADER DLL` to list the C++ declarations whose
+decorated symbols match a local MSVC DLL. Select an overload by giving its
+symbol a Thava alias. The converter checks the header and DLL, then writes the
+exact symbol and ABI signature to a version 17 sidecar.
+
+```powershell
+cattach-meta --list-cpp cpp_fixture.hpp cpp_fixture.dll
+cattach-meta win-x64 cpp_fixture.hpp cpp_fixture.dll model.thdmeta 'mix_int=?mix@demo@@YAHHH@Z' 'mix_real=?mix@demo@@YANNM@Z' 'open_meter=??0BoostMeter@demo@@QEAA@H@Z' 'close_meter=??1BoostMeter@demo@@UEAA@XZ' --cpp-virtual 'score=?score@Meter@demo@@UEBAHH@Z'
+```
+
+```thava
+@cattach "model.thdmeta" as "model"
+cons.out(model.mix_int(20, 22), model.mix_real(4.5, 2.5))
+
+<int64> object = clib.alloc(model.open_meter_size)
+model.open_meter(object, 40)
+cons.out(model.score(object, 7))
+model.close_meter(object)
+clib.free_mem(object)
+```
+
+An instance method takes the object address as its first argument. A selected
+constructor exposes `<alias>_size` and `<alias>_align`. Allocate suitably
+aligned storage before construction and call the matching destructor before
+releasing caller-owned storage. Use the DLL's own release API for objects the
+DLL owns. C++ references are passed as address handles. Trivial C-compatible
+records can pass by value, and an instance method returning one uses the MSVC
+return buffer after the object pointer.
+
+For a class template specialization such as `std::string`, add
+`--cpp-lifetime std::string` to both `--list-cpp` and the conversion command.
+The tool locates the copy constructor and destructor for the instantiated
+type. Select the exported symbols using `ALIAS=EXPORT`. MSVC DLL authors
+can export an explicit instantiation. For MinGW-w64, use the matching
+`libstdc++-6.dll` where it exports the relevant members. The collector needs
+the matching standard-library headers. Allocate the storage from the
+generated size and alignment constants, copy into it and destroy each
+constructed object before freeing its storage.
+
+For a Windows x64 C++ function of the form `int consume(T)`, select the
+factory returning `T`, its copy and move constructors and its destructor.
+Add `--cpp-temporary consume=make,copy,move,destroy` to write v31 metadata.
+Calling `abi.consume(existingAddress)` copies the object into temporary
+storage. To move from an existing object, select the same export under
+a separate alias and use `--cpp-temporary-move` for that alias. The original
+object remains the caller's responsibility. Calling `abi.consume(abi.make())`
+constructs directly in the argument storage. The Native backend follows
+the toolchain's destruction convention when the call returns or throws.
+
+With metadata v32, `--cpp-capture CALL=RTTI_EXPORT` binds an export of
+the form `int call(const std::function<int(int)>&)`. The data export
+must point to the RTTI for the callable representation with fields
+`int (*invoke)(int, int)` and `long long value`. Thava passes a named
+`<int> func callback(<int> argument, <int> capture)` and a signed 32-bit
+capture as two arguments to `CALL`. The function object carries the
+capture by value, including when the C++ DLL copies or moves it.
+
+With metadata v33, `--cpp-observe THROW=RTTI_EXPORT,WHAT` adds a scoped
+typed handler to an exported `void THROW()`. The RTTI data export points to
+the exact thrown class and `WHAT` names its imported `const char* what()`
+member. Call `THROW` from Thava with a named handler accepting an
+`<int64>` object address and two `<str>` values for the ABI type name and
+`what()` text. Return 0 to handle the exception or a nonzero integer to
+rethrow it during the active C++ catch. A normal call returns 0 and a
+handled exception returns 1. The object address and `what()` text are
+borrowed for the duration of the handler. Exceptions of a different
+C++ type propagate. The tested profiles use the shared MSVC or MinGW-w64
+C++ runtime.
+
+Add `--cpp-array` when converting a Windows x64 C++ function that takes or
+returns `std::array<int, N>` by value. Native Thava accepts a list of signed
+32-bit integers in that argument and returns an ordinary `<lst>` for the C++
+array result. The current binding accepts extents from 1 through 64. It checks
+the list length and integer ranges before calling the DLL. The converter
+verifies the C++ layout and writes metadata version 30.
+
+An ordinary import calls the named implementation directly. Use
+`--cpp-virtual ALIAS=SYMBOL` for dynamic dispatch when the tool can verify
+the slot against the declaring class's exported MSVC vtable. Otherwise use
+`--cpp-virtual ALIAS=SLOT:SYMBOL` with the zero-based slot from the matching
+DLL's layout. Pass the address of the correct class subobject. The converter
+rejects an explicit slot when it contradicts a slot it can verify.
+
+Version 18 also supports MSVC C++ `__vectorcall` exports and methods with
+scalar, SIMD and homogeneous vector aggregate signatures. C++ variadic functions
+and methods use the default x64 convention with at least one declared parameter
+besides `this`. Extra arguments follow the C default promotions, including
+promotion of `<fl>` values to double.
+
+To import a function by ordinal, pass `DECLARATION=#ORDINAL` for a C
+declaration or `ALIAS=DECORATED#ORDINAL` for a C++ declaration. Supply the
+matching local DLL. The converter checks that the ordinal refers to a function
+or a forwarded export, and the generated PE imports the ordinal directly.
+The declaration determines the signature. Use the ordinal from that DLL's
+export table.
+
+```powershell
+cattach-meta win-x64 cpp_fixture.hpp cpp_fixture.dll numbered.thdmeta 'ord_c=#37' 'ord_cpp=?ord_cpp@demo@@YAHH@Z#42'
+```
+
+Version 19 adds these MSVC Windows x64 object ABI modes:
+
+- **Base subobjects.** Use `--cpp-this ALIAS=OFFSET` to adjust the incoming
+  object pointer before a direct or virtual call. For a virtual base, use
+  `--cpp-this ALIAS=VBPTR:ENTRY:OFFSET`. The first offset locates the vbptr
+  inside the object, and `ENTRY` is a byte offset into that vbtable. The signed
+  table entry is relative to the vbptr's address. The final offset applies
+  after finding the base. Take these offsets from the matching DLL's MSVC
+  class layout.
+- **Pointers to member functions.** Bind a prototype with
+  `ALIAS=DECORATED` and choose its MSVC representation with
+  `--cpp-member ALIAS=single`, `multiple`, `virtual:VBPTR`, or `general`.
+  Call `alias(object, member_pointer_address, args...)`. The address points
+  to the member pointer representation in DLL memory. The declared prototype
+  supplies the parameter and result types. Use the representation selected
+  by the DLL's compiler flags and inheritance model.
+- **Virtual-base lifetime.** A selected constructor with a virtual base
+  initializes the complete object. To destroy it through a virtual base,
+  select the destructor slot with `--cpp-virtual ALIAS=SLOT:SYMBOL` and
+  supply the matching receiver adjustment. This call runs the virtual
+  destructor in place. Release caller-owned storage separately.
+- **Nontrivial values.** Use `--cpp-value ALIAS` for supported MSVC indirect
+  object signatures. For a by-value parameter, allocate aligned storage and
+  construct or copy or move a fresh temporary into it before the call.
+  The normal MSVC call consumes and destroys that temporary. After return
+  the storage can be reused or freed. For an object returned by value, pass
+  an uninitialized output buffer first for free or static functions, or
+  immediately after the receiver for instance methods. The sidecar exposes
+  `<alias>_result_size` and `<alias>_result_align`. The caller owns the
+  returned object's lifetime and invokes its matching destructor.
+
+Use the exact headers, toolchain ABI and runtime configuration of the DLL for
+nontrivial types such as `std::string`. C++ exceptions must be handled inside
+the DLL.
+
+
+#### Additional Windows x64 C++ signatures
+
+- For an explicitly instantiated function template, pass a selector such as
+  `--cpp-template "math::twice<int>"` to both `--list-cpp` and the conversion
+  command. Select the decorated symbol listed for the instance with the usual
+  `ALIAS=EXPORT` argument. The converter checks that the DLL already exports it.
+- A small class with nontrivial copy or move through a member or base can use
+  `--cpp-value` and the same caller-supplied storage as other indirect objects.
+  For supported small classes with a user-provided ordinary constructor and
+  trivial copy and destruction, arguments use the native record representation.
+  An MSVC return that uses a hidden result buffer still requires `--cpp-value`.
+- Version 26 supports deleting destructors through a known vtable slot.
+  Use `--cpp-virtual ALIAS=SLOT:EXPORT --cpp-delete ALIAS` and select the
+  deleting slot for that DLL and compiler. The export identifies the virtual
+  destructor declaration. Call the alias on a DLL-owned object that can be
+  deleted through that receiver, and treat its address as invalid after the call.
+
+- The converter maps `wchar_t` and `char16_t` to `<uint16>`, `char8_t` to
+  `<uint8>`, and `char32_t` to `<uint32>`. Select `-- -std=c++20` for a header
+  that uses `char8_t`.
+- MSVC `long double` maps to `<dbl>`. MinGW-w64 x64 `long double` uses
+  `<Win64LongDouble>` to carry its 80-bit representation between DLL calls.
+  Use the DLL to compute with it or explicitly convert the result to `double`.
+  Thava preserves the payload and leaves the thread's x87 control word as it is.
+- If POD types in different C++ namespaces share a name, pass
+  `--record-alias first::Cell=FirstCell --record-alias second::Cell=SecondCell`
+  with the selected C++ exports. Use `<FirstCell>` and `<SecondCell>` in Thava.
+- Version 26 supports 128-bit SIMD in fixed, default-convention C++ free and
+  static member function signatures. For example, the argument `__m128` is
+  passed by address to a copy and a return value of that type arrives in XMM0.
+
+- Version 27 supports fixed-layout POD records up to 1,024 bytes with alignment
+  up to 64 bytes in native Windows x64 C++ by-value arguments and returns.
+  Win64 copies indirect arguments into aligned temporary storage and reserves
+  an aligned return buffer when required. A single expression is still subject
+  to the native frame limit for simultaneous stack temporaries.
+
+#### Base subobjects, C++ fields and callbacks on Windows x64
+
+- Use `--cpp-base ALIAS` with a decorated constructor or destructor export to
+  operate on an existing base subobject. On MSVC the converter clears the
+  hidden complete-object flag for a constructor with virtual bases. On MinGW
+  use `--list-cpp --mingw HEADER DLL --cpp-base` to find the C2 and D2 exports.
+  For a GNU base with virtual bases, pass the appropriate sub-VTT pointer
+  immediately after `this`. The most-derived object owns its virtual bases.
+- C++ functions can pass and return supported pointers to members by value.
+  Narrow representations use unsigned integers and wider ones use records
+  with opaque words. Import an incomplete MSVC layout with
+  `--cpp-member-value NAMESPACE::TYPEDEF` so Clang evaluates its size.
+- `--cpp-field ALIAS=CLASS::FIELD` emits `ALIAS_get(object)` and, for a mutable
+  field, `ALIAS_set(object, value)` for a public scalar or POD field of a
+  non-POD class. Supply a pointer to the declaring class subobject.
+- `--cpp-data-object ALIAS=TYPEDEF` computes a borrowed address to a mutable
+  nontrivial field through a data-member pointer. The address is valid while
+  the owner and field are alive. Use the exported C++ copy constructor and
+  assignment operator for object copies and assignments.
+- A locally defined callback for a named variadic function-pointer type takes
+  its fixed parameters followed by an `<int64>` handle to the first variadic
+  slot. Win64 uses 8-byte slots and applies the usual C promotions. Read a
+  promoted integer with `clib.peek32`. Read the IEEE binary64 bits of a
+  promoted float with `clib.peek64`. The handle is valid during the callback.
+- A fixed-signature named callback that returns a supported nontrivial C++
+  object maps to a Thava function with no return value. Its first parameter is
+  the caller's result address as `<int64>`. Construct the object there using
+  its exported constructor. The C++ caller owns destruction.
+- The [Win64 v28 ABI tests](../tests/cattach_cpp28_verify.py) also exercise
+  RTTI, downcasts, crosscasts and a typed C++ throw from Native Thava. These
+  examples use the matching C++ runtime entry points and type descriptors.
+  The MSVC cast needs the vfptr location for the source subobject. The GNU
+  throw uses allocation and type information from the same runtime.
+
+#### MinGW-w64 C++ DLLs and guarded exceptions
+
+Version 20 supports Win64 DLLs compiled with MinGW-w64 GCC. Select the GNU
+C++ ABI when listing or importing exports:
+
+```powershell
+cattach-meta --list-cpp --mingw model.hpp model.dll
+cattach-meta win-x64 model.hpp model.dll model.thdmeta --mingw 'mix=_ZN4demo3mixEii'
+```
+
+The converter reads the header using Clang's Windows GNU target. Supply the
+library's include paths and preprocessor definitions after `--` when needed.
+Use aliases to distinguish overloads. Constructor and destructor imports
+select the complete-object `C1` and `D1` entry points. Constructors expose
+the size and alignment of the object, including its virtual bases. Use
+`--cpp-this ALIAS=OFFSET` for a constant secondary-base adjustment and
+`--cpp-virtual ALIAS=SLOT:SYMBOL` for a method slot counted from that
+subobject's vtable address point. Use a complete destructor for destruction
+in place. Version 21 adds these GNU C++ ABI modes:
+
+- `--cpp-this ALIAS=vtable:ENTRY:OFFSET` reads a signed virtual-base offset
+  from `ENTRY` bytes before the current vtable address point, then applies
+  the final `OFFSET`. Supply the negative, eight-byte-aligned entry from
+  the class layout that matches the DLL. When dispatching through a virtual
+  base, the method slot is relative to that base's address point.
+- `--cpp-member ALIAS=itanium` calls a MinGW-w64 x64 member function pointer.
+  Pass the object address followed by the address of the member pointer
+  representation. The representation supplies the receiver adjustment and
+  the code address or virtual slot.
+- `--cpp-value ALIAS` supports indirect GNU by-value parameters and results.
+  Construct each argument temporary in aligned storage before calling.
+  The **caller** destroys the temporary and releases its storage after the
+  call. Result storage comes first for free or static functions and immediately
+  after the receiver in the Thava call to an instance method. The caller
+  destroys the returned object. Match the DLL's standard-library configuration.
+  For legacy libstdc++ `std::string`, pass `-- -D_GLIBCXX_USE_CXX11_ABI=0`
+  to the converter, along with any header search flags.
+- GNU `sysv_abi` supports `noexcept` free and static C++ functions on
+  Windows x64. Version 38 metadata covers POD structs with nested records
+  and fixed arrays, unions by value, and aggregate or variadic callbacks.
+  Select callback typedefs with `--function-type TYPEDEF` and pass
+  `--mingw`. A Thava variadic callback declares its fixed parameters and
+  a trailing `<int64>` containing a borrowed SysV `va_list` address. It can
+  pass the address to a compatible native function that reads the list.
+  The address is valid for the duration of that callback. Calling a variadic
+  function or pointer from Thava supports the existing scalar arguments
+  and C promotions for the unnamed arguments.
+
+To catch C++ exceptions, export a fixed-signature `extern "C" int ... noexcept`
+wrapper from the DLL and select it with `--cpp-guard NAME`. The header
+`tools/cattach_exception_guard.hpp` supplies `thava::cppGuard`:
+
+```cpp
+extern "C" __declspec(dllexport) int read_value(int input, int* output) noexcept {
+    return thava::cppGuard([&] { *output = compute_value(input); });
+}
+```
+
+Import it with `cattach-meta win-x64 model.hpp model.dll model.thdmeta read_value --cpp-guard read_value`.
+With a MinGW DLL, add `--mingw` immediately after the output filename if
+the sidecar also imports GNU C++ declarations. With a local DLL, `--all-exports`
+can discover the wrapper named by `--cpp-guard`. The converter checks that
+the wrapper is exported and has a supported signature even with
+`--skip-unsupported`. The guarded import returns
+`void` in Thava. Read results through output parameters after success.
+The DLL returns `0` on success, `1` for `std::exception`, and `2` for a
+nonstandard C++ exception. Thava turns a failure status into a catchable
+`RuntimeError` with a category message. The C++ runtime unwinds DLL frames
+and runs destructors before reporting failure. Keep the entire C++ throw path
+on the DLL side of the guard. OS exceptions and unwinding through generated
+Thava frames are outside this mechanism. Catch the translated error in the
+calling Thava function when its callers depend on `defer` cleanup.
+
+#### C++ pointers to data members
+
+For Win64 metadata version 22, select a C++ `using` alias or `typedef` with
+`--cpp-data ALIAS=NAMESPACE::TYPEDEF`. For example, given
+`using ScoreField = int Widget::*` in namespace `demo`, pass
+`--cpp-data score=demo::ScoreField`. Use `--mingw` when the header and DLL
+use the GNU C++ ABI.
+
+The converter exposes `alias_get(object, member_pointer_address)` and, for a
+mutable field type, `alias_set(object, member_pointer_address, value)`. The
+member pointer address must refer to stored C++ member-pointer bytes, such as
+the address published by a DLL getter. Pass an object compatible with the
+declared pointer owner. C++ can convert a base member pointer to a derived
+owner before publishing it, including when the member belongs to a secondary
+base. Thava applies the offset and reads or writes the field in Native code.
+
+Version 22 supports scalar fields in the GNU x64 offset representation and
+the four-byte MSVC representation for single or multiple inheritance.
+Version 24 adds the MSVC virtual and general representations. For the
+eight-byte virtual representation, the converter infers the virtual base
+pointer offset for simple owners without a vftable whose nonvirtual bases
+are nonempty POD classes with pointer-sized multiples and alignment at most
+eight bytes. For complex layouts, pass `--msvc-layout FILE` with a report
+generated by MSVC `cl /d1reportAllClassLayout` using the same flags and headers
+as the DLL. The converter matches the owner name and size and accepts a
+unique vbptr offset. Use `--cpp-data ALIAS=TYPEDEF@VBPTR` when the report is
+unavailable or ambiguous. The twelve-byte
+general representation carries this offset in the member-pointer bytes.
+Thava checks the object pointer, the storage address and the encoded null
+value before accessing the field.
+
+Version 24 also supports MSVC pointers to fixed-layout C-compatible record
+fields and fixed-size scalar array fields within the metadata size limits.
+Record getters return a copy. Array getters return a borrowed address that
+is valid while the field storage is alive. An array setter copies the full
+field size from a readable source address. A const field has only a getter.
+Version 25 adds these record and array accessors for the MinGW-w64 GNU
+data-member pointer representation, including a pointer adjusted to a
+secondary base.
+
+#### Combined C++ signatures on Windows x64
+
+Metadata version 23 adds support for these combinations:
+
+- Select an instance method with `--cpp-member ALIAS=MODEL` and
+  `--cpp-value ALIAS` to call through a member function pointer and receive
+  an indirect object result on MSVC or MinGW-w64. In Thava the call is
+  `alias(object, member_pointer_address, result_storage, args...)`.
+  The backend places the result buffer after the adjusted receiver for
+  MSVC and before it for MinGW.
+- On MSVC, `--cpp-value ALIAS` also supports the indirect object parameters
+  and results of a selected `__vectorcall` export. A free or static
+  function takes result storage first. A method takes it after the object
+  pointer. SIMD and homogeneous vector aggregate parameters keep their
+  `__vectorcall` register mapping.
+
+Version 24 accepts MSVC member function pointers with `__vectorcall` or
+the default variadic convention. The Thava-only pointer storage argument
+does not occupy a machine argument slot. For a variadic method the declared
+method must have a fixed parameter before `...`. The backend applies C
+default argument promotions to the extra arguments.
+
+Version 24 also accepts indirect 1-, 2-, 4- and 8-byte MSVC C++ values with
+a user-provided copy or move constructor and a trivial destructor.
+Construct argument temporaries in aligned storage. For nontrivial
+destructors, the MSVC callee destroys the parameter temporary and MinGW
+requires the caller to destroy it after return. The caller destroys any
+returned object that requires destruction.
+
+Version 25 supports variadic GNU member function pointers with at least
+one declared parameter before `...`. Use `--cpp-member ALIAS=itanium`.
+The call keeps the GNU receiver adjustment and applies default promotions
+to the extra arguments. Version 25 also accepts indirect small GNU values
+with a user-provided copy or move constructor and a trivial destructor
+when selected with `--cpp-value ALIAS`. The caller supplies the object
+storage, as it does for other GNU indirect values.
+
+#### C++ exceptions crossing Native Win64 frames
+
+The Windows x64 backend emits PE unwind records for generated Thava functions,
+class methods, and C callback thunks. A foreign C++ exception can propagate
+through those frames to a C++ handler. The test DLLs throw a typed C++ object
+and an integer through a Thava callback, class method, and user function, then
+verify the handler, both C++ destructors, and a subsequent callback. The MSVC
+and MinGW-w64 fixtures each use their own exception runtime.
+
+With `@cattach` in a Native Windows x64 program, an MSVC C++ exception
+can be caught as `RuntimeError` by Thava's `try`/`except`. The error message
+identifies an MSVC exception. Both standard and nonstandard C++ exception
+objects use that message. C++ handlers closer to the throw still take
+precedence. During unwind, C++ frames run their destructors and each
+Thava frame being left runs its active `defer` statements in LIFO order.
+A defer registered in the frame that catches the exception stays pending
+until that frame exits. MSVC then destroys the caught exception object
+before Thava enters the handler body. This path uses no `--cpp-guard`.
+
+MinGW-w64 x64 DLLs using GCC's SEH exception runtime also translate
+directly to `RuntimeError`, with the same destructor and defer behavior.
+Thava uses `__cxa_begin_catch` and `__cxa_end_catch` from the module that
+owns the exception. These entries are provided by shared libstdc++.
+A DLL with a statically linked C++ runtime can export those entries using a
+module-definition file. If they are private, generate version 35 metadata with
+`--mingw --cpp-private-eh` and the matching unstripped DLL. Thava verifies the
+loaded DLL's timestamp, image size, and an export's relative address before
+calling its private catch routines. Regenerate the sidecar after relinking the
+DLL. For a stripped DLL, pass `--mingw --cpp-private-eh-symbols ORIGINAL.dll`
+with the unstripped image from the same build. The converter compares mapped
+sections before accepting offsets from that image. When the matching symbol
+information is unavailable, export the catch routines or use `--cpp-guard`.
+
+Windows hardware exceptions are outside this translation. The Win64
+unwind records are independent of the `.thdmeta` version.
+
+#### Typed Win64 records for native DLLs
+
+Pass `--record STRUCT` to `cattach-meta` to emit a named C struct or union
+even when it appears only through a pointer. This uses C ABI metadata v37.
+A `const char*` field can be initialized from a Thava string. A pointer to
+another selected mutable record holds that record's address and field
+access follows it. Select named callback typedefs with
+`--function-type TYPEDEF` to initialize function-pointer fields with native
+Thava callbacks. Unselected callback fields are opaque addresses.
+
+For a CPython 3.14 extension, select `PyModuleDef`, `PyMethodDef`,
+`PyCFunction`, `METH_VARARGS` and `PYTHON_API_VERSION` from the headers.
+A named table record can embed contiguous `PyMethodDef` entries with a
+zero-initialized last entry. Set `definition.m_methods` to the first entry
+and pass `definition` to `PyModule_Create2`. Export `PyInit_<name>` from a
+Native `--lib -o <name>.pyd` build. Keep the definition, method table and
+strings alive while CPython retains them. The CI fixture imports and calls
+two methods from the resulting DLL on CPython 3.14 x64.
+
+#### Windows x64 ABI verification
+
+Run the fixture matrix in an x64 Visual Studio developer shell with Python and
+MinGW-w64 on the path. CI runs the same command with `--require-avx`.
+
+```powershell
+python tests/cattach_win64_matrix.py .\thavac.exe
+```
+
+For a real-library audit, supply a built converter and the SDL3 VC development
+package for x64. The audit resolves `windows.h` from the installed SDK, scans the
+current `kernel32.dll` and SDL3 exports, and compiles the probes using the generated
+sidecars. MSVC calls the same DLLs for the reference output. Supplying the
+converter also regenerates the MSVC fixture sidecars and compares them with the
+committed versions.
+
+```powershell
+python tests/cattach_win64_matrix.py .\thavac.exe --converter .\cattach-meta.exe --sdl3 C:\SDL3 --report-dir abi-report
+```
+
+The report counts functions matched between the headers and DLL exports, records
+the reason for each skipped signature, and lists the APIs actually executed at
+`-O0` and `-O3`. The probes cover SDL3 rectangles, floats, properties and a callback.
+The Windows SDK probe covers text, process handles, system info and time
+conversion. The conversion counts and the runtime probe counts measure different
+stages of verification. Use `--real-only` to rerun just the installed DLL probes.
 
 For Raylib, call `ray.GetMousePosition()` to receive a `<Vector2>`, use
 `Vector2(3, 4)` to construct one, and pass the value to `math.Vector2Length()`.
@@ -937,7 +1615,7 @@ c.drive(10)
 Thava comes equipped with built-in standard modules that provide essential runtime and operating system capabilities.
 
 ### `cons` (Console I/O)
-* `cons.out(expr)` writes one expression followed by a newline. Use `cons.out(expr, end="")` to stay on the same line, or supply any `<str>` expression as the ending. Use interpolation (`@{expression}`) to combine values. With no expression, `cons.out()` writes a newline and `cons.out(end="...")` writes just the supplied text.
+* `cons.out(value, ...)` prints values separated by a space and ends with a newline. Use `sep=` to choose a separator and `end=` to choose an ending. Both options take a `<str>` expression and follow the values in either order. `cons.out()` writes a newline and `cons.out(end="...")` writes just the supplied text.
 * `cons.clear()`: Clears the terminal screen and moves the cursor to the top-left corner (ANSI `ESC[2J ESC[H`). Takes no arguments and is only valid as a statement.
 
 ```thava
@@ -945,6 +1623,8 @@ Thava comes equipped with built-in standard modules that provide essential runti
 <int> count = 42
 cons.out("Hello @{name}, count: @{count}")
 cons.out("Interpolated: @{name} has @{count * 2} items")
+cons.out("Chu vi :", 42)
+cons.out("A", "B", sep=" / ", end="!\n")
 cons.out("Progress", end=": ")
 cons.out(count)
 ```
@@ -971,13 +1651,13 @@ cons.out(count)
   }
   ```
 
-* `key.input(<type>, prompt)`: Displays `prompt` to standard output and reads input from standard input, parsing it into the requested type `<int>`, `<fl>`, `<dbl>`, `<flr>`, `<bl>`, or `<str>`.
+* `key.input(prompt)` writes the prompt and reads a line. A typed variable, function parameter or return value can determine how to parse it as an integer, `<fl>`, `<dbl>`, `<flr>` or `<bl>`. With no such context, it returns `<str>`. Both legacy forms, `key.input(<type>"prompt")` and `key.input(<type>, "prompt")`, still use their explicit input type.
 * `key.input.upper(<str>, prompt)`: Reads a line of input and converts all characters to uppercase.
 * `key.input.lower(<str>, prompt)`: Reads a line of input and converts all characters to lowercase.
 * `key.input.title(<str>, prompt)` applies Unicode titlecase on native i686 and the C++ backend. Native x86-64 and ARM64 return the line unchanged for this form. To apply titlecase on every backend, use `key.input(<str>, prompt).title()`.
 
 ```thava
-<int> age = key.input(<int>, "Enter your age: ")
+<int> age = key.input("Enter your age: ")
 <str> command = key.input.lower(<str>, "Action [run/stop]: ")
 ```
 
@@ -1032,7 +1712,7 @@ Where supported, `clib` loads shared libraries (`.dll` on Windows, `.so` on Linu
 * `clib.peek_u8(<int> ptr, <int> offset) -> <int>`: Reads an 8-bit unsigned byte.
 * `clib.peek32(<int> ptr, <int> offset) -> <int>`: Reads a 32-bit signed integer.
 * `clib.peek64(<int> ptr, <int> offset) -> <int>`: Reads a 64-bit signed integer.
-* `clib.peek_f(<int> ptr, <int> offset) -> <dbl>`: Reads a 64-bit floating-point number.
+* `clib.peek_f(<int> ptr, <int> offset) -> <dbl>`: Reads a 32-bit C float and returns it as a Thava double.
 * `clib.poke32(<int> ptr, <int> offset, <int> val) -> <void>`: Writes a 32-bit integer into memory.
 * `clib.poke64(<int> ptr, <int> offset, <int> val) -> <void>`: Writes a 64-bit integer into memory.
 * `clib.poke_f(<int> ptr, <int> offset, <dbl> val) -> <void>`: Writes a 64-bit float into memory.
@@ -1158,7 +1838,7 @@ file.open("output.txt", "r") as f {
 
 ### Compiler Invocation & Flags
 ```text
-Usage: thavac <source.thv> [--target <target>] [--native|--cpp] [-o <output>] [--lib] [-O0|-O1|-O2|-O3]
+Usage: thavac <source.thv> [--target <target>] [--native|--cpp] [-o <output>] [--lib] [-O0|-O1|-O2|-O3|-Os]
        thavac --info <file.thdl|.so>
 ```
 
@@ -1180,6 +1860,7 @@ Usage: thavac <source.thv> [--target <target>] [--native|--cpp] [-o <output>] [-
 | `--lib` | Build as a Dynamic Library (`.thdl` on Windows, `.so` on Linux). |
 | `--secure` | Write library metadata to a separate `.thdmeta` file. |
 | `-O0` to `-O3` | AST Optimization levels (Dead Code Elimination, Inlining, Constant Folding). |
+| `-Os` | Optimize for smaller machine code. |
 | `--info <file>` | Inspect Thava metadata of a Thava Dynamic Library (`.thdl` / `.so`). |
 
 ### Optimization Levels (`-O0` to `-O3`)
@@ -1187,6 +1868,7 @@ Usage: thavac <source.thv> [--target <target>] [--native|--cpp] [-o <output>] [-
 * **`-O1`** folds literal expressions, eliminates branches with constant conditions, and expands eligible `inline func` declarations. Native backends can also apply instruction-level optimizations.
 * **`-O2`** adds constant propagation for ordinary `<int>` and `<bl>` locals in straight-line function code. For example, after `<int> base = 40`, it folds `return base + 2` into `return 42`. A call or control-flow boundary ends the region where those values are tracked.
 * **`-O3`** also tries to inline eligible leaf functions automatically.
+* **`-Os`** uses the `-O2` AST passes without `-O3` leaf inlining. The native emitters use compact instruction encodings where they preserve the same result. When using the C++ backend, Thava requests `-Os` from GCC or Clang and `/O1` from MSVC.
 
 ### Embedded Binary Metadata Format
 When generating dynamic libraries (`--lib`), `thavac` embeds an internal metadata section bounded by `__THAVA_METADATA_START__` and `__THAVA_METADATA_END__`. `@dlattach` reads export signatures from this section. Native i686 code that shares typed class or struct values also includes their declarations with `@attach`.

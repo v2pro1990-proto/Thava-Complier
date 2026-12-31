@@ -1,8 +1,8 @@
 #pragma once
+#include <array>
 
-#include "random_runtime_data.hpp"
+#include "runtime_data.hpp"
 
-#include "linux_message_box_data.hpp"
 
 #include <optional>
 #include "windows_message_box_codegen.hpp"
@@ -51,9 +51,18 @@ public:
         size_t labelId;
         ThavaType returnType;
         std::vector<std::pair<ThavaType, std::string>> params;
+        const FunctionDeclNode* declaration = nullptr;
     };
 
     std::map<std::string, FuncInfo> functions;
+    std::map<std::pair<std::string, std::string>, size_t> cAttachCallbackLabels;
+    struct CAttachThunk {
+        size_t entry;
+        size_t target;
+        std::vector<CAttachType> signature;
+        const CAttachFunction* namedSignature;
+    };
+    std::vector<CAttachThunk> cAttachThunks;
     std::vector<std::map<std::string, VarInfo>> scopeStack;
     std::map<const ASTNode*, int32_t> localSlots;
     std::map<const ExceptClause*, int32_t> exceptionSlots;
@@ -126,6 +135,38 @@ public:
 
     int optLevel = 0;
     std::map<ASTNode*, int32_t> deferNodeToFlagSlot;
+    struct NativeDefer { int32_t flag; DeferNode* node; };
+    struct CAttachCaptureRuntime {
+        std::string dll, rtti;
+        bool mingw;
+        uint32_t vtable;
+        size_t copy, invoke, type, destroy, get, manage;
+    };
+    std::vector<CAttachCaptureRuntime> cppCaptureRuntimes;
+    struct CAttachTemporaryThunk {
+        size_t entry;
+        const CAttachFunction* target;
+        const CAttachFunction* factory;
+    };
+    std::vector<CAttachTemporaryThunk> cAttachTemporaryThunks;
+    PeEmitter::Amd64CppFrame cppFrame;
+    int32_t cppState = -1;
+    bool cppFrameActive = false;
+    struct CAttachObserveThunk { size_t entry; const CAttachFunction* target; };
+    std::vector<CAttachObserveThunk> cppObserveThunks;
+    struct CppCatch {
+        size_t entry, resume;
+        int32_t record;
+        const CAttachFunction* observer = nullptr;
+    };
+    std::vector<CppCatch> cppCatches;
+    struct CppUnwindFrame {
+        PeEmitter::Amd64Prologue prologue;
+        uint32_t end;
+        bool observer = false;
+        bool observerMingw = false;
+    };
+    std::vector<CppUnwindFrame> cppUnwindFrames;
 
     void setOptLevel(int level) { optLevel = level; }
 
@@ -170,9 +211,11 @@ public:
     int32_t programFrameBase = -32;
 
     std::optional<uint32_t> randomState;
+    std::optional<uint32_t> avxAvailable;
     size_t randomIntEntry = 0;
     size_t randomRealEntry = 0;
     size_t randomSecureEntry = 0;
+    std::optional<size_t> bytesEntry;
 
     std::optional<size_t> linuxMessageBoxEntry;
     std::optional<size_t> messageBoxEntry;
@@ -205,6 +248,10 @@ public:
         } else if (auto i = dynamic_cast<IfNode*>(node)) {
             collectDefers(i->thenBranch.get(), out);
             if (i->elseBranch) collectDefers(i->elseBranch.get(), out);
+        } else if (auto handler = dynamic_cast<TryExceptNode*>(node)) {
+            for (const auto& statement : handler->tryBody) collectDefers(statement.get(), out);
+            for (const auto& clause : handler->exceptClauses)
+                for (const auto& statement : clause.body) collectDefers(statement.get(), out);
         } else if (auto w = dynamic_cast<WhileNode*>(node)) {
             collectDefers(w->body.get(), out);
         } else if (auto f = dynamic_cast<ForNode*>(node)) {
@@ -2222,7 +2269,7 @@ public:
     // Record layout (48 bytes, allocated in the frame of the function that
     // owns the try block):
     //   +0  message    +8  type name    +16 previous handler
-    //   +24 resume address              +32 saved RBP
+    //   +24 resume address  +32 saved RBP  +40 saved RSP
     // ==========================================
     void emitThrowHelper() {
         lblThrow = enc.createLabel();
@@ -2239,8 +2286,7 @@ public:
         enc.mov_rm(x86::R10, x86::R15, 24); // resume address
         enc.mov_rm(x86::R11, x86::R15, 16); // previous handler
         enc.mov_rr(x86::RBP, x86::RCX);
-        enc.mov_rr(x86::RSP, x86::RBP);
-        enc.sub_rsp(2048);
+        enc.mov_rm(x86::RSP, x86::R15, 40); // saved RSP
         enc.mov_rr(x86::R15, x86::R11);
         enc.jmp_r(x86::R10);
 
@@ -2291,6 +2337,10 @@ public:
     // Element type of `base[i]`: known from the list variable's declaration, or
     // inferred from a list literal such as `[1.5, 2.5][i]`.
     ThavaType elemTypeOfIndexedList(ASTNode* base) {
+        if (const auto* call = dynamic_cast<const CCallNode*>(base)) {
+            const auto* info = call->metadata();
+            if (info && info->result.cppArrayExtent) return ThavaType::INT;
+        }
         if (auto v = dynamic_cast<VarNode*>(base)) {
             auto it = listElemTypes.find(v->getName());
             if (it != listElemTypes.end()) return it->second;
@@ -2916,7 +2966,87 @@ public:
         return ThavaType::BOOL;
     }
 
+    void emitBytes(BytesOperation op, std::initializer_list<ASTNode*> args) {
+        using namespace x86;
+        if (!bytesEntry) bytesEntry = enc.createLabel();
+        const auto saved = currentFrameOffset;
+        currentFrameOffset -= bytesRequestSize + 8;
+        maxFrameOffset = std::min(maxFrameOffset, currentFrameOffset);
+        const int32_t frame = currentFrameOffset;
+        int32_t slot = 8;
+        for (auto* arg : args) {
+            emitExpr(arg);
+            enc.mov_mr_rbp(frame + slot, RAX);
+            slot += 8;
+        }
+        enc.xor_r32(RAX, RAX);
+        for (; slot <= 24; slot += 8) enc.mov_mr_rbp(frame + slot, RAX);
+        enc.mov_mr_rbp(frame + 40, RAX);
+        enc.mov_mr_rbp(frame + 56, RAX);
+        enc.mov_ri64(RAX, static_cast<unsigned>(op));
+        enc.mov_mr_rbp(frame, RAX);
+        enc.load_iat_func(RAX, "malloc");
+        enc.mov_mr_rbp(frame + 32, RAX);
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            if (bytesFileOperation(op)) {
+                const char* names[] = {"fopen", "fread", "fwrite", "ferror", "fclose"};
+                for (int i = 0; i < 5; ++i) {
+                    pe.addImport("msvcrt.dll", names[i]);
+                    enc.load_iat_func(RAX, names[i]);
+                    enc.mov_mr_rbp(frame + 56 + 8 * i, RAX);
+                }
+            }
+        }
+        enc.lea_rm_rbp(RCX, frame);
+        if constexpr (std::is_same_v<TEmitter, ElfEmitter>) {
+            enc.mov_mr_rbp(frame + bytesRequestSize, RSP);
+            enc.mov_ri64(R11, -16);
+            enc.and_rr(RSP, R11);
+            enc.sub_rsp(32);
+        }
+        enc.call_label(*bytesEntry);
+        if constexpr (std::is_same_v<TEmitter, ElfEmitter>) enc.mov_rm_rbp(RSP, frame + bytesRequestSize);
+        const auto success = enc.createLabel();
+        enc.test_rr(RAX, RAX);
+        enc.je(success);
+        for (int i = 1; i < 4; ++i) {
+            const auto next = enc.createLabel();
+            enc.cmp_ri32(RAX, i);
+            enc.jne(next);
+            emitThrowCall(nullptr, nullptr, bytesErrors[i]);
+            enc.bindLabel(next);
+        }
+        emitThrowCall(nullptr, nullptr, bytesErrors[4]);
+        enc.bindLabel(success);
+        enc.mov_rm_rbp(RAX, frame + 48);
+        currentFrameOffset = saved;
+    }
+
     ThavaType emitExpr(ASTNode* node, ThavaType expected = ThavaType::UNKNOWN) {
+        if (auto* value = dynamic_cast<BytesLiteralNode*>(node)) {
+            enc.lea_rip_rdata(x86::RAX, pe.addStringLiteralOffset(value->nativeData()));
+            return ThavaType::BYTES;
+        }
+        if (auto* bytes = dynamic_cast<BytesCallNode*>(node)) {
+            const auto& args = bytes->args;
+            if (args.size() == 1) emitBytes(bytes->operation, {args[0].get()});
+            else if (args.size() == 2) emitBytes(bytes->operation, {args[0].get(), args[1].get()});
+            else emitBytes(bytes->operation, {args[0].get(), args[1].get(), args[2].get()});
+            return bytes->resultType();
+        }
+        if (auto* join = dynamic_cast<BinaryOpNode*>(node); join && join->bytesJoin) {
+            emitBytes(BytesOperation::Join, {join->left.get(), join->right.get()});
+            return ThavaType::BYTES;
+        }
+        if (auto* index = dynamic_cast<IndexNode*>(node); index && index->bytesIndex) {
+            emitBytes(BytesOperation::Index, {index->base.get(), index->indexExpr.get()});
+            return ThavaType::INT;
+        }
+        if (auto* len = dynamic_cast<LenNode*>(node); len && len->bytesSize) {
+            emitBytes(BytesOperation::Size, {len->arg.get()});
+            return ThavaType::INT;
+        }
+
         if (auto* test = dynamic_cast<UnionTypeTestNode*>(node)) {
             const bool names = test->tested == ThavaType::UNKNOWN;
             if (!test->members.empty())
@@ -3139,7 +3269,16 @@ public:
         if (auto cast = dynamic_cast<CastNode*>(node)) {
             if (cast->targetType == ThavaType::MULTYPE)
                 return emitExpr(cast->expr.get(), ThavaType::MULTYPE);
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                if (cast->cCallbackBinding) {
+                    const auto& signature = *g_cFunctionPointerTypes.at(cast->customTarget).signature;
+                    emitCAttachCallback(cast->expr.get(), cAttachCallbackTypes(signature), &signature);
+                    return ThavaType::CUSTOM;
+                }
+            }
             ThavaType srcType = emitExpr(cast->expr.get());
+            if (cast->targetType == ThavaType::CUSTOM && g_cFunctionPointerTypes.count(cast->customTarget))
+                return ThavaType::CUSTOM;
             if (cast->targetType == ThavaType::STRING && srcType == ThavaType::MULTYPE) {
                 emitMultypeString();
                 return ThavaType::STRING;
@@ -4051,11 +4190,14 @@ public:
                 // 1. Right operand is an integer literal
                 if (auto litR = dynamic_cast<LiteralNode*>(bin->right.get())) {
                     if (litR->getLitType() == ThavaType::INT) {
-                        int64_t imm = 0;
-                        try { imm = std::stoll(litR->getVal()); } catch (...) {}
-
-                        if (op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" ||
-                            op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=") {
+                        const auto text = litR->getVal();
+                        int32_t imm = 0;
+                        const auto* end = text.data() + text.size();
+                        const auto parsed = std::from_chars(text.data(), end, imm);
+                        // x86-64 sign-extends these immediates. Wider operands use the register path.
+                        if (parsed.ec == std::errc{} && parsed.ptr == end &&
+                            (op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%" ||
+                             op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=")) {
                             ThavaType lt = emitExpr(bin->left.get());
                             if (lt == ThavaType::BOXED || lt == ThavaType::MULTYPE) rejectMixedOperand();
                             if (lt == ThavaType::INT) {
@@ -4772,25 +4914,43 @@ public:
 
         if (auto idxNode = dynamic_cast<IndexNode*>(node)) {
             if (const auto* field = idxNode->cArrayField) {
-                const auto* member = static_cast<MemberAccessNode*>(idxNode->base.get());
+                using namespace x86;
+                std::vector<const IndexNode*> indices;
+                const auto* member = idxNode->cArrayAccess(indices);
                 const auto saved = currentFrameOffset;
                 emitExpr(member->target.get());
                 const auto slot = allocateFrameSlot();
-                enc.mov_mr_rbp(slot, x86::RAX);
-                emitExpr(idxNode->indexExpr.get(), ThavaType::INT);
-                auto bad = enc.createLabel();
-                auto inside = enc.createLabel();
-                enc.cmp_ri(x86::RAX, 0);
-                enc.jl(bad);
-                enc.cmp_ri(x86::RAX, field->arrayCount);
-                enc.jl(inside);
+                enc.mov_mr_rbp(slot, RAX);
+                const auto bad = enc.createLabel();
+                const auto inside = enc.createLabel();
+                int stride = field->cBytes * field->arrayCount;
+                for (size_t axis = 0; axis < indices.size(); ++axis) {
+                    const int extent = field->arrayExtent(axis);
+                    if (extent) stride /= extent;
+                    emitExpr(indices[axis]->indexExpr.get(), ThavaType::INT);
+                    enc.cmp_ri(RAX, 0);
+                    enc.jl(bad);
+                    if (extent) {
+                        enc.cmp_ri(RAX, extent);
+                    } else {
+                        enc.mov_rm_rbp(R10, slot);
+                        enc.test_rr(R10, R10);
+                        enc.je(bad);
+                        enc.mov_rm(R10, R10, cFlexibleCapacityOffset);
+                        enc.cmp_rr(RAX, R10);
+                    }
+                    enc.jge(bad);
+                    enc.mov_ri64(R10, stride);
+                    enc.imul_rr(RAX, R10);
+                    enc.mov_rm_rbp(R10, slot);
+                    enc.add_rr(RAX, R10);
+                    enc.mov_mr_rbp(slot, RAX);
+                }
+                enc.jmp(inside);
                 enc.bindLabel(bad);
                 emitThrowCall(nullptr, nullptr, "C array index out of bounds.");
                 enc.bindLabel(inside);
-                enc.mov_ri64(x86::R10, field->cBytes);
-                enc.imul_rr(x86::RAX, x86::R10);
-                enc.mov_rm_rbp(x86::R10, slot);
-                enc.add_rr(x86::RAX, x86::R10);
+                enc.mov_rm_rbp(RAX, slot);
                 currentFrameOffset = saved;
                 return readCField(*field);
             }
@@ -4995,6 +5155,16 @@ public:
             diag::fail("Native c." + call->funcName + " requires C ABI metadata on this target.", node->span);
         }
 
+        if (const auto* variable = dynamic_cast<const CVarNode*>(node)) {
+            if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+                if (const auto* info = variable->metadata()) {
+                    if (variable->storedValue) return emitCAttachVariableStore(*info, variable->storedValue.get());
+                    return emitCAttachVariable(*info);
+                }
+            }
+            diag::fail("Native " + variable->displayName + " requires C ABI data metadata on this target.", node->span);
+        }
+
         // --- LocVar / ParVar: the current object / the parent sub-object ---
         if (dynamic_cast<LocVarNode*>(node) || dynamic_cast<ParVarNode*>(node)) {
             VarInfo* thi = lookupVar("@this");
@@ -5161,10 +5331,10 @@ public:
             bool emitted = false;
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
                 if (const auto* call = dynamic_cast<CCallNode*>(mem->target.get());
-                    call && sinfo.cAlignment && fld.customType.empty()) {
+                    call && sinfo.cAlignment && fld.type != ThavaType::CUSTOM) {
                     if (const auto* info = call->metadata(); info && !info->result.recordName.empty()) {
                         emitCAttachCall(*call, *info, false);
-                        if (cRecordInRegister(sinfo.totalSize)) {
+                        if (!info->sysv && cRecordInRegister(sinfo.totalSize)) {
                             const auto saved = currentFrameOffset;
                             const auto slot = allocateFrameSlot();
                             enc.mov_mr_rbp(slot, x86::RAX);
@@ -5199,10 +5369,19 @@ public:
             }
             const auto& sinfo = sit->second;
 
-            // 1. Evaluate constructor arguments first
+            const bool flexible = sinfo.hasFlexibleArray();
+            const size_t firstField = flexible && !sinst->args.empty() ? 1 : 0;
+            int32_t capacitySlot = 0;
+            if (firstField) {
+                emitExpr(sinst->args.front().get(), ThavaType::INT);
+                capacitySlot = allocateFrameSlot();
+                enc.mov_mr_rbp(capacitySlot, x86::RAX);
+            }
+
+            // Evaluate the field initializers before writing the record.
             std::vector<int32_t> argSlots;
             std::vector<ThavaType> argTypes;
-            for (size_t i = 0; i < sinst->args.size() && i < sinfo.fields.size(); ++i) {
+            for (size_t i = firstField; i < sinst->args.size() && i < sinfo.fields.size(); ++i) {
                 ThavaType at = emitExpr(sinst->args[i].get());
                 currentFrameOffset -= 8;
                 if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
@@ -5217,25 +5396,26 @@ public:
             }
 
             // Direct by-value C arguments only need storage for the current call.
-            if (temporaryCRecord) {
-                const auto area = allocateCRecordTemp(sinfo.totalSize, sinst->span);
-                enc.lea_rm_rbp(x86::RAX, area);
+            if (flexible) {
+                emitAllocateCFlexibleRecord(sinfo, capacitySlot);
+            } else if (temporaryCRecord) {
+                emitCRecordTemp(x86::RAX, sinfo.totalSize, sinfo.cAlignment, sinst->span);
             } else {
-                enc.mov_ri64(x86::RCX, sinfo.totalSize);
-                enc.call_iat_func("malloc");
+                emitCRecordAllocation(sinfo.totalSize, sinfo.cAlignment);
             }
             currentFrameOffset -= 8;
             if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
             int32_t ptrSlot = currentFrameOffset;
             enc.mov_mr_rbp(ptrSlot, x86::RAX);
 
-            // 3. Zero out struct memory
-            enc.mov_rr(x86::RCX, x86::RAX);
-            enc.xor_r32(x86::RDX, x86::RDX);
-            enc.mov_ri64(x86::R8, sinfo.totalSize);
-            enc.call_iat_func("memset");
+            if (!flexible) {
+                enc.mov_rr(x86::RCX, x86::RAX);
+                enc.xor_r32(x86::RDX, x86::RDX);
+                enc.mov_ri64(x86::R8, sinfo.totalSize);
+                enc.call_iat_func("memset");
+            }
 
-            // 4. Assign initial values to fields
+            // Write the fixed fields; flexible array storage starts zeroed.
             for (size_t i = 0; i < argSlots.size(); ++i) {
                 const auto& f = sinfo.fields[i];
                 enc.mov_rm_rbp(x86::RCX, ptrSlot);
@@ -6219,6 +6399,7 @@ public:
     }
 
     std::set<std::pair<std::string, std::string>> qualifiedPEImports;
+    std::map<std::pair<std::string, std::string>, CAttachPrivateGnuCatch> privateGnuCatches;
 
     void emitIntegerDivision(x86::Reg divisor, bool remainder = false, bool unsignedOperands = false) {
         const auto nonzero = enc.createLabel();
@@ -6256,6 +6437,79 @@ public:
         }
     }
 
+    void emitCAttachVariableAddress(const CAttachVariable& variable, x86::Reg dest) {
+        using namespace x86;
+        pe.addImport(variable.dll, variable.symbol);
+        qualifiedPEImports.emplace(variable.dll, variable.symbol);
+        if (variable.storage == CAttachVariableStorage::Process) {
+            enc.load_iat_func(dest, variable.dll + ":" + variable.symbol);
+            return;
+        }
+        enc.load_iat_func(RAX, variable.dll + ":" + variable.symbol);
+        if (variable.storage == CAttachVariableStorage::GnuTls) {
+            constexpr const char* library = "libgcc_s_seh-1.dll";
+            constexpr const char* resolver = "__emutls_get_address";
+            pe.addImport(library, resolver);
+            qualifiedPEImports.emplace(library, resolver);
+            enc.mov_rr(RCX, RAX);
+            enc.call_iat_func(std::string(library) + ":" + resolver);
+            requireCAttachAddress(RAX, "Could not resolve the MinGW TLS variable.");
+        } else {
+            enc.mov_rm32(R10, RAX, variable.tlsIndexDelta);
+            // mov r11, gs:[0x58] loads the Win64 TEB's ThreadLocalStoragePointer.
+            for (const uint8_t byte : {0x65, 0x4c, 0x8b, 0x1c, 0x25, 0x58, 0x00, 0x00, 0x00})
+                enc.code.push_back(byte);
+            enc.shl_ri(R10, 3);
+            enc.add_rr(R11, R10);
+            enc.mov_rm(RAX, R11, 0);
+            requireCAttachAddress(RAX, "Could not resolve the Win64 TLS variable.");
+            if (variable.tlsOffset) enc.add_ri32(RAX, variable.tlsOffset);
+        }
+        if (dest != RAX) enc.mov_rr(dest, RAX);
+    }
+
+    ThavaType emitCAttachVariableStore(const CAttachVariable& variable, ASTNode* value) {
+        using namespace x86;
+        const auto type = variable.type.type;
+        const auto actual = emitExpr(value, type);
+        const bool floating = type == ThavaType::FLOAT || type == ThavaType::DOUBLE;
+        if (floating && actual == ThavaType::INT) enc.cvtsi2sd(XMM0, RAX);
+        if (variable.storage == CAttachVariableStorage::Process) {
+            emitCAttachVariableAddress(variable, RCX);
+        } else {
+            const auto saved = currentFrameOffset;
+            const auto slot = allocateFrameSlot();
+            if (floating) enc.movsd_mr_rbp(slot, XMM0);
+            else enc.mov_mr_rbp(slot, RAX);
+            emitCAttachVariableAddress(variable, RCX);
+            if (floating) enc.movsd_rm_rbp(XMM0, slot);
+            else enc.mov_rm_rbp(RAX, slot);
+            currentFrameOffset = saved;
+        }
+        if (floating) {
+            if (type == ThavaType::FLOAT) {
+                enc.cvtsd2ss(XMM0, XMM0);
+                enc.movss_mr(RCX, 0, XMM0);
+            } else enc.movsd_mr(RCX, 0, XMM0);
+        } else writeCWord(RCX, 0, RAX, variable.type.bits / 8);
+        return type;
+    }
+
+    ThavaType emitCAttachVariable(const CAttachVariable& variable) {
+        using namespace x86;
+        emitCAttachVariableAddress(variable, RAX);
+        const auto& type = variable.type;
+        if (type.type == ThavaType::FLOAT) {
+            enc.movss_rm(XMM0, RAX, 0);
+            enc.cvtss2sd(XMM0, XMM0);
+        } else if (type.type == ThavaType::DOUBLE) {
+            enc.movsd_rm(XMM0, RAX, 0);
+        } else {
+            readCWord(RAX, RAX, 0, type.bits / 8, type.signedInteger);
+        }
+        return type.type;
+    }
+
     void writeCWord(x86::Reg base, int offset, x86::Reg value, int bytes) {
         if (bytes == 1) enc.mov_mr8(base, offset, value);
         else if (bytes == 2) enc.mov_mr16(base, offset, value);
@@ -6265,7 +6519,8 @@ public:
 
     ThavaType readCField(const StructFieldInfo& field) {
         using namespace x86;
-        if (!field.customType.empty()) {
+        if (field.type == ThavaType::CUSTOM && !field.cRecordPointer &&
+            !g_cFunctionPointerTypes.count(field.customType)) {
             if (field.offset) enc.add_ri(RAX, field.offset);
         } else if (field.type == ThavaType::FLOAT) {
             enc.movss_rm(XMM0, RAX, field.offset);
@@ -6286,12 +6541,27 @@ public:
             else enc.shr_ri(RAX, static_cast<uint8_t>(64 - field.bitWidth));
         } else {
             readCWord(RAX, RAX, field.offset, field.cBytes, field.cSigned);
+            if (field.type == ThavaType::STRING) {
+                const auto nonnull = enc.createLabel();
+                enc.test_rr(RAX, RAX);
+                enc.jne(nonnull);
+                enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset(""));
+                enc.bindLabel(nonnull);
+            }
         }
         return field.type;
     }
 
     void copyCRecord(int bytes) {
         using namespace x86;
+        if (bytes > 64) {
+            pe.addImport("msvcrt.dll", "memmove");
+            enc.mov_rr(RDX, RAX);
+            enc.mov_rr(RCX, R11);
+            enc.mov_ri64(R8, bytes);
+            enc.call_iat_func("memmove");
+            return;
+        }
         int offset = 0;
         for (int width : {8, 4, 2, 1}) {
             for (; bytes - offset >= width; offset += width) {
@@ -6299,12 +6569,14 @@ public:
                 writeCWord(R11, offset, R10, width);
             }
         }
+        enc.mov_rr(RAX, R11);
     }
 
     // The destination is in RCX and the source value or address is in RAX.
     void writeCField(const StructFieldInfo& field) {
         using namespace x86;
-        if (!field.customType.empty()) {
+        if (field.type == ThavaType::CUSTOM && !field.cRecordPointer &&
+            !g_cFunctionPointerTypes.count(field.customType)) {
             if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
                 pe.addImport("msvcrt.dll", "memmove");
                 enc.mov_rr(RDX, RAX);
@@ -6333,6 +6605,51 @@ public:
         }
     }
 
+    static constexpr int cFlexibleCapacityOffset = -8;
+
+    void emitAllocateCFlexibleRecord(const StructInfo& layout, int32_t capacitySlot) {
+        using namespace x86;
+        // Keep the capacity outside the DLL-visible record and retain 16-byte alignment.
+        constexpr int prefix = 16;
+        const auto& tail = layout.fields.back();
+        const int stride = tail.cBytes * tail.arrayCount;
+        const int overhead = layout.totalSize + layout.cAlignment - 1;
+        const auto invalid = enc.createLabel();
+        const auto allocate = enc.createLabel();
+        if (capacitySlot) {
+            enc.mov_rm_rbp(RAX, capacitySlot);
+            enc.cmp_ri(RAX, 0);
+            enc.jl(invalid);
+            enc.mov_ri64(R10, (std::numeric_limits<int64_t>::max() - prefix - overhead) / stride);
+            enc.cmp_rr(RAX, R10);
+            enc.jle(allocate);
+            enc.bindLabel(invalid);
+            emitThrowCall(nullptr, nullptr, "Flexible C array capacity out of range.");
+            enc.bindLabel(allocate);
+        } else {
+            enc.xor_r32(RAX, RAX);
+        }
+        enc.mov_ri64(R10, stride);
+        enc.imul_rr(RAX, R10);
+        enc.add_ri32(RAX, overhead);
+        enc.and_ri(RAX, -layout.cAlignment);
+        enc.add_ri32(RAX, prefix);
+        enc.mov_rr(RDX, RAX);
+        enc.mov_ri64(RCX, 1);
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) pe.addImport("msvcrt.dll", "calloc");
+        enc.call_iat_func("calloc");
+        const auto allocated = enc.createLabel();
+        enc.test_rr(RAX, RAX);
+        enc.jne(allocated);
+        emitThrowCall(nullptr, nullptr, "Unable to allocate flexible C record.");
+        enc.bindLabel(allocated);
+        enc.add_ri32(RAX, prefix);
+        if (capacitySlot) {
+            enc.mov_rm_rbp(R10, capacitySlot);
+            enc.mov_mr(RAX, cFlexibleCapacityOffset, R10);
+        }
+    }
+
     int allocateCRecordTemp(int size, SourceSpan span) {
         currentFrameOffset = (currentFrameOffset - size) & ~15;
         if (currentFrameOffset < -1984)
@@ -6341,51 +6658,1597 @@ public:
         return currentFrameOffset;
     }
 
-    ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
+    void emitCRecordTemp(x86::Reg dest, int size, int alignment, SourceSpan span) {
+        const int padding = std::max(0, alignment - 16);
+        const auto area = allocateCRecordTemp(size + padding, span);
+        enc.lea_rm_rbp(dest, area + padding);
+        if (padding) enc.and_ri(dest, -alignment);
+    }
+
+    void emitCRecordAllocation(int size, int alignment) {
         using namespace x86;
-        const auto saved = currentFrameOffset;
-        std::vector<int32_t> slots;
-        const auto fp = [](ThavaType t) { return t == ThavaType::FLOAT || t == ThavaType::DOUBLE; };
-        const auto& result = info.result;
-        const int resultSize = result.recordName.empty() ? 0 : g_cRecordLayouts.at(result.recordName).totalSize;
-        const bool indirectResult = resultSize && !cRecordInRegister(resultSize);
-        if (indirectResult) {
-            if (materialize) {
-                enc.mov_ri64(RCX, resultSize);
-                enc.call_iat_func("malloc");
-            } else {
-                const auto area = allocateCRecordTemp(resultSize, call.span);
-                enc.lea_rm_rbp(RAX, area);
+        enc.mov_ri64(RCX, size);
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            if (alignment > 16) {
+                pe.addImport("msvcrt.dll", "_aligned_malloc");
+                enc.mov_ri64(RDX, alignment);
+                enc.call_iat_func("_aligned_malloc");
+                requireCAttachAddress(RAX, "Could not allocate aligned C record storage.");
+                return;
             }
-            const auto slot = allocateFrameSlot();
-            slots.push_back(slot);
+        }
+        enc.call_iat_func("malloc");
+    }
+
+    static bool cCallbackTypeMatches(const CAttachType& type, ThavaType actual, const std::string& width) {
+        if (type.type != actual) return false;
+        if (actual == ThavaType::CUSTOM) return (type.pointerName.empty() ? type.recordName : type.pointerName) == width;
+        if (actual != ThavaType::INT) return true;
+        if (type.unsigned64 || (!type.signedInteger && type.bits < 64))
+            return unsignedWidth(width) == static_cast<unsigned>(type.bits);
+        if (type.bits == 64) return width == "int64";
+        if (type.bits == 16) return width == "int16";
+        return width.empty();
+    }
+
+    static constexpr x86::Reg win64Nonvolatile[] = {
+        x86::RBX, x86::RSI, x86::RDI, x86::R12, x86::R13, x86::R14, x86::R15
+    };
+    static constexpr int win64SavedBytes = sizeof(win64Nonvolatile) / sizeof(x86::Reg) * 8;
+    static constexpr int nativeFrameSize = 2048;
+    static constexpr int win64FrameOffset = win64SavedBytes + 8;
+
+    bool win64CppExceptions() const {
+        return std::is_same_v<TEmitter, PeEmitter> && !g_cMetadataFunctions.empty();
+    }
+
+    void beginCppFrame() {
+        cppFrame = {};
+        cppState = -1;
+        if (!win64CppExceptions()) return;
+        cppFrameActive = true;
+        const auto help = allocateFrameSlot();
+        cppFrame.unwindHelp = win64FrameOffset + help;
+        enc.mov_ri64(x86::R10, static_cast<uint64_t>(-2));
+        enc.mov_mr_rbp(help, x86::R10);
+    }
+
+    int32_t appendCppState(int32_t parent) {
+        const auto state = static_cast<int32_t>(cppFrame.states.size());
+        cppFrame.states.push_back({parent});
+        return state;
+    }
+
+    void markCppState(int32_t state) {
+        if (state == cppState) return;
+        cppState = state;
+        const auto offset = static_cast<uint32_t>(enc.code.size());
+        if (!cppFrame.ipMap.empty() && cppFrame.ipMap.back().offset == offset)
+            cppFrame.ipMap.back().state = state;
+        else
+            cppFrame.ipMap.push_back({offset, state});
+    }
+
+    std::vector<NativeDefer> setupDefers(const std::vector<ASTPtr>& body) {
+        std::vector<DeferNode*> nodes;
+        for (const auto& statement : body) collectDefers(statement.get(), nodes);
+        std::vector<NativeDefer> defers;
+        for (auto* node : nodes) {
+            const auto flag = allocateFrameSlot();
+            defers.push_back({flag, node});
+            deferNodeToFlagSlot[node] = flag;
+            enc.xor_r32(x86::R10, x86::R10);
+            enc.mov_mr_rbp(flag, x86::R10);
+        }
+        if (cppFrameActive && !defers.empty()) markCppState(appendCppState(-1));
+        return defers;
+    }
+
+    void emitActiveDefers(const std::vector<NativeDefer>& defers, bool unwinding = false) {
+        const auto returnLabel = currentFuncRetLabel;
+        for (auto it = defers.rbegin(); it != defers.rend(); ++it) {
+            const auto skip = enc.createLabel();
+            enc.mov_rm_rbp(x86::R10, it->flag);
+            enc.cmp_ri(x86::R10, 1);
+            enc.jne(skip);
+            enc.xor_r32(x86::R10, x86::R10);
+            enc.mov_mr_rbp(it->flag, x86::R10);
+            // A return in this action cannot resume a frame the OS is unwinding.
+            if (unwinding) currentFuncRetLabel = skip;
+            emitStmt(it->node->stmt.get());
+            enc.bindLabel(skip);
+        }
+        currentFuncRetLabel = returnLabel;
+    }
+
+    void emitFunctionDefers(const std::vector<NativeDefer>& defers, ThavaType type) {
+        if (defers.empty()) return;
+        const auto slot = allocateFrameSlot();
+        const bool floating = type == ThavaType::FLOAT || type == ThavaType::DOUBLE;
+        if (floating) enc.movsd_mr_rbp(slot, x86::XMM0);
+        else if (type != ThavaType::VOID) enc.mov_mr_rbp(slot, x86::RAX);
+        emitActiveDefers(defers);
+        if (floating) enc.movsd_rm_rbp(x86::XMM0, slot);
+        else if (type != ThavaType::VOID) enc.mov_rm_rbp(x86::RAX, slot);
+    }
+
+    template<class Emit>
+    void emitCppCleanup(uint32_t first, Emit cleanup) {
+        using namespace x86;
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            PeEmitter::Amd64Prologue funclet{first};
+            unwindPush(funclet, RBP);
+            for (auto reg : win64Nonvolatile) unwindPush(funclet, reg);
+            constexpr int shadow = 40;
+            enc.sub_rsp(shadow);
+            funclet.allocation = shadow;
+            funclet.allocationEnd = static_cast<uint8_t>(enc.code.size() - first);
+            // The MSVC runtime invokes unwind funclets on its own stack.
+            enc.mov_rr(RBP, RDX);
+            enc.add_ri(RBP, win64FrameOffset);
+            enc.xor_r32(R15, R15);
+            cleanup();
+            enc.add_rsp(shadow);
+            for (auto it = std::rbegin(win64Nonvolatile); it != std::rend(win64Nonvolatile); ++it)
+                enc.pop(*it);
+            enc.pop(RBP);
+            enc.ret();
+            pe.addAmd64Unwind(std::move(funclet), static_cast<uint32_t>(enc.code.size()));
+        }
+    }
+
+    void finishCppFrame(PeEmitter::Amd64Prologue prologue, const std::vector<NativeDefer>& defers) {
+        cppFrameActive = false;
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            if (cppFrame.states.empty()) {
+                pe.addAmd64Unwind(std::move(prologue), static_cast<uint32_t>(enc.code.size()));
+                return;
+            }
+            const auto end = static_cast<uint32_t>(enc.code.size());
+            if (!defers.empty()) cppFrame.states.front().cleanup = end;
+            prologue.cpp = std::move(cppFrame);
+            cppUnwindFrames.push_back({std::move(prologue), end});
+            if (!defers.empty()) emitCppCleanup(end, [&] { emitActiveDefers(defers, true); });
+        }
+    }
+
+    void emitGnuExceptionHandler(size_t label, bool observer = false) {
+        using namespace x86;
+        using Data = PeEmitter::Amd64CppFrame;
+        // Win64 EXCEPTION_RECORD, DISPATCHER_CONTEXT and GCC SEH unwind header.
+        constexpr int flags = 4, parameterCount = 24, parameters = 32;
+        constexpr int pc = 0, imageBase = 8, handlerData = 56, history = 64;
+        constexpr int gccCleanup = 8, gccTargetFrame = 24, gccTargetIp = 32, gccTargetSelector = 40;
+        constexpr int unwindFlags = 0x06, targetUnwind = 0x20;
+        constexpr Reg saved[] = {RBX, RSI, RDI, R12, R13, R14};
+        constexpr int stackBytes = 72, moduleSlot = 48, beginSlot = 56;
+
+        enc.bindLabel(label);
+        PeEmitter::Amd64Prologue prologue{static_cast<uint32_t>(enc.code.size())};
+        for (auto reg : saved) unwindPush(prologue, reg);
+        enc.sub_rsp(stackBytes);
+        prologue.allocation = stackBytes;
+        prologue.allocationEnd = static_cast<uint8_t>(enc.code.size() - prologue.begin);
+        enc.mov_rr(RBX, RCX); // exception record
+        enc.mov_rr(RSI, RDX); // establisher frame
+        enc.mov_rr(R12, R8);  // original CONTEXT
+        enc.mov_rr(RDI, R9);  // dispatcher context
+        enc.mov_rm(R13, RDI, handlerData);
+
+        const auto done = enc.createLabel();
+        const auto search = enc.createLabel();
+        enc.mov_rm32(RAX, RBX, flags);
+        enc.mov_rr(R10, RAX);
+        enc.and_ri(R10, targetUnwind);
+        enc.jne(done); // The catching Thava frame remains active.
+        enc.and_ri(RAX, unwindFlags);
+        enc.je(search);
+
+        enc.mov_rm32(RAX, R13, Data::gnuCleanup);
+        enc.test_rr(RAX, RAX);
+        enc.je(done);
+        enc.mov_rm(R10, RDI, pc);
+        enc.mov_rm(R11, RDI, imageBase);
+        enc.sub_rr(R10, R11);
+        enc.mov_rm32(R8, R13, Data::gnuCleanupBegin);
+        enc.cmp_rr(R10, R8);
+        enc.jl(done);
+        enc.add_rr(RAX, R11);
+        enc.mov_rr(RDX, RSI);
+        enc.call_r(RAX);
+        enc.jmp(done);
+
+        enc.bindLabel(search);
+        enc.mov_rm32(R11, R13, Data::gnuCount);
+        enc.test_rr(R11, R11);
+        enc.je(done);
+        enc.mov_rm32(RAX, RBX, parameterCount);
+        enc.cmp_ri32(RAX, 1); // An initial GCC throw has one argument.
+        enc.jne(done);
+        enc.mov_rm(R14, RBX, parameters);
+        enc.test_rr(R14, R14);
+        enc.je(done);
+        enc.mov_rm(RAX, R14, 0);
+        enc.and_ri(RAX, -2);
+        enc.mov_ri64(R10, 0x474e5543432b2b00ULL); // GNUCC++ primary and dependent exceptions.
+        enc.cmp_rr(RAX, R10);
+        enc.jne(done);
+        enc.mov_rm(RAX, RDI, pc);
+        enc.mov_rm(R10, RDI, imageBase);
+        enc.sub_rr(RAX, R10);
+        enc.add_ri(R13, Data::gnuFirstTry);
+        const auto scan = enc.createLabel();
+        const auto next = enc.createLabel();
+        const auto found = enc.createLabel();
+        enc.bindLabel(scan);
+        enc.mov_rm32(R10, R13, 0);
+        enc.cmp_rr(RAX, R10);
+        enc.jl(next);
+        enc.mov_rm32(R10, R13, Data::gnuTryEnd);
+        enc.cmp_rr(RAX, R10);
+        enc.jl(found);
+        enc.bindLabel(next);
+        enc.add_ri(R13, Data::gnuTrySize);
+        enc.dec_r(R11);
+        enc.jne(scan);
+        enc.jmp(done);
+
+        enc.bindLabel(found);
+        // Catch with the CRT that owns this exception, including its TLS state.
+        // Deleting the payload alone would leave uncaught_exceptions() elevated.
+        pe.addImport("kernel32.dll", "GetModuleHandleExW");
+        pe.addImport("kernel32.dll", "GetProcAddress");
+        pe.addImport("ntdll.dll", "RtlUnwindEx");
+        enc.mov_rm(RDX, R14, gccCleanup);
+        enc.test_rr(RDX, RDX);
+        enc.je(done);
+        enc.mov_ri64(RCX, 6); // FROM_ADDRESS | UNCHANGED_REFCOUNT
+        enc.lea_rm_rsp(R8, moduleSlot);
+        enc.call_iat_func("GetModuleHandleExW");
+        enc.shl_ri(RAX, 32);
+        enc.test_rr(RAX, RAX);
+        enc.je(done);
+        enc.mov_rm(RCX, RSP, moduleSlot);
+        const auto privateCatch = enc.createLabel();
+        const auto resolved = enc.createLabel();
+        const bool hasPrivate = !observer && !privateGnuCatches.empty();
+        enc.lea_rip_rdata(RDX, pe.addStringLiteralOffset("__cxa_begin_catch"));
+        enc.call_iat_func("GetProcAddress");
+        enc.test_rr(RAX, RAX);
+        enc.je(hasPrivate ? privateCatch : done);
+        if (observer) {
+            const std::string dll = "libstdc++-6.dll";
+            const std::string begin = "__cxa_begin_catch";
+            pe.addImport(dll, begin);
+            qualifiedPEImports.emplace(dll, begin);
+            enc.load_iat_func(R10, dll + ":" + begin);
+            enc.cmp_rr(RAX, R10);
+            enc.jne(done);
+        }
+        enc.mov_mr_rsp(beginSlot, RAX);
+        enc.mov_rm(RCX, RSP, moduleSlot);
+        enc.lea_rip_rdata(RDX, pe.addStringLiteralOffset("__cxa_end_catch"));
+        enc.call_iat_func("GetProcAddress");
+        enc.test_rr(RAX, RAX);
+        enc.je(hasPrivate ? privateCatch : done);
+        enc.jmp(resolved);
+        enc.bindLabel(privateCatch);
+        if (hasPrivate) {
+            // Match the actual module owning the exception, the export RVA and
+            // the loaded PE header before using any offsets from its sidecar.
+            for (const auto& [import, runtime] : privateGnuCatches) {
+                const auto mismatch = enc.createLabel();
+                enc.mov_rm(R11, RSP, moduleSlot);
+                enc.load_iat_func(R10, import.first + ":" + import.second);
+                enc.sub_rr(R10, R11);
+                enc.mov_ri64(RAX, runtime.anchorRva);
+                enc.cmp_rr(R10, RAX);
+                enc.jne(mismatch);
+                enc.mov_rm32(R10, R11, 0x3c);
+                enc.add_rr(R10, R11);
+                enc.mov_rm32(RAX, R10, 8);
+                enc.mov_ri64(RDX, runtime.timestamp);
+                enc.cmp_rr(RAX, RDX);
+                enc.jne(mismatch);
+                enc.mov_rm32(RAX, R10, 24 + 56);
+                enc.cmp_ri32(RAX, runtime.imageSize);
+                enc.jne(mismatch);
+                enc.mov_ri64(RAX, runtime.begin);
+                enc.add_rr(RAX, R11);
+                enc.mov_mr_rsp(beginSlot, RAX);
+                enc.mov_ri64(RAX, runtime.end);
+                enc.add_rr(RAX, R11);
+                enc.jmp(resolved);
+                enc.bindLabel(mismatch);
+            }
+        }
+        enc.jmp(done);
+        enc.bindLabel(resolved);
+        readCWord(R10, R13, Data::gnuTryRecord, 4, true);
+        enc.add_rr(R10, RSI);
+        enc.mov_mr(R10, 56, RAX);
+        enc.mov_rm(RAX, RSP, beginSlot);
+        enc.mov_mr(R10, 48, RAX);
+
+        // GCC landing pads may resume the unwind. Publish its final target
+        // both in the Windows record and in the originating libgcc packet.
+        enc.mov_rm32(RDX, R13, Data::gnuTryLanding);
+        enc.mov_rm(RAX, RDI, imageBase);
+        enc.add_rr(RDX, RAX);
+        enc.mov_ri64(RAX, 4);
+        enc.mov_mr32(RBX, parameterCount, RAX);
+        enc.mov_mr(RBX, parameters + 8, RSI);
+        enc.mov_mr(RBX, parameters + 16, RDX);
+        enc.xor_r32(RAX, RAX);
+        enc.mov_mr(RBX, parameters + 24, RAX);
+        enc.mov_mr(R14, gccTargetFrame, RSI);
+        enc.mov_mr(R14, gccTargetIp, RDX);
+        enc.mov_mr(R14, gccTargetSelector, RAX);
+        enc.mov_rr(RCX, RSI);
+        enc.mov_rr(R8, RBX);
+        enc.mov_rr(R9, R14);
+        enc.mov_mr_rsp(32, R12);
+        enc.mov_rm(RAX, RDI, history);
+        enc.mov_mr_rsp(40, RAX);
+        enc.call_iat_func("RtlUnwindEx");
+        enc.emit8(0xcc); // RtlUnwindEx transfers control to the landing pad.
+
+        enc.bindLabel(done);
+        enc.mov_ri64(RAX, 1); // ExceptionContinueSearch
+        enc.add_rsp(stackBytes);
+        for (auto it = std::rbegin(saved); it != std::rend(saved); ++it) enc.pop(*it);
+        enc.ret();
+        pe.addAmd64Unwind(std::move(prologue), static_cast<uint32_t>(enc.code.size()));
+    }
+
+    void emitGnuCatch(int32_t record) {
+        using namespace x86;
+        enc.mov_rm_rbp(RSP, record + 40);
+        enc.mov_rm_rbp(R15, record + 16);
+        enc.mov_rr(RCX, RAX); // RtlUnwindEx return value is the GNU exception packet.
+        enc.mov_rm_rbp(RAX, record + 48);
+        enc.call_r(RAX);
+        enc.mov_rm_rbp(RAX, record + 56);
+        enc.call_r(RAX);
+        enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("C++ DLL raised a MinGW-w64 exception."));
+        enc.mov_mr_rbp(record, RAX);
+        enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("RuntimeError"));
+        enc.mov_mr_rbp(record + 8, RAX);
+    }
+
+    void emitCppExceptionRuntime() {
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            if (cppUnwindFrames.empty()) return;
+            using namespace x86;
+            pe.addImport("msvcrt.dll", "__CxxFrameHandler3");
+            const auto handler = static_cast<uint32_t>(enc.code.size());
+            const auto gnu = enc.createLabel();
+            enc.mov_rm32(RAX, RCX, 0);
+            enc.cmp_ri32(RAX, 0x20474343); // STATUS_GCC_THROW
+            enc.je(gnu);
+            enc.load_iat_func(RAX, "__CxxFrameHandler3");
+            enc.jmp_r(RAX);
+            emitGnuExceptionHandler(gnu);
+            uint32_t observerMicrosoft = 0, observerGnu = 0;
+            if (!cppObserveThunks.empty()) {
+                const std::string dll = "VCRUNTIME140.dll";
+                const std::string symbol = "__CxxFrameHandler3";
+                pe.addImport(dll, symbol);
+                qualifiedPEImports.emplace(dll, symbol);
+                observerMicrosoft = static_cast<uint32_t>(enc.code.size());
+                const auto unrelated = enc.createLabel();
+                const auto dispatch = enc.createLabel();
+                // Let the CRT process unwind notifications, including unwind consolidation.
+                enc.mov_rm32(R10, RCX, 4); // EXCEPTION_RECORD::ExceptionFlags
+                enc.and_ri(R10, 0x06); // Unwinding or exit unwind.
+                enc.jne(dispatch);
+                enc.mov_rm32(RAX, RCX, 0); // EXCEPTION_RECORD::ExceptionCode
+                enc.mov_ri64(R10, 0xe06d7363u);
+                enc.cmp_rr(RAX, R10);
+                enc.jne(unrelated);
+                enc.mov_rm(R10, R9, 56); // DISPATCHER_CONTEXT::HandlerData
+                using FrameData = PeEmitter::Amd64CppFrame;
+                readCWord(R10, R10, FrameData::gnuFirstTry + FrameData::gnuTryRecord, 4, true);
+                enc.add_rr(R10, RDX);
+                enc.mov_rm(R10, R10, 8); // Observer catch is already executing in this frame.
+                enc.test_rr(R10, R10);
+                enc.jne(unrelated);
+                enc.bindLabel(dispatch);
+                enc.load_iat_func(RAX, dll + ":" + symbol);
+                enc.jmp_r(RAX);
+                observerGnu = static_cast<uint32_t>(enc.code.size());
+                const auto observeGnu = enc.createLabel();
+                enc.mov_rm32(RAX, RCX, 0);
+                enc.cmp_ri32(RAX, 0x20474343);
+                enc.je(observeGnu);
+                enc.bindLabel(unrelated);
+                enc.mov_ri64(RAX, 1);
+                enc.ret();
+                emitGnuExceptionHandler(observeGnu, true);
+            }
+            for (const auto& catcher : cppCatches) {
+                if (catcher.observer) {
+                    emitCAttachMicrosoftObserver(catcher);
+                    continue;
+                }
+                enc.bindLabel(catcher.entry);
+                // RDX is the establisher frame, RBP minus the encoded frame offset.
+                enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("C++ DLL raised an MSVC exception."));
+                enc.mov_mr(RDX, win64FrameOffset + catcher.record, RAX);
+                enc.lea_rip_rdata(RAX, pe.addStringLiteralOffset("RuntimeError"));
+                enc.mov_mr(RDX, win64FrameOffset + catcher.record + 8, RAX);
+                enc.lea_rip_label(RAX, catcher.resume);
+                enc.ret();
+            }
+            for (auto& [frame, end, observer, observerMingw] : cppUnwindFrames) {
+                frame.cpp.handler = observer ? (observerMingw ? observerGnu : observerMicrosoft) : handler;
+                for (auto& scope : frame.cpp.tries)
+                    scope.catcher = static_cast<uint32_t>(enc.getLabelOffset(cppCatches[scope.catcher].entry));
+                pe.addAmd64Unwind(std::move(frame), end);
+            }
+        }
+    }
+
+    void unwindPush(PeEmitter::Amd64Prologue& frame, x86::Reg reg) {
+        enc.push(reg);
+        frame.pushes.push_back(static_cast<uint16_t>(enc.code.size() - frame.begin) |
+                               (static_cast<uint16_t>(reg) << 12)); // UWOP_PUSH_NONVOL
+    }
+
+    PeEmitter::Amd64Prologue emitNativeFunctionPrologue() {
+        using namespace x86;
+        PeEmitter::Amd64Prologue frame{static_cast<uint32_t>(enc.code.size())};
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            constexpr int fixedBytes = win64SavedBytes + 8;
+            unwindPush(frame, RBP);
+            for (auto reg : win64Nonvolatile) unwindPush(frame, reg);
+            enc.sub_rsp(8);
+            frame.allocation = 8;
+            frame.allocationEnd = static_cast<uint8_t>(enc.code.size() - frame.begin);
+            enc.lea_rm_rsp(RBP, fixedBytes);
+            frame.frame = RBP | ((fixedBytes / 16) << 4);
+            frame.frameEnd = static_cast<uint8_t>(enc.code.size() - frame.begin);
+            // RBP stays at its original location. The rest of the frame is
+            // dynamic so outgoing calls can reserve stack space of their own.
+            enc.sub_rsp(nativeFrameSize - fixedBytes);
+            currentFrameOffset = -32 - fixedBytes;
+        } else {
+            enc.push(RBP);
+            enc.mov_rr(RBP, RSP);
+            enc.sub_rsp(nativeFrameSize);
+            currentFrameOffset = -32;
+        }
+        maxFrameOffset = currentFrameOffset;
+        return frame;
+    }
+
+    void emitNativeFunctionEpilogue() {
+        using namespace x86;
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            enc.lea_rm_rbp(RSP, -win64SavedBytes);
+            for (auto it = std::rbegin(win64Nonvolatile); it != std::rend(win64Nonvolatile); ++it)
+                enc.pop(*it);
+        } else enc.add_rsp(nativeFrameSize);
+        enc.pop(RBP);
+        enc.ret();
+    }
+
+    ThavaType emitCAttachCallback(ASTNode* argument, const std::vector<CAttachType>& signature,
+                                  const CAttachFunction* namedSignature = nullptr) {
+        using namespace x86;
+        const bool variadic = namedSignature && namedSignature->variadic;
+        if (variadic && signature.size() - 1 > cAttachMaxCallArgs)
+            diag::fail("Too many parameters to adapt a variadic Win64 callback.", argument->span);
+        const auto* name = dynamic_cast<const VarNode*>(argument);
+        const auto fn = name ? functions.find(name->getName()) : functions.end();
+        if (fn == functions.end() || !fn->second.declaration)
+            diag::fail("Expected a locally defined Thava function for C callback.", argument->span);
+        const auto& decl = *fn->second.declaration;
+        const size_t count = signature.size() - 1;
+        if (decl.params.size() != count ||
+            !cCallbackTypeMatches(signature.front(), decl.returnType, decl.customReturnType))
+            diag::fail("C callback signature does not match '" + decl.name + "'.", argument->span);
+        for (size_t i = 0; i < count; ++i) {
+            if (!cCallbackTypeMatches(signature[i + 1], decl.params[i].first, decl.paramCustomTypes.at(i)))
+                diag::fail("C callback parameter " + std::to_string(i + 1) +
+                           " does not match '" + decl.name + "'.", argument->span);
+        }
+
+        const bool vectorcall = namedSignature && namedSignature->vectorcall;
+        const bool usesAvx = std::any_of(signature.begin(), signature.end(), [](const CAttachType& type) {
+            return type.vectorBytes == 32;
+        });
+        if (usesAvx) emitRequireCAttachAvx();
+        const bool objectResult = namedSignature && namedSignature->cppCallbackObjectResult;
+        const bool sysv = namedSignature && namedSignature->sysv;
+        std::string abiKey = sysv ? (variadic ? "sysv-variadic:" : "sysv:") : vectorcall ? "vector:" :
+                             variadic ? "variadic:" : objectResult ? "cpp-object:" : "";
+        for (const auto& type : signature) {
+            abiKey += std::to_string(static_cast<int>(type.type)) + ":" + std::to_string(type.bits) +
+                      (type.signedInteger ? "s:" : type.unsigned64 ? "u:" : ":") + type.recordName +
+                      ":" + type.pointerName + ":" + std::to_string(type.vectorBytes) +
+                      ":" + std::to_string(type.vectorCount) + (type.homogeneousVectors ? "h;" : ";");
+        }
+        const auto key = std::make_pair(decl.name, abiKey);
+        if (const auto found = cAttachCallbackLabels.find(key); found != cAttachCallbackLabels.end()) {
+            enc.lea_rip_label(RAX, found->second);
+            return ThavaType::FUNC;
+        }
+
+        const auto thunk = enc.createLabel();
+        cAttachCallbackLabels.emplace(key, thunk);
+        cAttachThunks.push_back({thunk, fn->second.labelId, signature, namedSignature});
+        enc.lea_rip_label(RAX, thunk);
+        return ThavaType::FUNC;
+    }
+
+    enum class SysvClass { Padding, Sse, Integer };
+    using SysvClasses = std::array<SysvClass, 2>;
+    static constexpr x86::Reg sysvGp[] = {x86::RDI, x86::RSI, x86::RDX, x86::RCX, x86::R8, x86::R9};
+    static constexpr unsigned sysvSseCount = 8;
+
+    static const StructInfo* sysvLayout(const CAttachType& type) {
+        return type.recordName.empty() || type.byReference ? nullptr : &g_cRecordLayouts.at(type.recordName);
+    }
+
+    static SysvClasses classifySysvRecord(const StructInfo& layout) {
+        SysvClasses classes{};
+        if (layout.totalSize > 16) return {};
+        const auto classify = [&](const auto& visit, const StructInfo& record, int base) -> bool {
+            for (const auto& field : record.fields) {
+                const auto nested = field.type == ThavaType::CUSTOM && !field.cRecordPointer ?
+                    g_cRecordLayouts.find(field.customType) : g_cRecordLayouts.end();
+                const int start = base + field.offset;
+                if (field.bitWidth) {
+                    const int last = start + (field.bitOffset + field.bitWidth - 1) / 8;
+                    for (int lane = start / 8; lane <= last / 8; ++lane) classes[lane] = SysvClass::Integer;
+                    continue;
+                }
+                const int alignment = nested == g_cRecordLayouts.end() ? field.cBytes : nested->second.cAlignment;
+                if (start % alignment) return false;
+                for (int i = 0; i < std::max(1, field.arrayCount); ++i) {
+                    const int offset = start + i * field.cBytes;
+                    if (nested != g_cRecordLayouts.end()) {
+                        if (!visit(visit, nested->second, offset)) return false;
+                    } else {
+                        const auto kind = field.type == ThavaType::FLOAT || field.type == ThavaType::DOUBLE ?
+                            SysvClass::Sse : SysvClass::Integer;
+                        const int last = offset + field.cBytes - 1;
+                        for (int lane = offset / 8; lane <= last / 8; ++lane)
+                            classes[lane] = std::max(classes[lane], kind);
+                    }
+                }
+            }
+            return true;
+        };
+        return classify(classify, layout, 0) ? classes : SysvClasses{};
+    }
+
+    static bool sysvMemory(const SysvClasses& classes) {
+        return classes[0] == SysvClass::Padding && classes[1] == SysvClass::Padding;
+    }
+
+    struct SysvArgument {
+        const StructInfo* layout;
+        SysvClasses classes;
+        unsigned gp, sse;
+        int stack;
+    };
+
+    struct SysvArguments {
+        std::vector<SysvArgument> values;
+        unsigned gp = 0, sse = 0;
+        int stack = 0;
+
+        void add(const StructInfo* layout, bool floating) {
+            const auto classes = layout ? classifySysvRecord(*layout) :
+                SysvClasses{floating ? SysvClass::Sse : SysvClass::Integer, SysvClass::Padding};
+            const auto gpCount = static_cast<unsigned>(std::count(classes.begin(), classes.end(), SysvClass::Integer));
+            const auto sseCount = static_cast<unsigned>(std::count(classes.begin(), classes.end(), SysvClass::Sse));
+            SysvArgument arg{layout, classes, gp, sse, -1};
+            if (!sysvMemory(classes) && gp + gpCount <= std::size(sysvGp) && sse + sseCount <= sysvSseCount) {
+                gp += gpCount;
+                sse += sseCount;
+            } else {
+                const int align = layout ? std::max(8, layout->cAlignment) : 8;
+                arg.stack = (stack + align - 1) & -align;
+                stack = arg.stack + (layout ? (layout->totalSize + 7) & ~7 : 8);
+            }
+            values.push_back(arg);
+        }
+    };
+
+    // A Thava record can end midway through the last register-sized lane.
+    void loadSysvLane(x86::Reg dest, x86::Reg base, int offset, int size) {
+        if (size == 1 || size == 2 || size == 4 || size == 8) {
+            readCWord(dest, base, offset, size);
+            return;
+        }
+        int remaining = size;
+        readCWord(dest, base, offset + --remaining, 1);
+        while (remaining > 0) {
+            readCWord(x86::R10, base, offset + --remaining, 1);
+            enc.shl_ri(dest, 8);
+            enc.or_rr(dest, x86::R10);
+        }
+    }
+
+    void emitCAttachThunk(const CAttachThunk& thunk) {
+        using namespace x86;
+        const auto& signature = thunk.signature;
+        const auto count = signature.size() - 1;
+        const auto* namedSignature = thunk.namedSignature;
+        const bool vectorcall = namedSignature && namedSignature->vectorcall;
+        const bool sysv = namedSignature && namedSignature->sysv;
+        const bool variadic = namedSignature && namedSignature->variadic;
+        const bool objectResult = namedSignature && namedSignature->cppCallbackObjectResult;
+        const auto fp = [](ThavaType type) { return type == ThavaType::FLOAT || type == ThavaType::DOUBLE; };
+        const bool usesAvx = std::any_of(signature.begin(), signature.end(), [](const CAttachType& type) {
+            return type.vectorBytes == 32;
+        });
+        enc.bindLabel(thunk.entry);
+        PeEmitter::Amd64Prologue prologue{static_cast<uint32_t>(enc.code.size())};
+        unwindPush(prologue, RBP);
+        enc.mov_rr(RBP, RSP);
+        for (auto reg : win64Nonvolatile) unwindPush(prologue, reg);
+        const auto& result = signature.front();
+        const auto* resultLayout = sysvLayout(result);
+        const int resultSize = resultLayout ? resultLayout->totalSize : 0;
+        const auto resultClasses = sysv && resultLayout ? classifySysvRecord(*resultLayout) : SysvClasses{};
+        const bool indirectResult = resultSize && !result.vectorCount &&
+                                    (sysv ? sysvMemory(resultClasses) : !cRecordInRegister(resultSize));
+        SysvArguments sysvArgs;
+        if (sysv) {
+            if (indirectResult) sysvArgs.add(nullptr, false);
+            for (size_t i = 0; i < count - variadic; ++i) {
+                const auto& param = signature[i + 1];
+                sysvArgs.add(sysvLayout(param), fp(param.type));
+            }
+        }
+        const int outgoingBytes = static_cast<int>(std::max<size_t>(4, count) * 8);
+        int stagedBytes = static_cast<int>((count + 1) * 8);
+        constexpr int savedBytes = win64SavedBytes;
+        const auto vectorRegisters = vectorcall ? vectorcallRegisters(*namedSignature) :
+                                                  std::vector<std::vector<Xmm>>(count);
+        std::vector<int32_t> vectorSlots(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (vectorRegisters[i].empty()) continue;
+            const auto& param = signature[i + 1];
+            stagedBytes += param.vectorCount * param.vectorBytes;
+            vectorSlots[i] = -savedBytes - stagedBytes;
+        }
+        std::vector<int32_t> recordSlots(count);
+        for (size_t i = 0; sysv && i < count - variadic; ++i) {
+            const auto& arg = sysvArgs.values[i + indirectResult];
+            if (arg.layout && arg.stack < 0) {
+                stagedBytes += (arg.layout->totalSize + 7) & ~7;
+                recordSlots[i] = -savedBytes - stagedBytes;
+            }
+        }
+        int vaSave = 0, vaList = 0;
+        constexpr int gpSaveBytes = 8 * std::size(sysvGp);
+        if (sysv && variadic) {
+            // SysV va_list stores the offsets and addresses for both register banks and the stack.
+            const int registerSaveBytes = gpSaveBytes + 16 * sysvSseCount;
+            stagedBytes = ((savedBytes + stagedBytes + 15) & ~15) - savedBytes;
+            stagedBytes += registerSaveBytes;
+            vaSave = -savedBytes - stagedBytes;
+            stagedBytes += 24;
+            vaList = -savedBytes - stagedBytes;
+        }
+        const int frame = ((outgoingBytes + stagedBytes + 15) & ~15) + 8;
+        enc.sub_ri32(RSP, frame);
+        prologue.allocation = frame;
+        prologue.allocationEnd = static_cast<uint8_t>(enc.code.size() - prologue.begin);
+        constexpr int resultSlot = -savedBytes - 8;
+        const auto paramSlot = [first = resultSlot - 8](size_t index) { return first - static_cast<int32_t>(index * 8); };
+        if (indirectResult || objectResult) enc.mov_mr_rbp(resultSlot, sysv ? RDI : RCX);
+
+        constexpr Reg gp[] = {RCX, RDX, R8, R9};
+        constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
+        const size_t simdLimit = vectorcall ? 6 : 4;
+        // Home the variadic register arguments next to the caller's stack arguments.
+        // Win64 duplicates variadic floating-point arguments in the matching GP registers.
+        const auto argumentOffset = [](size_t ordinal) { return static_cast<int32_t>(16 + ordinal * 8); };
+        const size_t firstVariadic = variadic ? count - 1 + static_cast<size_t>(indirectResult) : 0;
+        if (variadic && !sysv)
+            for (size_t i = firstVariadic; i < 4; ++i)
+                enc.mov_mr_rbp(argumentOffset(i), gp[i]);
+        if (vaSave) {
+            for (unsigned i = 0; i < std::size(sysvGp); ++i)
+                enc.mov_mr_rbp(vaSave + i * 8, sysvGp[i]);
+            for (unsigned i = 0; i < sysvSseCount; ++i)
+                enc.movups_mr(RBP, vaSave + gpSaveBytes + i * 16, static_cast<Xmm>(i), false);
+            const uint64_t gpOffset = sysvArgs.gp * 8;
+            const uint64_t fpOffset = gpSaveBytes + sysvArgs.sse * 16;
+            enc.mov_ri64(RAX, gpOffset | (fpOffset << 32));
+            enc.mov_mr_rbp(vaList, RAX);
+            enc.lea_rm_rbp(RAX, 16 + sysvArgs.stack);
+            enc.mov_mr_rbp(vaList + 8, RAX);
+            enc.lea_rm_rbp(RAX, vaSave);
+            enc.mov_mr_rbp(vaList + 16, RAX);
+        }
+
+        // Capture the incoming ABI slots before malloc or memmove can clobber them.
+        for (size_t i = 0; i < count; ++i) {
+            const auto& param = signature[i + 1];
+            const size_t incoming = i + static_cast<size_t>(indirectResult);
+            const auto slot = paramSlot(i);
+            if (vaList && i + 1 == count) {
+                enc.lea_rm_rbp(RAX, vaList);
+                enc.mov_mr_rbp(slot, RAX);
+            } else if (sysv) {
+                const auto& arg = sysvArgs.values[incoming];
+                if (arg.layout) {
+                    int address = arg.stack + 16;
+                    if (arg.stack < 0) {
+                        address = recordSlots[i];
+                        auto integers = arg.gp;
+                        auto floats = arg.sse;
+                        for (int lane = 0; lane < 2; ++lane) {
+                            if (arg.classes[lane] == SysvClass::Integer)
+                                enc.mov_mr_rbp(address + lane * 8, sysvGp[integers++]);
+                            else if (arg.classes[lane] == SysvClass::Sse)
+                                enc.movsd_mr_rbp(address + lane * 8, static_cast<Xmm>(floats++));
+                            else if (lane * 8 < arg.layout->totalSize) {
+                                enc.xor_r32(RAX, RAX);
+                                enc.mov_mr_rbp(address + lane * 8, RAX);
+                            }
+                        }
+                    }
+                    enc.lea_rm_rbp(RAX, address);
+                    enc.mov_mr_rbp(slot, RAX);
+                } else if (arg.stack >= 0) {
+                    enc.mov_rm_rbp(RAX, arg.stack + 16);
+                    enc.mov_mr_rbp(slot, RAX);
+                } else if (fp(param.type)) {
+                    enc.movsd_mr_rbp(slot, static_cast<Xmm>(arg.sse));
+                } else {
+                    enc.mov_mr_rbp(slot, sysvGp[arg.gp]);
+                }
+            } else if (variadic && i + 1 == count) {
+                enc.lea_rm_rbp(RAX, argumentOffset(firstVariadic));
+                enc.mov_mr_rbp(slot, RAX);
+            } else if (vectorSlots[i]) {
+                const auto& registers = vectorRegisters[i];
+                for (size_t lane = 0; lane < registers.size(); ++lane) {
+                    const auto offset = static_cast<int32_t>(lane * param.vectorBytes);
+                    enc.movups_mr(RBP, vectorSlots[i] + offset, registers[lane], param.vectorBytes == 32);
+                }
+                enc.lea_rm_rbp(RAX, vectorSlots[i]);
+                enc.mov_mr_rbp(slot, RAX);
+            } else if (fp(param.type) && incoming < simdLimit) {
+                enc.movsd_mr_rbp(slot, simd[incoming]);
+            } else if (incoming < 4) {
+                enc.mov_mr_rbp(slot, gp[incoming]);
+            } else {
+                enc.mov_rm_rbp(RAX, argumentOffset(incoming));
+                enc.mov_mr_rbp(slot, RAX);
+            }
+        }
+        if (usesAvx) enc.vzeroupper();
+        for (size_t i = 0; i < count; ++i) {
+            const auto& param = signature[i + 1];
+            if (param.recordName.empty()) continue;
+            const auto slot = paramSlot(i);
+            const int bytes = g_cRecordLayouts.at(param.recordName).totalSize;
+            // Thava records are heap values and may escape the callback.
+            enc.mov_ri64(RCX, bytes);
+            enc.call_iat_func("malloc");
+            enc.mov_rr(R11, RAX);
+            enc.mov_rm_rbp(RAX, slot);
+            if (!sysv && cRecordInRegister(bytes)) {
+                writeCWord(R11, 0, RAX, bytes);
+                enc.mov_rr(RAX, R11);
+            } else {
+                copyCRecord(bytes);
+            }
             enc.mov_mr_rbp(slot, RAX);
         }
-        for (size_t i = 0; i < call.args.size(); ++i) {
-            const auto expected = info.params[i].type;
-            const auto& record = info.params[i].recordName;
-            const int bytes = record.empty() ? 0 : g_cRecordLayouts.at(record).totalSize;
-            const auto* inner = dynamic_cast<CCallNode*>(call.args[i].get());
-            const bool directRecord = bytes && inner && inner->recordResult() == record;
-            const auto* constructor = dynamic_cast<StructInstantiateNode*>(call.args[i].get());
-            const auto actual = directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
-                bytes && constructor ? emitExprRaw(call.args[i].get(), expected, true) :
-                emitExpr(call.args[i].get(), expected);
-            if (bytes && !directRecord && cRecordInRegister(bytes))
-                readCWord(RAX, RAX, 0, bytes);
-            if (bytes && !cRecordInRegister(bytes)) {
-                const auto area = allocateCRecordTemp(bytes, call.span);
-                enc.lea_rm_rbp(R11, area);
-                copyCRecord(bytes);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& param = signature[i + 1];
+            const auto slot = paramSlot(i);
+            if (param.type == ThavaType::FLOAT || param.type == ThavaType::DOUBLE) {
+                const auto reg = i < 4 ? simd[i] : XMM4;
+                if (param.type == ThavaType::FLOAT) {
+                    enc.movss_rm(reg, RBP, slot);
+                    enc.cvtss2sd(reg, reg);
+                } else {
+                    enc.movsd_rm_rbp(reg, slot);
+                }
+                if (i >= 4) enc.movsd_mr_rsp(static_cast<int32_t>(i * 8), reg);
+            } else {
+                const auto reg = i < 4 ? gp[i] : R10;
+                enc.mov_rm_rbp(reg, slot);
+                if (param.bits > 0 && param.bits < 64) {
+                    const auto shift = static_cast<uint8_t>(64 - param.bits);
+                    enc.shl_ri(reg, shift);
+                    if (param.signedInteger) enc.sar_ri(reg, shift);
+                    else enc.shr_ri(reg, shift);
+                }
+                if (i >= 4) enc.mov_mr_rsp(static_cast<int32_t>(i * 8), reg);
+            }
+        }
+
+        // R15 belongs to the calling C thread until this thunk takes over.
+        // Install an empty Thava handler chain and restore the caller's R15 on return.
+        enc.xor_r32(R15, R15);
+        enc.call_label(thunk.target);
+        if (result.vectorCount) {
+            for (unsigned lane = 0; lane < result.vectorCount; ++lane)
+                enc.movups_rm(simd[lane], RAX, static_cast<int32_t>(lane * result.vectorBytes),
+                             result.vectorBytes == 32);
+        } else if (indirectResult) {
+            enc.mov_rm_rbp(R11, resultSlot);
+            copyCRecord(resultSize);
+        } else if (objectResult) {
+            enc.mov_rm_rbp(RAX, resultSlot);
+        } else if (sysv && resultLayout) {
+            constexpr Reg gpResult[] = {RAX, RDX};
+            enc.mov_rr(R11, RAX);
+            unsigned integers = 0, floats = 0;
+            for (int offset = 0; offset < resultSize; offset += 8) {
+                const int bytes = std::min(8, resultSize - offset);
+                const auto kind = resultClasses[offset / 8];
+                if (kind == SysvClass::Integer) {
+                    loadSysvLane(gpResult[integers++], R11, offset, bytes);
+                } else if (kind == SysvClass::Sse) {
+                    const auto reg = static_cast<Xmm>(floats++);
+                    if (bytes == 8) enc.movsd_rm(reg, R11, offset);
+                    else if (bytes == 4) enc.movss_rm(reg, R11, offset);
+                    else {
+                        loadSysvLane(RCX, R11, offset, bytes);
+                        enc.mov_mr_rbp(resultSlot, RCX);
+                        enc.movsd_rm_rbp(reg, resultSlot);
+                    }
+                }
+            }
+        } else if (resultSize) {
+            readCWord(RAX, RAX, 0, resultSize);
+        } else if (result.type == ThavaType::FLOAT) {
+            enc.cvtsd2ss(XMM0, XMM0);
+        }
+        enc.add_ri32(RSP, frame);
+        for (auto it = std::rbegin(win64Nonvolatile); it != std::rend(win64Nonvolatile); ++it)
+            enc.pop(*it);
+        enc.pop(RBP);
+        enc.ret();
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>)
+            pe.addAmd64Unwind(std::move(prologue), static_cast<uint32_t>(enc.code.size()));
+    }
+
+    static std::vector<std::vector<x86::Xmm>> vectorcallRegisters(const CAttachFunction& info) {
+        if (!info.vectorcall) return {};
+        const bool memberPointer = info.cppMember != CAttachMemberPointer::None;
+        const auto parameter = [&](size_t index) -> const CAttachType& {
+            return info.params[index + (memberPointer && index >= 1)];
+        };
+        const auto count = info.params.size() - memberPointer;
+        std::vector<std::vector<x86::Xmm>> args(count);
+        bool used[6]{};
+        // Reserve positional SIMD registers before assigning any HVA.
+        // The address of a member pointer is a Thava-only argument.
+        for (size_t i = 0; i < std::min<size_t>(6, count); ++i) {
+            const auto& param = parameter(i);
+            if (param.type == ThavaType::FLOAT || param.type == ThavaType::DOUBLE) used[i] = true;
+            else if (param.vectorCount && !param.homogeneousVectors) {
+                args[i].push_back(static_cast<x86::Xmm>(i));
+                used[i] = true;
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto& param = parameter(i);
+            if (!param.homogeneousVectors || static_cast<unsigned>(std::count(used, used + 6, false)) < param.vectorCount)
+                continue;
+            for (size_t reg = 0; reg < 6 && args[i].size() < param.vectorCount; ++reg) {
+                if (used[reg]) continue;
+                args[i].push_back(static_cast<x86::Xmm>(reg));
+                used[reg] = true;
+            }
+        }
+        return args;
+    }
+
+    void emitRequireCAttachAvx() {
+        using namespace x86;
+        if (!avxAvailable) avxAvailable = pe.addDataSlot(8);
+        const auto ready = enc.createLabel();
+        const auto unavailable = enc.createLabel();
+        enc.lea_rip_rdata(R10, *avxAvailable);
+        enc.mov_rm(RAX, R10, 0);
+        enc.test_rr(RAX, RAX);
+        enc.jne(ready);
+        enc.push(RBX);
+        enc.mov_ri64(RAX, 1);
+        enc.cpuid();
+        enc.pop(RBX);
+        constexpr int avxAndOsxsave = (1 << 28) | (1 << 27);
+        enc.and_ri(RCX, avxAndOsxsave);
+        enc.cmp_ri32(RCX, avxAndOsxsave);
+        enc.jne(unavailable);
+        enc.xor_r32(RCX, RCX);
+        enc.xgetbv();
+        constexpr int sseAndAvxState = (1 << 1) | (1 << 2);
+        enc.and_ri(RAX, sseAndAvxState);
+        enc.cmp_ri32(RAX, sseAndAvxState);
+        enc.jne(unavailable);
+        enc.mov_ri64(RAX, 1);
+        enc.mov_mr(R10, 0, RAX);
+        enc.jmp(ready);
+
+        enc.bindLabel(unavailable);
+        enc.lea_rip_rdata(RDX, pe.addStringLiteralOffset(
+            "[Thava Native] This __vectorcall call requires AVX support from the CPU and operating system."));
+        emitCallPrintf(offFmtStrNL, RDX, true);
+        enc.mov_ri64(RCX, 1);
+        enc.call_iat_func("exit");
+        enc.bindLabel(ready);
+    }
+
+    void requireCAttachAddress(x86::Reg reg, const char* message) {
+        const auto valid = enc.createLabel();
+        enc.test_rr(reg, reg);
+        enc.jne(valid);
+        emitThrowCall(nullptr, nullptr, message);
+        enc.bindLabel(valid);
+    }
+
+    void adjustCppVirtualBase() {
+        using namespace x86;
+        // RAX = object, R10 = vbptr offset, R11 = vbtable entry byte offset.
+        enc.add_rr(RAX, R10);
+        enc.mov_rm(R10, RAX, 0);
+        requireCAttachAddress(R10, "C++ object has a null virtual base table.");
+        enc.add_rr(R10, R11);
+        readCWord(R10, R10, 0, 4, true);
+        enc.add_rr(RAX, R10);
+    }
+
+    ThavaType emitCAttachDataMember(const CCallNode& call, const CAttachFunction& info) {
+        using namespace x86;
+        const auto saved = currentFrameOffset;
+        const bool write = info.result.type == ThavaType::VOID;
+        const auto& field = write ? info.params.back() : info.result;
+        const auto floating = [](ThavaType type) { return type == ThavaType::FLOAT || type == ThavaType::DOUBLE; };
+        const auto receiver = allocateFrameSlot();
+        const bool fixed = info.cppData == CAttachDataMember::Fixed;
+        const auto storage = fixed ? 0 : allocateFrameSlot();
+        emitExpr(call.args[0].get(), ThavaType::INT);
+        enc.mov_mr_rbp(receiver, RAX);
+        if (!fixed) {
+            emitExpr(call.args[1].get(), ThavaType::INT);
+            enc.mov_mr_rbp(storage, RAX);
+        }
+        int value = 0;
+        if (write) {
+            value = allocateFrameSlot();
+            const auto actual = emitExpr(call.args[fixed ? 1 : 2].get(), field.type);
+            if (floating(field.type)) {
+                if (!floating(actual)) enc.cvtsi2sd(XMM0, RAX);
+                enc.movsd_mr(RBP, value, XMM0);
+            } else {
+                enc.mov_mr_rbp(value, RAX);
+            }
+        }
+
+        enc.mov_rm_rbp(R11, receiver);
+        requireCAttachAddress(R11, "C++ data member object cannot be null.");
+        if (fixed) {
+            if (info.cppDataOffset) enc.add_ri32(R11, info.cppDataOffset);
+        } else {
+            enc.mov_rm_rbp(R10, storage);
+            requireCAttachAddress(R10, "C++ data member pointer storage cannot be null.");
+            const bool itanium = info.cppData == CAttachDataMember::Itanium;
+            const bool general = info.cppData == CAttachDataMember::MicrosoftGeneral;
+            const bool usesVbtable = general || info.cppData == CAttachDataMember::MicrosoftVirtual;
+            const auto valid = enc.createLabel();
+            if (usesVbtable) {
                 enc.mov_rr(RAX, R11);
+                readCWord(R11, R10, general ? 8 : 4, 4, true);
+                enc.cmp_ri32(R11, -1);
+            } else {
+                readCWord(RAX, R10, 0, itanium ? 8 : 4, true);
+                enc.cmp_ri32(RAX, -1);
+            }
+            enc.jne(valid);
+            emitThrowCall(nullptr, nullptr, "Cannot use a null C++ data member pointer.");
+            enc.bindLabel(valid);
+            if (usesVbtable) {
+                const auto adjusted = enc.createLabel();
+                if (general) {
+                    enc.test_rr(R11, R11);
+                    enc.je(adjusted);
+                    readCWord(R10, R10, 4, 4, true);
+                } else {
+                    enc.mov_ri64(R10, info.cppMemberVbptr);
+                }
+                adjustCppVirtualBase();
+                enc.bindLabel(adjusted);
+                enc.mov_rr(R11, RAX);
+                enc.mov_rm_rbp(R10, storage);
+                readCWord(RAX, R10, 0, 4, true);
+            }
+            enc.add_rr(R11, RAX);
+        }
+
+        const bool isRecord = !field.recordName.empty();
+        if (info.cppDataBorrowed) {
+            enc.mov_rr(RAX, R11);
+        } else if (isRecord || info.cppDataArrayBytes) {
+            if (!write && !isRecord) {
+                enc.mov_rr(RAX, R11);
+            } else {
+                const int bytes = isRecord ? g_cRecordLayouts.at(field.recordName).totalSize : info.cppDataArrayBytes;
+                pe.addImport("msvcrt.dll", "memmove");
+                if (write) {
+                    enc.mov_rm_rbp(RDX, value);
+                    requireCAttachAddress(RDX, "C++ data member source cannot be null.");
+                    enc.mov_rr(RCX, R11);
+                } else {
+                    enc.mov_mr_rbp(receiver, R11);
+                    emitCRecordAllocation(bytes, g_cRecordLayouts.at(field.recordName).cAlignment);
+                    requireCAttachAddress(RAX, "Could not allocate C++ data member result.");
+                    enc.mov_rr(RCX, RAX);
+                    enc.mov_rm_rbp(RDX, receiver);
+                }
+                enc.mov_ri64(R8, bytes);
+                enc.call_iat_func("memmove");
+            }
+        } else if (floating(field.type)) {
+            if (write) {
+                enc.movsd_rm_rbp(XMM0, value);
+                if (field.type == ThavaType::FLOAT) {
+                    enc.cvtsd2ss(XMM0, XMM0);
+                    enc.movss_mr(R11, 0, XMM0);
+                } else enc.movsd_mr(R11, 0, XMM0);
+            } else if (field.type == ThavaType::FLOAT) {
+                enc.movss_rm(XMM0, R11, 0);
+                enc.cvtss2sd(XMM0, XMM0);
+            } else enc.movsd_rm(XMM0, R11, 0);
+        } else if (write) {
+            enc.mov_rm_rbp(RAX, value);
+            writeCWord(R11, 0, RAX, field.bits / 8);
+        } else {
+            readCWord(RAX, R11, 0, field.bits / 8, field.signedInteger);
+        }
+        currentFrameOffset = saved;
+        return info.result.type;
+    }
+
+    void emitCAttachArrayArgument(ASTNode* argument, int extent) {
+        using namespace x86;
+        if (!dynamic_cast<CollectionNode*>(argument) && elemTypeOfIndexedList(argument) != ThavaType::INT) {
+            diag::fail("A C++ std::array<int, N> requires a list with known integer elements.", argument->span);
+        }
+
+        emitExpr(argument, ThavaType::LIST);
+        requireCAttachAddress(RAX, "C++ std::array source list is null.");
+        const auto correct = enc.createLabel();
+        enc.mov_rm(R10, RAX, 0);
+        enc.cmp_ri32(R10, extent);
+        enc.je(correct);
+        emitThrowCall(nullptr, nullptr, "Wrong list length for C++ std::array.");
+        enc.bindLabel(correct);
+        enc.mov_rr(RDX, RAX);
+        emitCRecordTemp(RAX, extent * 4, 4, argument->span);
+        const auto rangeError = enc.createLabel();
+        const auto done = enc.createLabel();
+        for (int i = 0; i < extent; ++i) {
+            enc.mov_rm(R10, RDX, 8 + i * 8);
+            enc.mov_rr(R11, R10);
+            enc.shl_ri(R11, 32);
+            enc.sar_ri(R11, 32);
+            enc.cmp_rr(R10, R11);
+            enc.jne(rangeError);
+            enc.mov_mr32(RAX, i * 4, R10);
+        }
+        if (cRecordInRegister(extent * 4)) readCWord(RAX, RAX, 0, extent * 4);
+        enc.jmp(done);
+        enc.bindLabel(rangeError);
+        emitThrowCall(nullptr, nullptr, "Integer list element is out of range for C++ std::array.");
+        enc.bindLabel(done);
+    }
+
+    void emitCAttachArrayResult(int extent, int32_t indirectSlot) {
+        using namespace x86;
+        const auto saved = currentFrameOffset;
+        const auto slot = indirectSlot ? indirectSlot : allocateFrameSlot();
+        if (!indirectSlot) enc.mov_mr_rbp(slot, RAX);
+        enc.mov_ri64(RCX, (extent + 1) * 8);
+        enc.call_iat_func("malloc");
+        requireCAttachAddress(RAX, "Could not allocate the C++ std::array result list.");
+        enc.mov_ri64(R10, extent);
+        enc.mov_mr(RAX, 0, R10);
+        if (indirectSlot) enc.mov_rm_rbp(RDX, slot);
+        else enc.lea_rm_rbp(RDX, slot);
+        for (int i = 0; i < extent; ++i) {
+            readCWord(R10, RDX, i * 4, 4, true);
+            enc.mov_mr(RAX, 8 + i * 8, R10);
+        }
+        currentFrameOffset = saved;
+        lastCollectionElemType = ThavaType::INT;
+    }
+
+    void callCAttachTemporarySymbol(const std::string& dll, const std::string& symbol) {
+        pe.addImport(dll, symbol);
+        qualifiedPEImports.emplace(dll, symbol);
+        enc.call_iat_func(dll + ":" + symbol);
+    }
+
+    ThavaType emitCAttachTemporaryCall(const CCallNode& call, const CAttachFunction& info) {
+        using namespace x86;
+        const auto& rule = *info.temporary;
+        const auto* factory = dynamic_cast<const CCallNode*>(call.args[0].get());
+        const auto* source = factory && !factory->pointerSource && factory->args.empty() &&
+            factory->funcName == rule.factory ? factory->metadata() : nullptr;
+        if (!source) {
+            emitExpr(call.args[0].get(), ThavaType::INT);
+            requireCAttachAddress(RAX, "C++ temporary source cannot be null.");
+            enc.mov_rr(R10, RAX);
+            enc.and_ri(R10, rule.alignment - 1);
+            const auto aligned = enc.createLabel();
+            enc.test_rr(R10, R10);
+            enc.je(aligned);
+            emitThrowCall(nullptr, nullptr, "C++ temporary source has incorrect alignment.");
+            enc.bindLabel(aligned);
+            enc.mov_rr(RCX, RAX);
+        }
+        auto thunk = std::find_if(cAttachTemporaryThunks.begin(), cAttachTemporaryThunks.end(),
+            [&](const CAttachTemporaryThunk& item) { return item.target == &info && item.factory == source; });
+        if (thunk == cAttachTemporaryThunks.end()) {
+            cAttachTemporaryThunks.push_back({enc.createLabel(), &info, source});
+            thunk = std::prev(cAttachTemporaryThunks.end());
+        }
+        enc.call_label(thunk->entry);
+        return ThavaType::INT;
+    }
+
+    void emitCAttachTemporaryThunk(const CAttachTemporaryThunk& thunk) {
+        using namespace x86;
+        const auto& target = *thunk.target;
+        const auto& rule = *target.temporary;
+        enc.bindLabel(thunk.entry);
+        auto prologue = emitNativeFunctionPrologue();
+        beginCppFrame();
+        const auto source = allocateFrameSlot();
+        const auto destination = allocateFrameSlot();
+        const auto result = allocateFrameSlot();
+        const auto destinationAlive = allocateFrameSlot();
+        markCppState(appendCppState(-1));
+        const auto set = [&](int32_t slot, int value) {
+            enc.mov_ri64(R10, value);
+            enc.mov_mr_rbp(slot, R10);
+        };
+        const auto dispose = [&](int32_t address, int32_t alive) {
+            const auto skip = enc.createLabel();
+            enc.mov_rm_rbp(R10, alive);
+            enc.test_rr(R10, R10);
+            enc.je(skip);
+            set(alive, 0);
+            enc.mov_rm_rbp(RCX, address);
+            callCAttachTemporarySymbol(target.dll, rule.destroy);
+            enc.bindLabel(skip);
+        };
+        set(destinationAlive, 0);
+        enc.mov_mr_rbp(source, RCX);
+        emitCRecordTemp(RAX, rule.size, rule.alignment, {});
+        enc.mov_mr_rbp(destination, RAX);
+        if (thunk.factory) {
+            // The factory prvalue initializes the parameter directly (C++17 elision).
+            enc.mov_rm_rbp(RCX, destination);
+            callCAttachTemporarySymbol(target.dll, thunk.factory->symbol);
+        } else {
+            enc.mov_rm_rbp(RCX, destination);
+            enc.mov_rm_rbp(RDX, source);
+            callCAttachTemporarySymbol(target.dll, rule.moveFromAddress ? rule.move : rule.copy);
+        }
+        // MSVC transfers parameter ownership on entry. GCC leaves it to the caller.
+        if (target.mingw) set(destinationAlive, 1);
+        enc.mov_rm_rbp(RCX, destination);
+        callCAttachTemporarySymbol(target.dll, target.symbol);
+        enc.shl_ri(RAX, 32);
+        enc.sar_ri(RAX, 32);
+        enc.mov_mr_rbp(result, RAX);
+        dispose(destination, destinationAlive);
+        enc.mov_rm_rbp(RAX, result);
+        emitNativeFunctionEpilogue();
+
+        const auto end = static_cast<uint32_t>(enc.code.size());
+        cppFrame.states.front().cleanup = end;
+        prologue.cpp = std::move(cppFrame);
+        cppFrameActive = false;
+        cppUnwindFrames.push_back({std::move(prologue), end});
+        emitCppCleanup(end, [&] {
+            dispose(destination, destinationAlive);
+        });
+    }
+
+    ThavaType emitCAttachCapturedFunction(const CCallNode& call, const CAttachFunction& info) {
+        using namespace x86;
+        auto runtime = std::find_if(cppCaptureRuntimes.begin(), cppCaptureRuntimes.end(),
+            [&](const CAttachCaptureRuntime& entry) {
+                return info.dll == entry.dll && info.cppCaptureRtti == entry.rtti && info.mingw == entry.mingw;
+            });
+        if (runtime == cppCaptureRuntimes.end()) {
+            cppCaptureRuntimes.push_back({info.dll, info.cppCaptureRtti, info.mingw,
+                info.mingw ? 0u : pe.addDataSlot(48), enc.createLabel(), enc.createLabel(),
+                enc.createLabel(), enc.createLabel(), enc.createLabel(), enc.createLabel()});
+            runtime = std::prev(cppCaptureRuntimes.end());
+        }
+        const auto layout = *runtime;
+        const auto saved = currentFrameOffset;
+        emitCAttachCallback(call.args[0].get(), info.params[0].callback);
+        const auto callback = allocateFrameSlot();
+        enc.mov_mr_rbp(callback, RAX);
+        emitExpr(call.args[1].get(), ThavaType::INT);
+        enc.mov_rr(R10, RAX);
+        enc.shl_ri(R10, 32);
+        enc.sar_ri(R10, 32);
+        const auto inRange = enc.createLabel();
+        enc.cmp_rr(R10, RAX);
+        enc.je(inRange);
+        emitThrowCall(nullptr, nullptr, "std::function capture is outside the signed 32-bit range.");
+        enc.bindLabel(inRange);
+        emitCRecordTemp(RCX, info.mingw ? 32 : 64, 16, call.span);
+        enc.mov_rm_rbp(R10, callback);
+        if (info.mingw) {
+            enc.mov_mr(RCX, 0, R10);
+            enc.mov_mr(RCX, 8, RAX);
+            enc.lea_rip_label(R10, layout.manage);
+            enc.mov_mr(RCX, 16, R10);
+            enc.lea_rip_label(R10, layout.invoke);
+            enc.mov_mr(RCX, 24, R10);
+        } else {
+            enc.mov_mr(RCX, 8, R10);
+            enc.mov_mr(RCX, 16, RAX);
+            enc.lea_rip_rdata(R11, layout.vtable);
+            const size_t methods[] = {layout.copy, layout.copy, layout.invoke, layout.type, layout.destroy, layout.get};
+            for (size_t i = 0; i < std::size(methods); ++i) {
+                enc.lea_rip_label(R10, methods[i]);
+                enc.mov_mr(R11, static_cast<int>(i * 8), R10);
+            }
+            enc.mov_mr(RCX, 0, R11);
+            enc.mov_mr(RCX, 56, RCX);
+        }
+        callCAttachTemporarySymbol(info.dll, info.symbol);
+        enc.shl_ri(RAX, 32);
+        enc.sar_ri(RAX, 32);
+        currentFrameOffset = saved;
+        return ThavaType::INT;
+    }
+
+    void emitCAttachCaptureRuntime(const CAttachCaptureRuntime& runtime) {
+        using namespace x86;
+        const auto readType = [&] {
+            pe.addImport(runtime.dll, runtime.rtti);
+            qualifiedPEImports.emplace(runtime.dll, runtime.rtti);
+            enc.load_iat_func(RAX, runtime.dll + ":" + runtime.rtti);
+            enc.mov_rm(RAX, RAX, 0);
+        };
+
+        enc.bindLabel(runtime.invoke);
+        const auto firstWord = runtime.mingw ? 0 : 8;
+        enc.mov_rm(RAX, RCX, firstWord);
+        enc.mov_rm32(R10, RDX, 0);
+        enc.mov_rm32(RDX, RCX, firstWord + 8);
+        enc.mov_rr(RCX, R10);
+        enc.jmp_r(RAX);
+
+        if (runtime.mingw) {
+            enc.bindLabel(runtime.manage);
+            const auto type = enc.createLabel();
+            const auto target = enc.createLabel();
+            const auto done = enc.createLabel();
+            enc.cmp_ri32(R8, 0);
+            enc.je(type);
+            enc.cmp_ri32(R8, 1);
+            enc.je(target);
+            enc.cmp_ri32(R8, 2);
+            enc.jne(done);
+            enc.mov_rm(R10, RDX, 0);
+            enc.mov_rm(R11, RDX, 8);
+            enc.mov_mr(RCX, 0, R10);
+            enc.mov_mr(RCX, 8, R11);
+            enc.jmp(done);
+            enc.bindLabel(type);
+            readType();
+            enc.mov_mr(RCX, 0, RAX);
+            enc.jmp(done);
+            enc.bindLabel(target);
+            enc.mov_mr(RCX, 0, RDX);
+            enc.bindLabel(done);
+            enc.xor_r32(RAX, RAX);
+            enc.ret();
+            return;
+        }
+        enc.bindLabel(runtime.copy);
+        for (int offset : {0, 8, 16}) {
+            enc.mov_rm(R10, RCX, offset);
+            enc.mov_mr(RDX, offset, R10);
+        }
+        enc.mov_rr(RAX, RDX);
+        enc.ret();
+        enc.bindLabel(runtime.type);
+        readType();
+        enc.ret();
+        enc.bindLabel(runtime.destroy);
+        enc.ret();
+        enc.bindLabel(runtime.get);
+        enc.mov_rr(RAX, RCX);
+        enc.add_ri(RAX, 8);
+        enc.ret();
+    }
+
+    ThavaType emitCAttachObserveCall(const CCallNode& call, const CAttachFunction& info) {
+        const auto found = std::find_if(cppObserveThunks.begin(), cppObserveThunks.end(),
+            [&](const CAttachObserveThunk& thunk) { return thunk.target == &info; });
+        const auto entry = found == cppObserveThunks.end() ? enc.createLabel() : found->entry;
+        if (found == cppObserveThunks.end()) cppObserveThunks.push_back({entry, &info});
+        emitCAttachCallback(call.args[0].get(), info.params[0].callback);
+        enc.mov_rr(x86::RCX, x86::RAX);
+        enc.call_label(entry);
+        return ThavaType::INT;
+    }
+
+    // RAX is the live exception object and RDX the current ABI type descriptor.
+    void emitCAttachObservation(const CAttachFunction& info, int32_t record, size_t rethrow) {
+        using namespace x86;
+        pe.addImport(info.dll, info.cppObserveRtti);
+        qualifiedPEImports.emplace(info.dll, info.cppObserveRtti);
+        enc.load_iat_func(R10, info.dll + ":" + info.cppObserveRtti);
+        enc.mov_rm(R10, R10, 0);
+        enc.cmp_rr(RDX, R10);
+        enc.jne(rethrow);
+        enc.test_rr(RAX, RAX);
+        enc.je(rethrow);
+        enc.mov_mr_rbp(record + 24, RAX);
+        enc.mov_mr_rbp(record + 32, RDX);
+        enc.mov_rr(RCX, RAX);
+        callCAttachTemporarySymbol(info.dll, info.cppObserveWhat);
+        enc.mov_rr(R8, RAX);
+        enc.mov_rm_rbp(RCX, record + 24);
+        enc.mov_rm_rbp(RDX, record + 32);
+        if (info.mingw) enc.mov_rm(RDX, RDX, 8);
+        else enc.add_ri(RDX, 16);
+        enc.mov_rm_rbp(RAX, record);
+        enc.call_r(RAX);
+        enc.test_rr(RAX, RAX);
+        enc.jne(rethrow);
+    }
+
+    void emitCAttachMicrosoftObserver(const CppCatch& catcher) {
+        using namespace x86;
+        const auto first = static_cast<uint32_t>(enc.code.size());
+        PeEmitter::Amd64Prologue frame{first};
+        enc.bindLabel(catcher.entry);
+        unwindPush(frame, RBP);
+        enc.sub_rsp(32);
+        frame.allocation = 32;
+        frame.allocationEnd = static_cast<uint8_t>(enc.code.size() - first);
+        enc.mov_rr(RBP, RDX);
+        enc.add_ri(RBP, win64FrameOffset);
+        const auto rethrow = enc.createLabel();
+        const std::string crt = "VCRUNTIME140.dll";
+        enc.mov_ri64(R10, 1);
+        enc.mov_mr_rbp(catcher.record + 8, R10);
+        callCAttachTemporarySymbol(crt, "__current_exception");
+        enc.mov_rm(RAX, RAX, 0);
+        enc.test_rr(RAX, RAX);
+        enc.je(rethrow);
+        enc.mov_rm32(R10, RAX, 24);
+        enc.cmp_ri32(R10, 4);
+        enc.jl(rethrow);
+        enc.mov_rm(R10, RAX, 48);
+        enc.test_rr(R10, R10);
+        enc.je(rethrow);
+        enc.mov_rm(R11, RAX, 56);
+        enc.mov_rm32(RDX, R10, 12);
+        enc.add_rr(RDX, R11);
+        enc.mov_rm32(RDX, RDX, 4);
+        enc.add_rr(RDX, R11);
+        enc.mov_rm32(RDX, RDX, 4);
+        enc.add_rr(RDX, R11);
+        enc.mov_rm(RAX, RAX, 40);
+        emitCAttachObservation(*catcher.observer, catcher.record, rethrow);
+        enc.xor_r32(R10, R10);
+        enc.mov_mr_rbp(catcher.record + 8, R10);
+        enc.lea_rip_label(RAX, catcher.resume);
+        enc.add_rsp(32);
+        enc.pop(RBP);
+        enc.ret();
+        enc.bindLabel(rethrow);
+        enc.xor_r32(RCX, RCX);
+        enc.xor_r32(RDX, RDX);
+        callCAttachTemporarySymbol(crt, "_CxxThrowException");
+        enc.emit8(0xcc);
+        pe.addAmd64Unwind(std::move(frame), static_cast<uint32_t>(enc.code.size()));
+    }
+
+    void emitCAttachObserveThunk(const CAttachObserveThunk& thunk) {
+        using namespace x86;
+        const auto& info = *thunk.target;
+        enc.bindLabel(thunk.entry);
+        auto prologue = emitNativeFunctionPrologue();
+        beginCppFrame();
+        const auto record = allocateCRecordTemp(64, {});
+        enc.mov_mr_rbp(record, RCX);
+        enc.xor_r32(RAX, RAX);
+        enc.mov_mr_rbp(record + 8, RAX);
+        enc.mov_mr_rbp(record + 16, R15);
+        enc.mov_mr_rbp(record + 40, RSP);
+        const auto resume = enc.createLabel();
+        const auto exit = enc.createLabel();
+        const auto original = appendCppState(-1);
+        markCppState(original);
+        const auto firstState = appendCppState(original);
+        markCppState(firstState);
+        const auto tryBegin = static_cast<uint32_t>(enc.code.size());
+        callCAttachTemporarySymbol(info.dll, info.symbol);
+        enc.xor_r32(RAX, RAX);
+        enc.jmp(exit);
+
+        const auto landing = static_cast<uint32_t>(enc.code.size());
+        const auto catchState = appendCppState(original);
+        const auto catcher = enc.createLabel();
+        cppFrame.tries.push_back({firstState, firstState, catchState, static_cast<uint32_t>(cppCatches.size()),
+                                  tryBegin, landing, landing, win64FrameOffset + record});
+        cppCatches.push_back({catcher, resume, record, &info});
+        markCppState(original);
+        const std::string gcc = "libstdc++-6.dll";
+        if (info.mingw) {
+            enc.mov_rm_rbp(RSP, record + 40);
+            enc.mov_rr(RCX, RAX);
+            enc.mov_rm_rbp(RAX, record + 48);
+            enc.call_r(RAX);
+            enc.mov_mr_rbp(record + 24, RAX);
+            enc.mov_ri64(R10, 1);
+            enc.mov_mr_rbp(record + 8, R10);
+            callCAttachTemporarySymbol(gcc, "__cxa_current_exception_type");
+            enc.mov_rr(RDX, RAX);
+            enc.mov_rm_rbp(RAX, record + 24);
+            const auto rethrow = enc.createLabel();
+            emitCAttachObservation(info, record, rethrow);
+            enc.xor_r32(R10, R10);
+            enc.mov_mr_rbp(record + 8, R10);
+            enc.mov_rm_rbp(RAX, record + 56);
+            enc.call_r(RAX);
+            enc.jmp(resume);
+            enc.bindLabel(rethrow);
+            callCAttachTemporarySymbol(gcc, "__cxa_rethrow");
+            enc.emit8(0xcc);
+        }
+        enc.bindLabel(resume);
+        enc.mov_rm_rbp(RSP, record + 40);
+        enc.mov_rm_rbp(R15, record + 16);
+        enc.mov_ri64(RAX, 1);
+        enc.bindLabel(exit);
+        emitNativeFunctionEpilogue();
+        const auto end = static_cast<uint32_t>(enc.code.size());
+        if (info.mingw) cppFrame.states.front().cleanup = end;
+        prologue.cpp = std::move(cppFrame);
+        cppFrameActive = false;
+        cppUnwindFrames.push_back({std::move(prologue), end, true, info.mingw});
+        if (info.mingw) emitCppCleanup(end, [&] {
+            const auto done = enc.createLabel();
+            enc.mov_rm_rbp(RAX, record + 8);
+            enc.test_rr(RAX, RAX);
+            enc.je(done);
+            enc.xor_r32(R10, R10);
+            enc.mov_mr_rbp(record + 8, R10);
+            enc.mov_rm_rbp(RAX, record + 56);
+            enc.call_r(RAX);
+            enc.bindLabel(done);
+        });
+    }
+
+    ThavaType emitCAttachCall(const CCallNode& call, const CAttachFunction& info, bool materialize = true) {
+        if (info.privateGnuCatch) {
+            const auto& runtime = *info.privateGnuCatch;
+            pe.addImport(info.dll, runtime.anchor);
+            qualifiedPEImports.emplace(info.dll, runtime.anchor);
+            privateGnuCatches.emplace(std::pair{info.dll, runtime.anchor}, runtime);
+        }
+        if (!info.cppObserveRtti.empty()) return emitCAttachObserveCall(call, info);
+        if (!info.cppCaptureRtti.empty()) return emitCAttachCapturedFunction(call, info);
+        if (info.temporary) return emitCAttachTemporaryCall(call, info);
+        if (info.cppData != CAttachDataMember::None) return emitCAttachDataMember(call, info);
+        using namespace x86;
+        const auto saved = currentFrameOffset;
+        struct ArgumentSlot { int32_t offset; bool floating; };
+        std::vector<ArgumentSlot> slots;
+        int32_t pointerSlot = 0;
+        if (call.pointerSource) {
+            emitExpr(call.pointerSource.get(), ThavaType::INT);
+            const auto valid = enc.createLabel();
+            enc.test_rr(RAX, RAX);
+            enc.jne(valid);
+            emitThrowCall(nullptr, nullptr, "Cannot call a null C function pointer.");
+            enc.bindLabel(valid);
+            pointerSlot = allocateFrameSlot();
+            enc.mov_mr_rbp(pointerSlot, RAX);
+        }
+        const auto fp = [](ThavaType t) { return t == ThavaType::FLOAT || t == ThavaType::DOUBLE; };
+        const auto& result = info.result;
+        const bool usesAvx = result.vectorBytes == 32 ||
+            std::any_of(info.params.begin(), info.params.end(), [](const CAttachType& param) {
+                return param.vectorBytes == 32;
+            });
+        if (usesAvx) emitRequireCAttachAvx();
+        const auto* resultLayout = result.recordName.empty() ? nullptr : &g_cRecordLayouts.at(result.recordName);
+        const int resultSize = resultLayout ? resultLayout->totalSize : result.cppArrayExtent * 4;
+        const bool microsoftReceiver = info.cppReceiver && !info.mingw;
+        const bool sysvRecordResult = info.sysv && resultLayout;
+        const auto resultClasses = sysvRecordResult ? classifySysvRecord(*resultLayout) : SysvClasses{};
+        const bool indirectResult = resultSize && !result.vectorCount &&
+            (sysvRecordResult ? sysvMemory(resultClasses) : microsoftReceiver || !cRecordInRegister(resultSize));
+        int32_t resultSlot = 0;
+        int32_t memberPointerSlot = 0;
+        if (indirectResult || result.vectorCount || sysvRecordResult) {
+            const int storage = sysvRecordResult ? (resultSize + 7) & ~7 : resultSize;
+            if (materialize && resultLayout) emitCRecordAllocation(storage, resultLayout->cAlignment);
+            else emitCRecordTemp(RAX, storage, resultLayout ? resultLayout->cAlignment : 4, call.span);
+            resultSlot = allocateFrameSlot();
+            if (indirectResult && !microsoftReceiver) slots.push_back({resultSlot, false});
+            enc.mov_mr_rbp(resultSlot, RAX);
+        }
+        const CAttachType unspecified;
+        for (size_t i = 0; i < call.args.size(); ++i) {
+            const bool variadicArg = i >= info.params.size();
+            const auto& param = variadicArg ? unspecified : info.params[i];
+            const auto expected = param.type;
+            const auto& record = param.recordName;
+            const int bytes = record.empty() || param.byReference ? 0 : g_cRecordLayouts.at(record).totalSize;
+            const auto* inner = dynamic_cast<CCallNode*>(call.args[i].get());
+            const bool directRecord = bytes && !info.sysv && inner && inner->metadata() &&
+                !inner->metadata()->sysv && inner->recordResult() == record;
+            const auto* constructor = dynamic_cast<StructInstantiateNode*>(call.args[i].get());
+            auto* argument = call.args[i].get();
+            const auto* literal = dynamic_cast<const LiteralNode*>(argument);
+            const bool forwardPointer = i < call.forwardCallbackPointer.size() && call.forwardCallbackPointer[i];
+            const bool callback = !param.callback.empty() && !forwardPointer &&
+                (!literal || literal->getLitType() != ThavaType::NONE);
+            if (param.cppArrayExtent) emitCAttachArrayArgument(argument, param.cppArrayExtent);
+            const auto actual = param.cppArrayExtent ? ThavaType::LIST :
+                callback ? emitCAttachCallback(argument, param.callback, param.pointee.get()) :
+                directRecord ? emitCAttachCall(*inner, *inner->metadata(), false) :
+                bytes && constructor ? emitExprRaw(argument, expected, true) :
+                emitExpr(argument, expected);
+            if (param.cppObjectAlignment) {
+                requireCAttachAddress(RAX, "C++ object storage cannot be null.");
+                const auto aligned = enc.createLabel();
+                enc.mov_rr(R10, RAX);
+                enc.and_ri(R10, param.cppObjectAlignment - 1);
+                enc.test_rr(R10, R10);
+                enc.je(aligned);
+                emitThrowCall(nullptr, nullptr, "C++ object storage has incorrect alignment.");
+                enc.bindLabel(aligned);
+            }
+            if (i == 1 && info.cppMember != CAttachMemberPointer::None) {
+                memberPointerSlot = allocateFrameSlot();
+                enc.mov_mr_rbp(memberPointerSlot, RAX);
+                continue;
+            }
+            if (!info.sysv && bytes && cRecordInRegister(bytes) && (!directRecord || (inner->metadata()->cppReceiver && !inner->metadata()->mingw)))
+                readCWord(RAX, RAX, 0, bytes);
+            if (bytes && (info.sysv || !cRecordInRegister(bytes))) {
+                const int storage = info.sysv ? (bytes + 7) & ~7 : bytes;
+                emitCRecordTemp(R11, storage, g_cRecordLayouts.at(record).cAlignment, call.span);
+                if (storage != bytes) {
+                    enc.xor_r32(R10, R10);
+                    enc.mov_mr(R11, bytes & ~7, R10);
+                }
+                copyCRecord(bytes);
             }
             const auto slot = allocateFrameSlot();
             if (slot < -1984)
                 diag::fail("C arguments exceed the available native frame space.", call.span);
-            slots.push_back(slot);
-            if (fp(expected)) {
+            const auto abiType = variadicArg && fp(actual) ? ThavaType::DOUBLE : expected;
+            slots.push_back({slot, fp(abiType)});
+            // MSVC places the member return buffer immediately after this.
+            if (i == 0 && microsoftReceiver && indirectResult) slots.push_back({resultSlot, false});
+            if (fp(abiType)) {
                 if (!fp(actual)) enc.cvtsi2sd(XMM0, RAX);
-                if (expected == ThavaType::FLOAT) {
+                if (abiType == ThavaType::FLOAT) {
                     enc.cvtsd2ss(XMM0, XMM0);
                     enc.xor_r32(R10, R10);
                     enc.mov_mr_rbp(currentFrameOffset, R10);
@@ -6395,26 +8258,228 @@ public:
                 enc.mov_mr_rbp(currentFrameOffset, RAX);
             }
         }
-        constexpr Reg gp[] = {RCX, RDX, R8, R9};
-        constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3};
-        const auto frame = static_cast<int32_t>((std::max<size_t>(4, slots.size()) * 8 + 15) & ~size_t(15));
-        enc.sub_ri32(RSP, frame);
-        for (size_t i = 0; i < slots.size(); ++i) {
-            if (i >= 4) {
-                enc.mov_rm_rbp(R10, slots[i]);
-                enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
-            } else if ((!indirectResult || i != 0) && fp(info.params[i - indirectResult].type)) {
-                enc.movsd_rm_rbp(simd[i], slots[i]);
-            } else {
-                enc.mov_rm_rbp(gp[i], slots[i]);
+        if (info.cppStructorFlag >= 0) {
+            const auto slot = allocateFrameSlot();
+            enc.mov_ri64(RAX, info.cppStructorFlag);
+            enc.mov_mr_rbp(slot, RAX);
+            slots.push_back({slot, false});
+        }
+        // The caller supplies explicit result storage after this in Thava.
+        // The GNU ABI puts the result buffer first on the machine call.
+        if (info.gnuMemberResult) std::swap(slots[0], slots[1]);
+        const bool receiverAfterResult = info.mingw && (indirectResult || info.gnuMemberResult);
+        if (info.cppReceiver) {
+            const auto receiver = slots[receiverAfterResult ? 1 : 0].offset;
+            enc.mov_rm_rbp(RAX, receiver);
+            requireCAttachAddress(RAX, "Cannot call a C++ member with a null object.");
+            if (info.cppThis.vbptr >= 0) {
+                enc.mov_ri64(R10, info.cppThis.vbptr);
+                enc.mov_ri64(R11, info.cppThis.vbtable);
+                adjustCppVirtualBase();
+            }
+            if (info.cppThis.vtable) {
+                enc.mov_rm(R10, RAX, 0);
+                requireCAttachAddress(R10, "C++ object has a null virtual table.");
+                enc.mov_rm(R10, R10, info.cppThis.vtable);
+                enc.add_rr(RAX, R10);
+            }
+            if (info.cppThis.offset) enc.add_ri(RAX, info.cppThis.offset);
+
+            if (info.cppMember == CAttachMemberPointer::Itanium) {
+                enc.mov_rm_rbp(R10, memberPointerSlot);
+                requireCAttachAddress(R10, "C++ member pointer storage cannot be null.");
+                enc.mov_rm(R11, R10, 0);
+                requireCAttachAddress(R11, "Cannot call a null C++ member function pointer.");
+                enc.mov_rm(R10, R10, 8);
+                enc.add_rr(RAX, R10);
+                // A tagged function pointer holds one plus a byte offset into
+                // the adjusted receiver's vtable. Otherwise it is a code address.
+                const auto resolved = enc.createLabel();
+                enc.mov_rr(R10, R11);
+                enc.and_ri(R10, 1);
+                enc.test_rr(R10, R10);
+                enc.je(resolved);
+                enc.mov_rm(R10, RAX, 0);
+                requireCAttachAddress(R10, "C++ object has a null virtual table.");
+                enc.add_rr(R10, R11);
+                enc.mov_rm(R11, R10, -1);
+                requireCAttachAddress(R11, "C++ virtual method has a null address.");
+                enc.bindLabel(resolved);
+                pointerSlot = allocateFrameSlot();
+                enc.mov_mr_rbp(pointerSlot, R11);
+            } else if (memberPointerSlot) {
+                enc.mov_rm_rbp(R10, memberPointerSlot);
+                requireCAttachAddress(R10, "C++ member pointer storage cannot be null.");
+                enc.mov_rm(R11, R10, 0);
+                requireCAttachAddress(R11, "Cannot call a null C++ member function pointer.");
+                pointerSlot = allocateFrameSlot();
+                enc.mov_mr_rbp(pointerSlot, R11);
+
+                const auto model = info.cppMember;
+                if (model == CAttachMemberPointer::Virtual || model == CAttachMemberPointer::General) {
+                    readCWord(R11, R10, model == CAttachMemberPointer::General ? 16 : 12, 4, true);
+                    const auto adjusted = enc.createLabel();
+                    if (model == CAttachMemberPointer::General) {
+                        enc.test_rr(R11, R11);
+                        enc.je(adjusted);
+                        readCWord(R10, R10, 12, 4, true);
+                    } else {
+                        enc.mov_ri64(R10, info.cppMemberVbptr);
+                    }
+                    adjustCppVirtualBase();
+                    enc.bindLabel(adjusted);
+                }
+                if (model != CAttachMemberPointer::Single) {
+                    enc.mov_rm_rbp(R10, memberPointerSlot);
+                    readCWord(R10, R10, 8, 4, true);
+                    enc.add_rr(RAX, R10);
+                }
+            }
+            enc.mov_mr_rbp(receiver, RAX);
+        }
+        int32_t frame;
+        int32_t sysvPreserved = 0;
+        if (info.sysv) {
+            SysvArguments plan;
+            if (indirectResult) plan.add(nullptr, false);
+            for (size_t i = indirectResult; i < slots.size(); ++i) {
+                const auto parameter = i - indirectResult;
+                plan.add(parameter < info.params.size() ? sysvLayout(info.params[parameter]) : nullptr,
+                         slots[i].floating);
+            }
+            sysvPreserved = (plan.stack + 15) & ~15;
+            frame = sysvPreserved + 16 + 16 * 10;
+            enc.sub_ri32(RSP, frame);
+            enc.mov_mr_rsp(sysvPreserved, RDI);
+            enc.mov_mr_rsp(sysvPreserved + 8, RSI);
+            for (unsigned i = 0; i < 10; ++i)
+                enc.movups_mr(RSP, sysvPreserved + 16 + i * 16, static_cast<Xmm>(i + 6), false);
+            for (size_t i = 0; i < slots.size(); ++i) {
+                const auto& slot = slots[i];
+                const auto& arg = plan.values[i];
+                if (arg.layout) {
+                    enc.mov_rm_rbp(RAX, slot.offset);
+                    auto integers = arg.gp;
+                    auto floats = arg.sse;
+                    for (int offset = 0; offset < arg.layout->totalSize; offset += 8) {
+                        if (arg.stack >= 0) {
+                            enc.mov_rm(R10, RAX, offset);
+                            enc.mov_mr_rsp(arg.stack + offset, R10);
+                        } else if (arg.classes[offset / 8] == SysvClass::Integer) {
+                            enc.mov_rm(sysvGp[integers++], RAX, offset);
+                        } else if (arg.classes[offset / 8] == SysvClass::Sse) {
+                            enc.movsd_rm(static_cast<Xmm>(floats++), RAX, offset);
+                        }
+                    }
+                } else if (arg.stack >= 0) {
+                    enc.mov_rm_rbp(R10, slot.offset);
+                    enc.mov_mr_rsp(arg.stack, R10);
+                } else if (slot.floating) {
+                    enc.movsd_rm_rbp(static_cast<Xmm>(arg.sse), slot.offset);
+                } else {
+                    enc.mov_rm_rbp(sysvGp[arg.gp], slot.offset);
+                }
+            }
+            // SysV variadic functions use AL for the number of used SSE registers.
+            if (info.variadic) enc.mov_ri64(RAX, plan.sse);
+        } else {
+            constexpr Reg gp[] = {RCX, RDX, R8, R9};
+            constexpr Xmm simd[] = {XMM0, XMM1, XMM2, XMM3, XMM4, XMM5};
+            const size_t simdLimit = info.vectorcall ? 6 : 4;
+            const auto vectorArgs = vectorcallRegisters(info);
+            frame = static_cast<int32_t>((std::max<size_t>(4, slots.size()) * 8 + 15) & ~size_t(15));
+            enc.sub_ri32(RSP, frame);
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (i < vectorArgs.size() && !vectorArgs[i].empty()) {
+                    enc.mov_rm_rbp(RAX, slots[i].offset);
+                    const int width = info.params[i + (memberPointerSlot && i >= 1)].vectorBytes;
+                    for (size_t lane = 0; lane < vectorArgs[i].size(); ++lane)
+                        enc.movups_rm(vectorArgs[i][lane], RAX, static_cast<int32_t>(lane * width), width == 32);
+                } else if (slots[i].floating && i < simdLimit) {
+                    enc.movsd_rm_rbp(simd[i], slots[i].offset);
+                    // Ordinary C variadic calls also pass floating register arguments in GP registers.
+                    if (info.variadic) enc.mov_rm_rbp(gp[i], slots[i].offset);
+                } else if (!slots[i].floating && i < 4) {
+                    enc.mov_rm_rbp(gp[i], slots[i].offset);
+                } else {
+                    enc.mov_rm_rbp(R10, slots[i].offset);
+                    enc.mov_mr_rsp(static_cast<int32_t>(i * 8), R10);
+                }
             }
         }
-        pe.addImport(info.dll, info.symbol);
-        qualifiedPEImports.emplace(info.dll, info.symbol);
-        enc.call_iat_func(info.dll + ":" + info.symbol);
+        if (info.cppVirtualSlot >= 0) {
+            enc.mov_rm(R11, receiverAfterResult ? RDX : RCX, 0);
+            const auto validTable = enc.createLabel();
+            enc.test_rr(R11, R11);
+            enc.jne(validTable);
+            emitThrowCall(nullptr, nullptr, "C++ object has a null virtual table.");
+            enc.bindLabel(validTable);
+            enc.mov_rm(R11, R11, info.cppVirtualSlot * 8);
+            const auto validMethod = enc.createLabel();
+            enc.test_rr(R11, R11);
+            enc.jne(validMethod);
+            emitThrowCall(nullptr, nullptr, "C++ virtual method has a null address.");
+            enc.bindLabel(validMethod);
+            enc.call_r(R11);
+        } else if (pointerSlot) {
+            enc.mov_rm_rbp(R11, pointerSlot);
+            enc.call_r(R11);
+        } else {
+            pe.addImport(info.dll, info.symbol);
+            qualifiedPEImports.emplace(info.dll, info.symbol);
+            enc.call_iat_func(info.dll + ":" + info.symbol);
+        }
+        if (info.sysv) {
+            enc.mov_rm(RDI, RSP, sysvPreserved);
+            enc.mov_rm(RSI, RSP, sysvPreserved + 8);
+            for (unsigned i = 0; i < 10; ++i)
+                enc.movups_rm(static_cast<Xmm>(i + 6), RSP, sysvPreserved + 16 + i * 16, false);
+        }
         enc.add_ri32(RSP, frame);
+        if (info.cppGuard) {
+            const auto ok = enc.createLabel();
+            enc.shl_ri(RAX, 32);
+            enc.shr_ri(RAX, 32);
+            enc.test_rr(RAX, RAX);
+            enc.je(ok);
+            const auto unknown = enc.createLabel();
+            enc.cmp_ri32(RAX, 1);
+            enc.jne(unknown);
+            emitThrowCall(nullptr, nullptr, "C++ DLL caught a std::exception.");
+            enc.bindLabel(unknown);
+            emitThrowCall(nullptr, nullptr, "C++ DLL reported an unknown exception.");
+            enc.bindLabel(ok);
+        }
+        if (result.cppArrayExtent) {
+            emitCAttachArrayResult(result.cppArrayExtent, indirectResult ? resultSlot : 0);
+            currentFrameOffset = saved;
+            return result.type;
+        }
+        if (indirectResult && info.cppReceiver) enc.mov_rm_rbp(RAX, resultSlot);
         currentFrameOffset = saved;
-        if (resultSize && !indirectResult && materialize) {
+        if (sysvRecordResult) {
+            enc.mov_rm_rbp(R11, resultSlot);
+            if (!indirectResult) {
+                constexpr Reg resultGp[] = {RAX, RDX};
+                unsigned integers = 0, floats = 0;
+                for (int offset = 0; offset < resultSize; offset += 8) {
+                    if (resultClasses[offset / 8] == SysvClass::Integer)
+                        enc.mov_mr(R11, offset, resultGp[integers++]);
+                    else if (resultClasses[offset / 8] == SysvClass::Sse)
+                        enc.movsd_mr(R11, offset, static_cast<Xmm>(floats++));
+                    else {
+                        enc.xor_r32(R10, R10);
+                        enc.mov_mr(R11, offset, R10);
+                    }
+                }
+            }
+            enc.mov_rr(RAX, R11);
+        } else if (result.vectorCount) {
+            enc.mov_rm_rbp(RAX, resultSlot);
+            for (unsigned lane = 0; lane < result.vectorCount; ++lane)
+                enc.movups_mr(RAX, static_cast<int32_t>(lane) * result.vectorBytes,
+                              static_cast<Xmm>(lane), result.vectorBytes == 32);
+        } else if (resultSize && !indirectResult && materialize) {
             const auto slot = allocateFrameSlot();
             enc.mov_mr_rbp(slot, RAX);
             enc.mov_ri64(RCX, resultSize);
@@ -6423,6 +8488,7 @@ public:
             writeCWord(RAX, 0, R10, resultSize);
             currentFrameOffset = saved;
         }
+        if (usesAvx) enc.vzeroupper();
         if (result.bits > 0 && result.bits < 64) {
             const auto shift = static_cast<uint8_t>(64 - result.bits);
             enc.shl_ri(RAX, shift);
@@ -6435,6 +8501,10 @@ public:
 
     ThavaType emitCLibMethod(CLibMethodNode* clibNode) {
         if (!clibNode) return ThavaType::UNKNOWN;
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            if (clibNode->typedCall)
+                return emitCAttachCall(*clibNode->typedCall, *clibNode->typedCall->metadata());
+        }
 
         if (clibNode->method == "load") {
             if (clibNode->args.empty()) {
@@ -6880,7 +8950,11 @@ public:
             return globalEnv->getCustomType(v->getName());
         }
         if (const auto* call = dynamic_cast<CCallNode*>(n)) return call->recordResult();
+        if (const auto* method = dynamic_cast<CLibMethodNode*>(n); method && method->typedCall)
+            return method->typedCall->recordResult();
         if (const auto* constructor = dynamic_cast<StructInstantiateNode*>(n)) return constructor->structName;
+        if (const auto* index = dynamic_cast<IndexNode*>(n); index && index->cArrayField)
+            return index->cArrayField->customType;
         if (dynamic_cast<LocVarNode*>(n)) return currentClassName;
         if (auto p = dynamic_cast<ParVarNode*>(n)) return p->baseClassName;
         if (auto m = dynamic_cast<MemberAccessNode*>(n)) {
@@ -6979,17 +9053,14 @@ public:
         currentBaseClassName = (bit != classBase.end()) ? bit->second : std::string();
 
         enc.bindLabel(labelId);
-        enc.push(x86::RBP);
-        enc.mov_rr(x86::RBP, x86::RSP);
-        enc.sub_rsp(2048);
-
-        currentFrameOffset = -32;
-        maxFrameOffset = -32;
+        auto prologue = emitNativeFunctionPrologue();
         currentFuncRetLabel = enc.createLabel();
         currentFuncRetType = retType;
         currentFuncRetWidth = retWidth;
 
         enterFunctionScope();
+        beginCppFrame();
+        const auto defers = setupDefers(body);
 
         x86::Reg intRegs[] = { x86::RCX, x86::RDX, x86::R8, x86::R9 };
         x86::Xmm xmmRegs[] = { x86::XMM0, x86::XMM1, x86::XMM2, x86::XMM3 };
@@ -7049,6 +9120,8 @@ public:
 
         enc.bindLabel(currentFuncRetLabel);
 
+        emitFunctionDefers(defers, retType);
+
         // Copy collection parameters back to the caller (same rule as functions).
         for (size_t i = 0; i < params.size(); ++i) {
             if (!isCollectionType(params[i].first)) continue;
@@ -7059,10 +9132,9 @@ public:
             enc.mov_mr(x86::R11, 0, x86::R10);
         }
 
+        emitNativeFunctionEpilogue();
+        finishCppFrame(std::move(prologue), defers);
         exitFunctionScope();
-        enc.add_rsp(2048);
-        enc.pop(x86::RBP);
-        enc.ret();
 
         currentClassName = prevClass;
         currentBaseClassName = prevBase;
@@ -7214,7 +9286,7 @@ public:
                     enc.divsd_rr(x86::XMM1, x86::XMM0);
                     enc.movsd_mr(x86::RCX, fld.offset, x86::XMM1);
                 }
-            } else if (fld.bitWidth || (sinfo.cAlignment && !fld.customType.empty())) {
+            } else if (fld.bitWidth || (sinfo.cAlignment && fld.type == ThavaType::CUSTOM)) {
                 writeCField(fld);
             } else if (fld.cBytes) {
                 if (massign->op != "=") {
@@ -7291,6 +9363,12 @@ public:
                 }
             } else if (g_structs.count(vdecl->customTypeName)) {
                 const auto& sinfo = g_structs[vdecl->customTypeName];
+                if (sinfo.hasFlexibleArray()) {
+                    emitAllocateCFlexibleRecord(sinfo, 0);
+                    enc.mov_mr_rbp(offset, x86::RAX);
+                    invalidateRegCache();
+                    return;
+                }
                 enc.mov_ri64(x86::RCX, sinfo.totalSize);
                 enc.call_iat_func("malloc");
                 currentFrameOffset -= 8;
@@ -7992,56 +10070,23 @@ public:
         }
 
         if (auto consOut = dynamic_cast<ConsOutNode*>(node)) {
-            auto* ending = consOut->getEnding();
-            if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(consOut->getExpr())) {
-                for (const auto& part : interpolation->parts) {
-                    const auto et = emitExpr(part.get());
-                    if (et == ThavaType::BOXED || et == ThavaType::MULTYPE) {
-                        if (et == ThavaType::BOXED) emitBoxedString();
-                        else emitMultypeString();
-                        emitCallPrintf(offFmtStr, x86::RAX, true);
-                    } else if (et == ThavaType::INT) {
-                        if (part->unsignedBits) {
-                            emitStringCast(et, true);
-                            emitCallPrintf(offFmtStr, x86::RAX, true);
-                        } else emitCallPrintf(offFmtInt, x86::RAX, true);
-                    } else if (et == ThavaType::BOOL) {
-                        size_t trueLbl = enc.createLabel();
-                        size_t endLbl = enc.createLabel();
-                        enc.test_rr(x86::RAX, x86::RAX);
-                        enc.jne(trueLbl);
-                        enc.lea_rip_rdata(x86::RDX, offStrFalse);
-                        enc.jmp(endLbl);
-                        enc.bindLabel(trueLbl);
-                        enc.lea_rip_rdata(x86::RDX, offStrTrue);
-                        enc.bindLabel(endLbl);
-                        emitCallPrintf(offFmtStr, x86::RDX, true);
-                    } else if (et == ThavaType::FLOAT || et == ThavaType::DOUBLE) {
-                        emitCallPrintfFloat(offFmtFloat, x86::XMM0);
-                    } else if (et == ThavaType::STRING || et == ThavaType::DECIMAL) {
-                        emitCallPrintf(offFmtStr, x86::RAX, true);
-                    } else if (et == ThavaType::NONE) {
-                        uint32_t off = pe.addStringLiteralOffset("none");
-                        enc.lea_rip_rdata(x86::RDX, off);
-                        emitCallPrintf(offFmtStr, x86::RDX, true);
-                    } else if (et == ThavaType::CUSTOM) {
-                        uint32_t off = pe.addStringLiteralOffset("<struct object>");
-                        enc.lea_rip_rdata(x86::RDX, off);
-                        emitCallPrintf(offFmtStr, x86::RDX, true);
-                    }
+            const auto collectionElement = [&](ASTNode* value) {
+                if (const auto* variable = dynamic_cast<VarNode*>(value)) {
+                    const auto found = listElemTypes.find(variable->getName());
+                    return found == listElemTypes.end() ? ThavaType::INT : found->second;
                 }
-                if (!ending) emitCallPrintf(offFmtNL);
-            } else {
-                ThavaType et = emitExpr(consOut->getExpr());
+                return lastCollectionElemType;
+            };
+            const auto writeValue = [&](ThavaType et, bool unsignedValue, ThavaType element, bool newline) {
                 if (et == ThavaType::BOXED || et == ThavaType::MULTYPE) {
                     if (et == ThavaType::BOXED) emitBoxedString();
                     else emitMultypeString();
-                    emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RAX, true);
+                    emitCallPrintf(newline ? offFmtStrNL : offFmtStr, x86::RAX, true);
                 } else if (et == ThavaType::INT) {
-                    if (consOut->getExpr()->unsignedBits) {
+                    if (unsignedValue) {
                         emitStringCast(et, true);
-                        emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RAX, true);
-                    } else emitCallPrintf(ending ? offFmtInt : offFmtIntNL, x86::RAX, true);
+                        emitCallPrintf(newline ? offFmtStrNL : offFmtStr, x86::RAX, true);
+                    } else emitCallPrintf(newline ? offFmtIntNL : offFmtInt, x86::RAX, true);
                 } else if (et == ThavaType::BOOL) {
                     size_t trueLbl = enc.createLabel();
                     size_t endLbl = enc.createLabel();
@@ -8052,31 +10097,20 @@ public:
                     enc.bindLabel(trueLbl);
                     enc.lea_rip_rdata(x86::RDX, offStrTrue);
                     enc.bindLabel(endLbl);
-                    emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RDX, true);
+                    emitCallPrintf(newline ? offFmtStrNL : offFmtStr, x86::RDX, true);
                 } else if (et == ThavaType::FLOAT || et == ThavaType::DOUBLE) {
-                    emitCallPrintfFloat(ending ? offFmtFloat : offFmtFloatNL, x86::XMM0);
+                    emitCallPrintfFloat(newline ? offFmtFloatNL : offFmtFloat, x86::XMM0);
                 } else if (et == ThavaType::STRING || et == ThavaType::DECIMAL) {
-                    emitCallPrintf(ending ? offFmtStr : offFmtStrNL, x86::RAX, true);
+                    emitCallPrintf(newline ? offFmtStrNL : offFmtStr, x86::RAX, true);
                 } else if (et == ThavaType::NONE) {
-                    uint32_t off = pe.addStringLiteralOffset(ending ? "none" : "none\n");
+                    uint32_t off = pe.addStringLiteralOffset(newline ? "none\n" : "none");
                     enc.lea_rip_rdata(x86::RDX, off);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
                 } else if (et == ThavaType::CUSTOM) {
-                    uint32_t off = pe.addStringLiteralOffset(ending ? "<struct object>" : "<struct object>\n");
+                    uint32_t off = pe.addStringLiteralOffset(newline ? "<struct object>\n" : "<struct object>");
                     enc.lea_rip_rdata(x86::RDX, off);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
                 } else if (et == ThavaType::LIST || et == ThavaType::TUPLE) {
-                    // Determine the element type so each item is printed with the
-                    // correct format (double bit patterns / string pointers would
-                    // otherwise be printed as raw integers -> garbage output).
-                    ThavaType printElemType = ThavaType::INT;
-                    if (auto pv = dynamic_cast<VarNode*>(consOut->getExpr())) {
-                        auto leit = listElemTypes.find(pv->getName());
-                        if (leit != listElemTypes.end()) printElemType = leit->second;
-                    } else {
-                        printElemType = lastCollectionElemType;
-                    }
-
                     currentFrameOffset -= 8;
                     if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
                     int32_t listPtrSlot = currentFrameOffset;
@@ -8106,10 +10140,10 @@ public:
                     enc.imul_rr(x86::RAX, x86::R11);
                     enc.mov_rm_rbp(x86::R10, listPtrSlot);
                     enc.add_rr(x86::R10, x86::RAX);
-                    if (printElemType == ThavaType::FLOAT || printElemType == ThavaType::DOUBLE) {
+                    if (element == ThavaType::FLOAT || element == ThavaType::DOUBLE) {
                         enc.movsd_rm(x86::XMM0, x86::R10, 8); // elem as double
                         emitCallPrintfFloat(offFmtFloat, x86::XMM0);
-                    } else if (printElemType == ThavaType::STRING) {
+                    } else if (element == ThavaType::STRING) {
                         enc.mov_rm(x86::RAX, x86::R10, 8); // elem as char*
                         emitCallPrintf(offFmtStr, x86::RAX, true);
                     } else {
@@ -8136,7 +10170,7 @@ public:
                     enc.jmp(loopLbl);
 
                     enc.bindLabel(doneLbl);
-                    enc.lea_rip_rdata(x86::RDX, ending ? pe.addStringLiteralOffset("]") : offListClose);
+                    enc.lea_rip_rdata(x86::RDX, newline ? offListClose : pe.addStringLiteralOffset("]"));
                     emitCallPrintf(offFmtStr, x86::RDX, true);
                 } else if (et == ThavaType::DICT) {
                     currentFrameOffset -= 8;
@@ -8151,7 +10185,7 @@ public:
                     enc.mov_mr_rbp(idxSlot, x86::R10);
 
                     uint32_t offDictOpen = pe.addStringLiteralOffset("{");
-                    uint32_t offDictClose = pe.addStringLiteralOffset(ending ? "}" : "}\n");
+                    uint32_t offDictClose = pe.addStringLiteralOffset(newline ? "}\n" : "}");
                     uint32_t offDictColon = pe.addStringLiteralOffset(": ");
                     uint32_t offQuote = pe.addStringLiteralOffset("\"%s\"");
 
@@ -8237,9 +10271,77 @@ public:
                     enc.bindLabel(doneLbl);
                     enc.lea_rip_rdata(x86::RDX, offDictClose);
                     emitCallPrintf(offFmtStr, x86::RDX, true);
-                } else if (!ending) {
+                } else if (newline) {
                     emitCallPrintf(offFmtNL);
                 }
+            };
+            if (consOut->usePreparedOutput()) {
+                struct Value {
+                    int32_t slot;
+                    ThavaType type, element;
+                    bool unsignedValue;
+                };
+                consOut->writePrepared([&](ASTNode* value) {
+                    const auto type = emitExpr(value);
+                    const auto slot = allocateFrameSlot();
+                    if (type == ThavaType::FLOAT || type == ThavaType::DOUBLE)
+                        enc.movsd_mr_rbp(slot, x86::XMM0);
+                    else enc.mov_mr_rbp(slot, x86::RAX);
+                    return Value{slot, type, collectionElement(value), value->unsignedBits != 0};
+                }, [&](const Value& value) {
+                    if (value.type == ThavaType::FLOAT || value.type == ThavaType::DOUBLE)
+                        enc.movsd_rm_rbp(x86::XMM0, value.slot);
+                    else enc.mov_rm_rbp(x86::RAX, value.slot);
+                    writeValue(value.type, value.unsignedValue, value.element, false);
+                }, [&](const std::string& text) {
+                    enc.lea_rip_rdata(x86::RAX, pe.addStringLiteralOffset(text));
+                    emitCallPrintf(offFmtStr, x86::RAX, true);
+                });
+                return;
+            }
+            auto* ending = consOut->getEnding();
+            if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(consOut->getExpr())) {
+                for (const auto& part : interpolation->parts) {
+                    const auto et = emitExpr(part.get());
+                    if (et == ThavaType::BOXED || et == ThavaType::MULTYPE) {
+                        if (et == ThavaType::BOXED) emitBoxedString();
+                        else emitMultypeString();
+                        emitCallPrintf(offFmtStr, x86::RAX, true);
+                    } else if (et == ThavaType::INT) {
+                        if (part->unsignedBits) {
+                            emitStringCast(et, true);
+                            emitCallPrintf(offFmtStr, x86::RAX, true);
+                        } else emitCallPrintf(offFmtInt, x86::RAX, true);
+                    } else if (et == ThavaType::BOOL) {
+                        size_t trueLbl = enc.createLabel();
+                        size_t endLbl = enc.createLabel();
+                        enc.test_rr(x86::RAX, x86::RAX);
+                        enc.jne(trueLbl);
+                        enc.lea_rip_rdata(x86::RDX, offStrFalse);
+                        enc.jmp(endLbl);
+                        enc.bindLabel(trueLbl);
+                        enc.lea_rip_rdata(x86::RDX, offStrTrue);
+                        enc.bindLabel(endLbl);
+                        emitCallPrintf(offFmtStr, x86::RDX, true);
+                    } else if (et == ThavaType::FLOAT || et == ThavaType::DOUBLE) {
+                        emitCallPrintfFloat(offFmtFloat, x86::XMM0);
+                    } else if (et == ThavaType::STRING || et == ThavaType::DECIMAL) {
+                        emitCallPrintf(offFmtStr, x86::RAX, true);
+                    } else if (et == ThavaType::NONE) {
+                        uint32_t off = pe.addStringLiteralOffset("none");
+                        enc.lea_rip_rdata(x86::RDX, off);
+                        emitCallPrintf(offFmtStr, x86::RDX, true);
+                    } else if (et == ThavaType::CUSTOM) {
+                        uint32_t off = pe.addStringLiteralOffset("<struct object>");
+                        enc.lea_rip_rdata(x86::RDX, off);
+                        emitCallPrintf(offFmtStr, x86::RDX, true);
+                    }
+                }
+                if (!ending) emitCallPrintf(offFmtNL);
+            } else {
+                auto* value = consOut->getExpr();
+                const auto type = emitExpr(value);
+                writeValue(type, value->unsignedBits != 0, collectionElement(value), !ending);
             }
             if (ending) {
                 emitExpr(ending, ThavaType::STRING);
@@ -8294,8 +10396,8 @@ public:
         }
 
         if (auto tryNode = dynamic_cast<TryExceptNode*>(node)) {
-            // Handler record lives in this frame; R15 links active handlers.
-            currentFrameOffset -= 48;
+            // R15 links active handlers. Foreign catch records also hold GNU CRT entry points.
+            currentFrameOffset -= cppFrameActive ? 64 : 48;
             if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
             int32_t rec = currentFrameOffset;
 
@@ -8309,7 +10411,19 @@ public:
             enc.lea_rip_label(x86::R10, resumeLbl);
             enc.mov_mr_rbp(rec + 24, x86::R10);           // resume address
             enc.mov_mr_rbp(rec + 32, x86::RBP);           // saved RBP
+            enc.mov_mr_rbp(rec + 40, x86::RSP);           // saved RSP
             enc.lea_rm_rbp(x86::R15, rec);                // install handler
+
+            const auto catchesRuntimeError = [](const ExceptClause& clause) {
+                return clause.exceptionType.empty() || clause.exceptionType == "Exception" ||
+                       clause.exceptionType == "RuntimeError";
+            };
+            const bool catchesCpp = cppFrameActive && std::any_of(tryNode->exceptClauses.begin(),
+                                                                  tryNode->exceptClauses.end(), catchesRuntimeError);
+            const auto parentState = cppState;
+            const auto firstState = catchesCpp ? appendCppState(parentState) : -1;
+            if (catchesCpp) markCppState(firstState);
+            const auto tryBegin = static_cast<uint32_t>(enc.code.size());
 
             enterScope();
             for (const auto& s : tryNode->tryBody) emitStmt(s.get());
@@ -8318,15 +10432,29 @@ public:
             // Normal completion: pop the handler and skip the catch code.
             enc.mov_rm_rbp(x86::R15, rec + 16);
             enc.jmp(afterLbl);
+            if (catchesCpp) {
+                const auto catcher = enc.createLabel();
+                const auto lastState = static_cast<int32_t>(cppFrame.states.size()) - 1;
+                const auto catchState = appendCppState(parentState);
+                const auto landing = static_cast<uint32_t>(enc.code.size());
+                cppFrame.tries.push_back({firstState, lastState, catchState, static_cast<uint32_t>(cppCatches.size()),
+                                          tryBegin, landing, landing, win64FrameOffset + rec});
+                cppCatches.push_back({catcher, resumeLbl, rec});
+                markCppState(parentState);
+                emitGnuCatch(rec);
+            }
 
-            // A throw jumped back here.
             enc.bindLabel(resumeLbl);
+            enc.mov_rm_rbp(x86::RSP, rec + 40);
             enc.mov_rm_rbp(x86::R15, rec + 16);
+            if (catchesCpp) {
+                const auto help = cppFrame.unwindHelp - win64FrameOffset;
+                enc.mov_ri64(x86::R10, static_cast<uint64_t>(-2));
+                enc.mov_mr_rbp(help, x86::R10);
+            }
 
-            const ExceptClause* catchAll = nullptr;
             for (const auto& clause : tryNode->exceptClauses) {
-                bool isCatchAll = clause.exceptionType.empty() || clause.exceptionType == "Exception" ||
-                                  clause.exceptionType == "RuntimeError";
+                const bool isCatchAll = catchesRuntimeError(clause);
 
                 size_t nextClause = 0;
                 if (!isCatchAll) {
@@ -8348,10 +10476,9 @@ public:
                 exitScope();
                 enc.jmp(afterLbl);
 
-                if (!isCatchAll) enc.bindLabel(nextClause);
-                else { catchAll = &clause; break; }
+                if (isCatchAll) break;
+                enc.bindLabel(nextClause);
             }
-            (void)catchAll;
 
             // Nothing matched: keep unwinding outwards with the same payload.
             enc.mov_rm_rbp(x86::RAX, rec + 0);
@@ -8369,39 +10496,15 @@ public:
 
         enc.bindLabel(labelId);
 
-        // Function Prologue
-        enc.push(x86::RBP);
-        enc.mov_rr(x86::RBP, x86::RSP);
-        enc.sub_rsp(2048);
-
-        currentFrameOffset = -32;
-        maxFrameOffset = -32;
+        auto prologue = emitNativeFunctionPrologue();
         currentFuncRetLabel = enc.createLabel();
         currentFuncRetType = func->returnType;
         currentFuncRetWidth = func->customReturnType;
 
         enterFunctionScope();
 
-        // Setup defers inside this function
-        std::vector<DeferNode*> defersInFunc;
-        for (const auto& s : func->body) {
-            collectDefers(s.get(), defersInFunc);
-        }
-
-        struct FuncDeferInfo {
-            int32_t flagSlot;
-            DeferNode* node;
-        };
-        std::vector<FuncDeferInfo> funcDefers;
-        for (auto* dn : defersInFunc) {
-            currentFrameOffset -= 8;
-            if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-            int32_t fSlot = currentFrameOffset;
-            funcDefers.push_back({ fSlot, dn });
-            deferNodeToFlagSlot[dn] = fSlot;
-            enc.xor_r32(x86::R10, x86::R10);
-            enc.mov_mr_rbp(fSlot, x86::R10);
-        }
+        beginCppFrame();
+        const auto defers = setupDefers(func->body);
 
         x86::Reg intRegs[] = { x86::RCX, x86::RDX, x86::R8, x86::R9 };
         x86::Xmm xmmRegs[] = { x86::XMM0, x86::XMM1, x86::XMM2, x86::XMM3 };
@@ -8465,34 +10568,7 @@ public:
 
         enc.bindLabel(currentFuncRetLabel);
 
-        // Execute active defers in REVERSE order (LIFO)
-        if (!funcDefers.empty()) {
-            currentFrameOffset -= 16;
-            if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-            int32_t retSaveSlot = currentFrameOffset;
-            int32_t retFloatSlot = currentFrameOffset + 8;
-
-            if (func->returnType == ThavaType::FLOAT || func->returnType == ThavaType::DOUBLE) {
-                enc.movsd_mr_rbp(retFloatSlot, x86::XMM0);
-            } else if (func->returnType != ThavaType::VOID) {
-                enc.mov_mr_rbp(retSaveSlot, x86::RAX);
-            }
-
-            for (int i = (int)funcDefers.size() - 1; i >= 0; --i) {
-                size_t skipLbl = enc.createLabel();
-                enc.mov_rm_rbp(x86::R10, funcDefers[i].flagSlot);
-                enc.cmp_ri(x86::R10, 1);
-                enc.jne(skipLbl);
-                emitStmt(funcDefers[i].node->stmt.get());
-                enc.bindLabel(skipLbl);
-            }
-
-            if (func->returnType == ThavaType::FLOAT || func->returnType == ThavaType::DOUBLE) {
-                enc.movsd_rm_rbp(x86::XMM0, retFloatSlot);
-            } else if (func->returnType != ThavaType::VOID) {
-                enc.mov_rm_rbp(x86::RAX, retSaveSlot);
-            }
-        }
+        emitFunctionDefers(defers, func->returnType);
 
         // Copy list/dict/tuple parameters back into the caller's variable, so that
         // addval/removeval/assign inside this function stay visible to the caller.
@@ -8505,11 +10581,9 @@ public:
             enc.mov_mr(x86::R11, 0, x86::R10);
         }
 
+        emitNativeFunctionEpilogue();
+        finishCppFrame(std::move(prologue), defers);
         exitFunctionScope();
-
-        enc.add_rsp(2048);
-        enc.pop(x86::RBP);
-        enc.ret();
     }
 
     // ==========================================
@@ -8683,8 +10757,8 @@ public:
         // and the top-level body agree on the same addresses.
         // Globals live in the frame of the program body; a data cell stores that
         // frame pointer so functions and methods can reach them.
-        currentFrameOffset = -32;
-        maxFrameOffset = -32;
+        currentFrameOffset = std::is_same_v<TEmitter, PeEmitter> ? -32 - win64FrameOffset : -32;
+        maxFrameOffset = currentFrameOffset;
         enterFunctionScope();
         globalBaseCell = pe.addDataSlot(8);
         if (globalEnv) {
@@ -8742,6 +10816,7 @@ public:
                     fi.params = func->params;
                     functions[func->name] = fi;
                 }
+                functions.at(func->name).declaration = func;
             } else if (auto fwd = dynamic_cast<ForwardDeclNode*>(node.get())) {
                 if (functions.find(fwd->name) == functions.end()) {
                     FuncInfo fi;
@@ -8782,9 +10857,7 @@ public:
 
         // 5. Main Entry Point
         enc.bindLabel(mainLabel);
-        enc.push(x86::RBP);
-        enc.mov_rr(x86::RBP, x86::RSP);
-        enc.sub_rsp(2048);
+        auto mainPrologue = emitNativeFunctionPrologue();
 
         // Globals already reserved the first slots of this frame (step 1.5); locals
         // continue after them. The program body resolves globals as its own frame
@@ -8792,7 +10865,9 @@ public:
         lookupFloor = 0;
         currentFrameOffset = programFrameBase;
         enterFunctionScope();
+        beginCppFrame();
         reserveLocalSlots(ast, !g_isLibraryMode);
+        const auto topDefers = setupDefers(ast);
 
         // Publish this frame pointer so functions can reach globals.
         enc.lea_rip_rdata(x86::R10, globalBaseCell);
@@ -8826,10 +10901,10 @@ public:
             }
 
             enc.bindLabel(skipInitLabel);
-            enc.add_rsp(2048);
-            enc.pop(x86::RBP);
+            emitActiveDefers(topDefers);
             enc.mov_ri64(x86::RAX, 1); // return TRUE (success)
-            enc.ret();
+            emitNativeFunctionEpilogue();
+            finishCppFrame(std::move(mainPrologue), topDefers);
             exitFunctionScope();
         } else {
             emittingProgramBody = true;
@@ -8848,33 +10923,6 @@ public:
             enc.mov_rr(x86::RCX, x86::RAX);
             enc.call_iat_func("srand");
 
-            // Setup top-level defers
-            std::vector<DeferNode*> topDefers;
-            for (const auto& node : ast) {
-                if (dynamic_cast<FunctionDeclNode*>(node.get())) continue;
-                if (dynamic_cast<ForwardDeclNode*>(node.get())) continue;
-                if (dynamic_cast<CFuncDeclNode*>(node.get())) continue;
-                if (dynamic_cast<ClassDeclNode*>(node.get())) continue;
-                if (dynamic_cast<StructDeclNode*>(node.get())) continue;
-                if (dynamic_cast<EnumDeclNode*>(node.get())) continue;
-                collectDefers(node.get(), topDefers);
-            }
-
-            struct TopDeferInfo {
-                int32_t flagSlot;
-                DeferNode* node;
-            };
-            std::vector<TopDeferInfo> topDeferInfos;
-            for (auto* dn : topDefers) {
-                currentFrameOffset -= 8;
-                if (currentFrameOffset < maxFrameOffset) maxFrameOffset = currentFrameOffset;
-                int32_t fSlot = currentFrameOffset;
-                topDeferInfos.push_back({ fSlot, dn });
-                deferNodeToFlagSlot[dn] = fSlot;
-                enc.xor_r32(x86::R10, x86::R10);
-                enc.mov_mr_rbp(fSlot, x86::R10);
-            }
-
             // Execute all top-level statements
             for (const auto& node : ast) {
                 if (dynamic_cast<FunctionDeclNode*>(node.get())) continue;
@@ -8888,15 +10936,7 @@ public:
         }
 
         {
-            // Execute active top-level defers in REVERSE order (LIFO)
-            for (int i = (int)topDeferInfos.size() - 1; i >= 0; --i) {
-                size_t skipLbl = enc.createLabel();
-                enc.mov_rm_rbp(x86::R10, topDeferInfos[i].flagSlot);
-                enc.cmp_ri(x86::R10, 1);
-                enc.jne(skipLbl);
-                emitStmt(topDeferInfos[i].node->stmt.get());
-                enc.bindLabel(skipLbl);
-            }
+            emitActiveDefers(topDefers);
 
             // Print final success message
             enc.lea_rip_rdata(x86::RDX, offSuccessMsg);
@@ -8906,14 +10946,21 @@ public:
             enc.xor_r32(x86::RCX, x86::RCX);
             enc.call_iat_func("exit");
 
-            // Cleanup
-            enc.add_rsp(2048);
-            enc.pop(x86::RBP);
-            enc.ret();
+            // Cleanup if the process exit call returns.
+            emitNativeFunctionEpilogue();
+            finishCppFrame(std::move(mainPrologue), topDefers);
             exitFunctionScope();
         }
         }
 
+        // Keep callback entry points outside their callers' unwind ranges.
+        if constexpr (std::is_same_v<TEmitter, PeEmitter>) {
+            for (const auto& thunk : cAttachThunks) emitCAttachThunk(thunk);
+            for (const auto& thunk : cAttachTemporaryThunks) emitCAttachTemporaryThunk(thunk);
+            for (const auto& runtime : cppCaptureRuntimes) emitCAttachCaptureRuntime(runtime);
+            for (const auto& thunk : cppObserveThunks) emitCAttachObserveThunk(thunk);
+            emitCppExceptionRuntime();
+        }
         emitMultypeHelpers();
         if (decimalEntry) {
             constexpr size_t alignment = 16;
@@ -8926,6 +10973,12 @@ public:
             enc.code.insert(enc.code.end(), entry, last);
         }
 
+        if (bytesEntry) {
+            const auto first = std::begin(bytes_runtime::x64);
+            enc.code.insert(enc.code.end(), first, first + bytes_runtime::x64Entry);
+            enc.bindLabel(*bytesEntry);
+            enc.code.insert(enc.code.end(), first + bytes_runtime::x64Entry, std::end(bytes_runtime::x64));
+        }
         if (randomState) {
             using namespace random_runtime;
             static_assert(x64_int < x64_real && x64_real < x64_secure);

@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>name</key>
+	<string>Thava Syntax Colors</string>
+	<key>settings</key>
+	<array>
+		<dict>
+			<key>scope</key>
+			<string>source.thava comment, source.thava punctuation.definition.comment</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>comment</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava meta.preprocessor keyword</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>preprocessor keyword</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava storage.modifier, source.thava storage.type, source.thava keyword, source.thava support.function, source.thava constant.language, source.thava variable.language</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>keyword</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava keyword.control.flow</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>keyword - control</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava entity.name.type, source.thava support.class</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>type</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava entity.name.function</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>method name</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava string, source.thava punctuation.definition.string, source.thava constant.character.escape</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>string</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava constant.numeric</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>number</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>scope</key>
+			<string>source.thava keyword.operator</string>
+			<key>settings</key>
+			<dict>
+				<key>vsclassificationtype</key>
+				<string>operator</string>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

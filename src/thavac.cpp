@@ -1,9 +1,7 @@
-#include "linux_message_box_data.hpp"
-#include "windows_controls_manifest.hpp"
-#include "windows_message_box_data.hpp"
+#include "runtime_data.hpp"
+#include "windows_message_box_codegen.hpp"
 #include <iostream>
 #include "multype_mutation.h"
-#include "multype_mutation_data.hpp"
 #include <algorithm>
 #include <charconv>
 #include <limits>
@@ -17,10 +15,9 @@
 #include <set>
 #include <sstream>
 #include "decimal_spec.h"
-#include "decimal_runtime_data.hpp"
 #include "key_press.h"
-#include "key_press_data.hpp"
 #include <fstream>
+#include "bytes_cpp_runtime.hpp"
 #include <cstdlib>
 #include <cctype>
 #include <filesystem>
@@ -31,8 +28,8 @@
 // 1. LEXER (Lexical Analysis)
 // ==========================================
 enum class TokenType {
-    TYPE_INT, TYPE_INT64, TYPE_INT16, TYPE_UINT, TYPE_FL, TYPE_DBL, TYPE_FLR, TYPE_BL, TYPE_STR, TYPE_LST, TYPE_TPLE, TYPE_MULTYPE, TYPE_DICT, TYPE_VOID, TYPE_FUNC, TYPE_CUSTOM,
-    INT_LIT, HEX_INT_LIT, FLOAT_LIT, BOOL_LIT, STR_LIT, NONE_LIT, IDENTIFIER,
+    TYPE_INT, TYPE_INT64, TYPE_INT16, TYPE_UINT, TYPE_FL, TYPE_DBL, TYPE_FLR, TYPE_BL, TYPE_STR, TYPE_BYTES, TYPE_LST, TYPE_TPLE, TYPE_MULTYPE, TYPE_DICT, TYPE_VOID, TYPE_FUNC, TYPE_CUSTOM,
+    INT_LIT, HEX_INT_LIT, FLOAT_LIT, BOOL_LIT, STR_LIT, BYTES_LIT, NONE_LIT, IDENTIFIER,
     ASSIGN, PLUS_ASSIGN, MINUS_ASSIGN, STAR_ASSIGN, SLASH_ASSIGN, MODULO_ASSIGN, POW_ASSIGN,
     PLUS, MINUS, STAR, SLASH, MODULO, FLOOR_DIV, POW,
     EQ, NOT_EQ, AND, OR, NOT, BAND, BOR, BXOR, BNOT, BSHL, BSHR,
@@ -78,7 +75,7 @@ inline bool detectCNameVariable(const std::vector<Token>& toks) {
     auto isTypeTok = [](TokenType t) {
         return t == TokenType::TYPE_INT || t == TokenType::TYPE_INT64 || t == TokenType::TYPE_INT16 || t == TokenType::TYPE_UINT ||
                t == TokenType::TYPE_FL || t == TokenType::TYPE_DBL || t == TokenType::TYPE_FLR || t == TokenType::TYPE_BL ||
-               t == TokenType::TYPE_STR || t == TokenType::TYPE_LST || t == TokenType::TYPE_TPLE ||
+               t == TokenType::TYPE_STR || t == TokenType::TYPE_BYTES || t == TokenType::TYPE_LST || t == TokenType::TYPE_TPLE ||
                t == TokenType::TYPE_MULTYPE || t == TokenType::TYPE_DICT || t == TokenType::TYPE_FUNC ||
                t == TokenType::TYPE_CUSTOM;
     };
@@ -100,7 +97,7 @@ inline bool detectCNameVariable(const std::vector<Token>& toks) {
 // ==========================================
 // 1.5. TYPE SYSTEM & DYNAMIC LIBRARIES (Thava Types & Dynamic Libraries)
 // ==========================================
-enum class ThavaType { INT, FLOAT, DOUBLE, BOOL, STRING, LIST, TUPLE, MULTYPE, DICT, VOID, FUNC, FILE, CUSTOM, NONE, UNKNOWN, BOXED, DECIMAL, UNION };
+enum class ThavaType { INT, FLOAT, DOUBLE, BOOL, STRING, LIST, TUPLE, MULTYPE, DICT, VOID, FUNC, FILE, CUSTOM, NONE, UNKNOWN, BOXED, DECIMAL, UNION, BYTES };
 // Native x86-64/ARM64 <multype> ABI. The count is followed by 16-byte
 // entries containing a 64-bit payload and a 64-bit tag.
 namespace native_multype {
@@ -162,6 +159,7 @@ inline std::string typeToString(ThavaType type) {
         case ThavaType::UNION: return "union";
         case ThavaType::BOOL: return "bl";
         case ThavaType::STRING: return "str";
+        case ThavaType::BYTES: return "bytes";
         case ThavaType::LIST: return "lst";
         case ThavaType::TUPLE: return "tple";
         case ThavaType::MULTYPE: return "multype";
@@ -183,6 +181,7 @@ inline ThavaType stringToType(const std::string& s) {
     if (s == "dbl" || s == "double") return ThavaType::DOUBLE;
     if (s == "bl" || s == "bool") return ThavaType::BOOL;
     if (s == "str" || s == "string") return ThavaType::STRING;
+    if (s == "bytes") return ThavaType::BYTES;
     if (s == "lst" || s == "list") return ThavaType::LIST;
     if (s == "tple" || s == "tuple") return ThavaType::TUPLE;
     if (s == "multype") return ThavaType::MULTYPE;
@@ -210,6 +209,12 @@ struct StructFieldInfo {
     int arrayCount = 0;
     int bitWidth = 0;
     int bitOffset = 0;
+    std::vector<int> arrayShape{};
+    bool cRecordPointer = false;
+
+    bool isFlexibleArray() const { return !arrayShape.empty() && arrayShape.front() == 0; }
+    size_t arrayRank() const { return arrayShape.empty() ? 1 : arrayShape.size(); }
+    int arrayExtent(size_t axis) const { return arrayShape.empty() ? arrayCount : arrayShape[axis]; }
 };
 
 struct StructInfo {
@@ -219,6 +224,8 @@ struct StructInfo {
     int32_t totalSize = 0;
     int cAlignment = 0;
     bool cUnion = false;
+
+    bool hasFlexibleArray() const { return !fields.empty() && fields.back().isFlexibleArray(); }
 };
 inline std::unordered_map<std::string, StructInfo> g_structs;
 
@@ -245,6 +252,7 @@ inline std::string cppTypeNameFor(ThavaType type, const std::string& customName 
         case ThavaType::BOOL: return "bool";
         case ThavaType::DECIMAL:
         case ThavaType::STRING: return "std::string";
+        case ThavaType::BYTES: return "ThavaBytes";
         case ThavaType::LIST:
         case ThavaType::TUPLE:
         case ThavaType::MULTYPE: return "std::vector<ThavaValue>";
@@ -270,6 +278,7 @@ inline std::string cppParamTypeNameFor(ThavaType type, const std::string& custom
         // is a pointer and reassigning it never mutates the caller's value).
         case ThavaType::DECIMAL:
         case ThavaType::STRING: return "std::string";
+        case ThavaType::BYTES: return "ThavaBytes";
         case ThavaType::LIST:
         case ThavaType::MULTYPE: return "std::vector<ThavaValue>&";
         case ThavaType::TUPLE: return "const std::vector<ThavaValue>&";
@@ -312,6 +321,7 @@ using UnionTypes = std::set<ThavaType>;
 static std::map<std::string, UnionTypes> g_unionReturns;
 
 inline std::map<std::string, ThavaType> g_funcReturnTypes;
+inline std::map<std::string, std::string> g_funcReturnCustomTypes;
 // Declared integer width of each function's return type: "" = <int> (32-bit),
 // "int64" = <int64>, "int16" = <int16>. Used by the native backends to narrow
 // returned integer values to the declared width.
@@ -325,6 +335,7 @@ inline unsigned unsignedWidth(const std::string& width) {
 
 inline std::map<std::string, std::string> g_funcReturnWidths;
 inline std::map<std::string, std::vector<ThavaType>> g_funcParamTypes;
+inline std::map<std::string, std::vector<std::string>> g_funcParamCustomTypes;
 // Element type of each list/tuple parameter, inferred from the call sites that
 // pass a list whose element type is known (see noteListParamElemType). The native
 // backends read this so `param[i]` inside a function is boxed exactly like `arg[i]`
@@ -441,6 +452,7 @@ static std::string readLibraryMetadata(std::istream& binary, const std::string& 
     return {std::istreambuf_iterator<char>(legacy), std::istreambuf_iterator<char>()};
 }
 inline int g_optLevel = 0;
+inline bool g_optSize = false;
 inline std::string g_explicitCxx = "";
 
 enum class HostCXXType {
@@ -855,6 +867,10 @@ inline void collectSourceExports(std::vector<Token>& tokens) {
     }
 }
 
+static std::string_view stringDelimiter(const std::string& text, size_t offset) {
+    return text.compare(offset, 3, "\"\"\"") == 0 ? "\"\"\"" : "\"";
+}
+
 class Lexer {
     std::string source;
     std::string currentFilePath;
@@ -963,6 +979,7 @@ public:
                     else if (typeStr == "flr") tokens.push_back({TokenType::TYPE_FLR, "<flr>", line});
                     else if (typeStr == "bl" || typeStr == "bool") tokens.push_back({TokenType::TYPE_BL, "<bl>", line});
                     else if (typeStr == "str" || typeStr == "string") tokens.push_back({TokenType::TYPE_STR, "<str>", line});
+                    else if (typeStr == "bytes") tokens.push_back({TokenType::TYPE_BYTES, "<bytes>", line});
                     else if (typeStr == "lst" || typeStr == "list") tokens.push_back({TokenType::TYPE_LST, "<lst>", line});
                     else if (typeStr == "tple" || typeStr == "tuple") tokens.push_back({TokenType::TYPE_TPLE, "<tple>", line});
                     else if (typeStr == "multype") tokens.push_back({TokenType::TYPE_MULTYPE, "<multype>", line});
@@ -1011,11 +1028,52 @@ public:
                     tokens.push_back({TokenType::INT_LIT, source.substr(start, current - start), line});
                 }
             }
+            else if (c == 'b' && peek() == '"') {
+                advance();
+                std::string value;
+                while (!isAtEnd() && peek() != '"') {
+                    const char byte = advance();
+                    if (byte == '\n' || byte == '\r')
+                        diag::fail("Unterminated bytes literal.", span(start, current));
+                    if (byte != '\\') {
+                        value += byte;
+                        continue;
+                    }
+                    if (isAtEnd()) break;
+                    switch (const char escaped = advance()) {
+                        case 'n': value += '\n'; break;
+                        case 'r': value += '\r'; break;
+                        case 't': value += '\t'; break;
+                        case '0': value += '\0'; break;
+                        case '"': case '\\': value += escaped; break;
+                        case 'x': {
+                            unsigned number = 0;
+                            for (int i = 0; i < 2; ++i) {
+                                const auto ch = static_cast<unsigned char>(peek());
+                                if (!std::isxdigit(ch))
+                                    diag::fail("A bytes escape needs two hexadecimal digits.", span(current - 2, current));
+                                const unsigned digit = ch <= '9' ? ch - '0' : std::tolower(ch) - 'a' + 10;
+                                number = number * 16 + digit;
+                                advance();
+                            }
+                            value += static_cast<char>(number);
+                            break;
+                        }
+                        default:
+                            diag::fail("Invalid escape in bytes literal.", span(current - 2, current));
+                    }
+                }
+                if (isAtEnd()) diag::fail("Unterminated bytes literal.", span(start, current));
+                advance();
+                tokens.emplace_back(Token{TokenType::BYTES_LIT, std::move(value), line});
+            }
             else if (c == '"') {
                 const int stringLine = line;
+                const auto delimiter = stringDelimiter(source, start);
+                current += delimiter.size() - 1;
                 std::string strVal;
                 std::vector<size_t> offsets;
-                while (!isAtEnd() && peek() != '"') {
+                while (!isAtEnd() && source.compare(current, delimiter.size(), delimiter) != 0) {
                     const size_t before = strVal.size();
                     const size_t rawStart = current;
                     if (peek() == '\n') line++;
@@ -1030,15 +1088,20 @@ public:
                         else if (esc == '"') strVal += '"';
                         else if (esc == '\\') strVal += '\\';
                         else { strVal += '\\'; strVal += esc; }
+                    } else if (delimiter.size() == 3 && peek() == '\r' && peekNext() == '\n') {
+                        current += 2;
+                        strVal += '\n';
+                        ++line;
                     } else {
                         strVal += advance();
                     }
                     for (size_t i = before; i < strVal.size(); ++i)
                         offsets.push_back(sourceOffset(rawStart + i - before));
                 }
-                if (isAtEnd()) diag::fail("Unterminated string literal", span(start, start + 1));
+                if (isAtEnd())
+                    diag::fail("Unterminated string literal", span(start, start + delimiter.size()));
                 offsets.push_back(sourceOffset(current));
-                advance(); // Skip closing '"'
+                current += delimiter.size();
                 auto& token = tokens.emplace_back(Token{TokenType::STR_LIT, std::move(strVal), stringLine});
                 if (token.lexeme.find("@{") != std::string::npos)
                     token.decodedOffsets = std::make_shared<std::vector<size_t>>(std::move(offsets));
@@ -1158,7 +1221,7 @@ public:
                         break;
                     case '!':
                         if (peek() == '=') { advance(); tokens.push_back({TokenType::NOT_EQ, "!=", line}); }
-                        else tokens.push_back({TokenType::NOT, "not", line});
+                        else tokens.push_back({TokenType::NOT, "!", line});
                         break;
                     case '/':
                         if (peek() == '/') { advance(); tokens.push_back({TokenType::FLOOR_DIV, "//", line}); }
@@ -1740,6 +1803,80 @@ public:
     ThavaType getType(std::shared_ptr<Environment>) override { return type; }
 };
 
+enum class BytesOperation : unsigned { Size, Index, Join, Slice, Encode, Decode, Read, Write };
+
+inline constexpr const char* bytesErrors[] = {
+    nullptr, "Invalid byte index or slice bounds", "Unable to allocate bytes buffer",
+    "Bytes cannot be represented as a UTF-8 string", "Binary file operation failed"
+};
+inline constexpr int bytesRequestSize = 96;
+
+static bool bytesFileOperation(BytesOperation op) {
+    return op == BytesOperation::Read || op == BytesOperation::Write;
+}
+
+class BytesLiteralNode : public ASTNode {
+public:
+    std::string value;
+    explicit BytesLiteralNode(std::string bytes) : value(std::move(bytes)) {}
+
+    std::string nativeData() const {
+        std::string data(8, '\0');
+        for (unsigned i = 0; i < 8; ++i)
+            data[i] = static_cast<char>(uint64_t(value.size()) >> (8 * i));
+        return data + value;
+    }
+
+    std::string generateCode() override {
+        std::string data = "ThavaBytes{";
+        for (const unsigned char byte : value) data += std::to_string(byte) + ",";
+        return data + "}";
+    }
+
+    ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::BYTES; }
+};
+
+class BytesCallNode : public ASTNode {
+public:
+    BytesOperation operation;
+    std::vector<ASTPtr> args;
+
+    BytesCallNode(BytesOperation op, std::vector<ASTPtr> arguments)
+        : operation(op), args(std::move(arguments)) {}
+
+    std::string generateCode() override {
+        const char* name = operation == BytesOperation::Slice ? "_thava_bytes_slice" :
+            operation == BytesOperation::Encode ? "_thava_bytes_from_utf8" :
+            operation == BytesOperation::Decode ? "_thava_bytes_to_utf8" :
+            operation == BytesOperation::Read ? "_thava_bytes_read" : "_thava_bytes_write";
+        std::string code = std::string(name) + "(";
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i) code += ", ";
+            code += args[i]->generateCode();
+        }
+        return code + ")";
+    }
+
+    ThavaType resultType() const {
+        if (operation == BytesOperation::Write) return ThavaType::INT;
+        return operation == BytesOperation::Decode ? ThavaType::STRING : ThavaType::BYTES;
+    }
+
+    ThavaType getType(std::shared_ptr<Environment> env) override {
+        const size_t expected = operation == BytesOperation::Slice ? 3 :
+                                operation == BytesOperation::Write ? 2 : 1;
+        if (args.size() != expected) diag::fail("Wrong number of arguments for bytes operation.", span);
+        for (size_t i = 0; i < args.size(); ++i) {
+            const auto type = operation == BytesOperation::Slice && i ? ThavaType::INT :
+                ((operation == BytesOperation::Encode || bytesFileOperation(operation)) && !i)
+                ? ThavaType::STRING : ThavaType::BYTES;
+            if (args[i]->getType(env) != type)
+                diag::fail("Expected <" + typeToString(type) + "> for bytes operation.", args[i]->span);
+        }
+        return resultType();
+    }
+};
+
 class InterpolatedStringNode : public ASTNode {
 public:
     std::vector<ASTPtr> parts;
@@ -1947,6 +2084,7 @@ public:
     std::string op;
     int decimalOp = -1;
     bool unsignedOperands = false;
+    bool bytesJoin = false;
     BinaryOpNode(ASTPtr l, std::string o, ASTPtr r) : left(std::move(l)), right(std::move(r)), op(std::move(o)) {}
     std::string generateCode() override {
         if (decimalOp >= 0) {
@@ -1955,6 +2093,7 @@ public:
                    "; auto _thava_decimal_right = " + right->generateCode() + "; return " + helper +
                    "(" + std::to_string(decimalOp) + ", _thava_decimal_left, _thava_decimal_right); }())";
         }
+        if (bytesJoin) return "_thava_bytes_join(" + left->generateCode() + ", " + right->generateCode() + ")";
         if (unsignedOperands) {
             const auto lhs = "static_cast<unsigned long long>(" + left->generateCode() + ")";
             const auto rhs = "static_cast<unsigned long long>(" + right->generateCode() + ")";
@@ -1991,6 +2130,12 @@ public:
         diag::Scope location(span);
         ThavaType lt = left->getType(env);
         ThavaType rt = right->getType(env);
+        if (lt == ThavaType::BYTES || rt == ThavaType::BYTES) {
+            if (lt != ThavaType::BYTES || rt != ThavaType::BYTES || op != "+")
+                diag::fail("Use '+' to concatenate two <bytes> values.", span);
+            bytesJoin = true;
+            return ThavaType::BYTES;
+        }
         if (left->unsignedBits || right->unsignedBits) {
             if (lt != ThavaType::INT || rt != ThavaType::INT)
                 diag::fail("Use explicit casts to combine unsigned integers with other types.", span);
@@ -2203,6 +2348,7 @@ public:
             case ThavaType::BOOL: return "bool";
             case ThavaType::DECIMAL:
         case ThavaType::STRING: return "std::string";
+        case ThavaType::BYTES: return "ThavaBytes";
             case ThavaType::LIST:
             case ThavaType::TUPLE:
             case ThavaType::MULTYPE: return "std::vector<ThavaValue>";
@@ -2233,6 +2379,7 @@ public:
             case ThavaType::BOOL: cppType = "bool"; break;
             case ThavaType::DECIMAL:
             case ThavaType::STRING: cppType = "std::string"; break;
+            case ThavaType::BYTES: cppType = "ThavaBytes"; break;
             case ThavaType::LIST: 
             case ThavaType::TUPLE:
             case ThavaType::MULTYPE: cppType = "std::vector<ThavaValue>"; break;
@@ -2503,9 +2650,21 @@ public:
     std::string funcName;
     std::string displayName;
     std::vector<ASTPtr> args;
+    ASTPtr pointerSource;
+    std::shared_ptr<const CAttachFunction> pointee;
+    std::vector<bool> forwardCallbackPointer;
     CCallNode(std::string name, std::vector<ASTPtr> a, std::string display = "")
         : funcName(std::move(name)), displayName(display.empty() ? "c." + funcName : std::move(display)),
-          args(std::move(a)) {}
+          args(std::move(a)) {
+        if (const auto* info = metadata(); info && info->result.unsigned64) unsignedBits = 64;
+    }
+
+    CCallNode(ASTPtr source, std::shared_ptr<const CAttachFunction> signature, std::vector<ASTPtr> a,
+              std::string display)
+        : displayName(std::move(display)), args(std::move(a)), pointerSource(std::move(source)),
+          pointee(std::move(signature)) {
+        if (pointee->result.unsigned64) unsignedBits = 64;
+    }
 
     std::string generateCode() override {
         std::string code = funcName + "(";
@@ -2518,6 +2677,7 @@ public:
     }
 
     const CAttachFunction* metadata() const {
+        if (pointee) return pointee.get();
         const auto found = g_cMetadataFunctions.find(funcName);
         return found == g_cMetadataFunctions.end() ? nullptr : &found->second;
     }
@@ -2538,14 +2698,25 @@ class CVarNode : public ASTNode {
 public:
     std::string varName;
     std::string displayName;
+    ASTPtr storedValue;
     CVarNode(std::string name, std::string display = "")
-        : varName(std::move(name)), displayName(display.empty() ? "c." + varName : std::move(display)) {}
+        : varName(std::move(name)), displayName(display.empty() ? "c." + varName : std::move(display)) {
+        if (const auto* info = metadata(); info && info->type.unsigned64) unsignedBits = 64;
+    }
 
     std::string generateCode() override {
         return varName;
     }
 
-    ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::UNKNOWN; }
+    const CAttachVariable* metadata() const {
+        const auto found = g_cMetadataVariables.find(varName);
+        return found == g_cMetadataVariables.end() ? nullptr : &found->second;
+    }
+
+    ThavaType getType(std::shared_ptr<Environment>) override {
+        const auto* info = metadata();
+        return info ? info->type.type : ThavaType::UNKNOWN;
+    }
 };
 
 // AST node for 'in' membership check in list/tuple (element-wise comparison)
@@ -2585,21 +2756,74 @@ public:
 };
 
 class ConsOutNode : public ASTNode {
-    ASTPtr expr;
-    ASTPtr ending;
 public:
-    ConsOutNode(ASTPtr e, ASTPtr end = {}) : expr(std::move(e)), ending(std::move(end)) {}
+    using Options = std::vector<std::pair<std::string, ASTPtr>>;
+    std::vector<ASTPtr> values;
+    Options options;
 
-    ASTNode* getExpr() const { return expr.get(); }
-    ASTNode* getEnding() const { return ending.get(); }
+    explicit ConsOutNode(ASTPtr value) { values.push_back(std::move(value)); }
+
+    ConsOutNode(std::vector<ASTPtr> args, Options config)
+        : values(std::move(args)), options(std::move(config)) {
+        if (values.empty()) values.push_back(std::make_unique<LiteralNode>("", ThavaType::STRING));
+    }
+
+    ASTNode* getExpr() const { return values.front().get(); }
+
+    ASTNode* getOption(const std::string& name) const {
+        for (const auto& [option, value] : options)
+            if (option == name) return value.get();
+        return nullptr;
+    }
+
+    ASTNode* getEnding() const { return getOption("end"); }
+    bool usePreparedOutput() const { return values.size() > 1 || getOption("sep"); }
+
+    template<class Capture, class Write, class WriteText>
+    void writePrepared(Capture capture, Write write, WriteText writeText) const {
+        using Value = decltype(capture(getExpr()));
+        std::vector<Value> arguments;
+        arguments.reserve(values.size());
+        for (const auto& value : values) arguments.push_back(capture(value.get()));
+
+        std::optional<Value> separator, ending;
+        for (const auto& [option, value] : options) {
+            auto& slot = option == "sep" ? separator : ending;
+            slot.emplace(capture(value.get()));
+        }
+        for (size_t i = 0; i < arguments.size(); ++i) {
+            if (i != 0) {
+                if (separator) write(*separator);
+                else writeText(" ");
+            }
+            write(arguments[i]);
+        }
+        if (ending) write(*ending);
+        else writeText("\n");
+    }
 
     std::string generateCode() override {
-        return "std::cout << _thava_console_value(" + expr->generateCode() + ") << " +
-               (ending ? "(" + ending->generateCode() + ")" : "std::endl") + ";";
+        auto* ending = getEnding();
+        if (!usePreparedOutput())
+            return "std::cout << _thava_console_value(" + getExpr()->generateCode() + ") << " +
+                   (ending ? "(" + ending->generateCode() + ")" : "std::endl") + ";";
+
+        std::string code = "{ ";
+        size_t index = 0;
+        writePrepared([&](ASTNode* expr) {
+            const auto name = "_thava_out_" + std::to_string(index++);
+            code += "auto " + name + " = (" + expr->generateCode() + "); ";
+            return name;
+        }, [&](const std::string& name) {
+            code += "std::cout << _thava_console_value(" + name + "); ";
+        }, [&](const std::string& text) {
+            code += text == "\n" ? "std::cout << std::endl; " : "std::cout << ' '; ";
+        });
+        return code + "}";
     }
 
     ThavaType getType(std::shared_ptr<Environment>) override {
-        return ThavaType::UNKNOWN; 
+        return ThavaType::UNKNOWN;
     }
 };
 
@@ -2655,7 +2879,10 @@ class InputNode : public ASTNode {
 public:
     ThavaType inputType;
     ASTPtr prompt;
-    InputNode(ThavaType t, ASTPtr p) : inputType(t), prompt(std::move(p)) {}
+    bool inferType;
+    InputNode(ThavaType type, ASTPtr p)
+        : inputType(type == ThavaType::UNKNOWN ? ThavaType::STRING : type),
+          prompt(std::move(p)), inferType(type == ThavaType::UNKNOWN) {}
 
     std::string generateCode() override {
         std::string cppType;
@@ -2837,13 +3064,20 @@ public:
 };
 
 // AST node for list/tuple indexing, supports negative indices (a[-1] = last element)
+class MemberAccessNode;
+
 class IndexNode : public ASTNode {
 public:
     ASTPtr base;
     ASTPtr indexExpr;
     bool unionPayload = false;
+    bool bytesIndex = false;
     ThavaType singletonType = ThavaType::UNKNOWN;
     const StructFieldInfo* cArrayField = nullptr;
+    const MemberAccessNode* cArrayAccess(std::vector<const IndexNode*>& indices) const;
+    const StructFieldInfo* resolveCArrayField(const std::shared_ptr<Environment>& env,
+                                              const std::string& currentClassName = "",
+                                              const std::string& currentBaseClassName = "") const;
 
     IndexNode(ASTPtr b, ASTPtr i) : base(std::move(b)), indexExpr(std::move(i)) {}
 
@@ -2853,10 +3087,24 @@ public:
             return "static_cast<" + type + ">(_thava_multype_singleton(" +
                    base->generateCode() + ", " + std::to_string(native_multype::tagFor(singletonType)) + "))";
         }
-        return "_thava_index(" + base->generateCode() + ", " + indexExpr->generateCode() + ")";
+        return std::string(bytesIndex ? "_thava_bytes_index(" : "_thava_index(") +
+            base->generateCode() + ", " + indexExpr->generateCode() + ")";
     }
 
-    ThavaType getType(std::shared_ptr<Environment>) override { return cArrayField ? cArrayField->type : singletonType; }
+    ThavaType getType(std::shared_ptr<Environment> env) override {
+        if (const auto* field = cArrayField ? cArrayField : resolveCArrayField(env)) {
+            unsignedBits = field->type == ThavaType::INT ? unsignedWidth(field->customType) : 0;
+            return field->type;
+        }
+        if (base->getType(env) == ThavaType::BYTES) {
+            if (indexExpr->getType(env) != ThavaType::INT)
+                diag::fail("Byte index must be an integer.", indexExpr->span);
+            bytesIndex = true;
+            unsignedBits = 8;
+            return ThavaType::INT;
+        }
+        return singletonType;
+    }
 };
 
 class UnionTypeTestNode : public ASTNode {
@@ -2893,6 +3141,17 @@ static const UnionTypes* unionOfExpression(ASTNode* expr, const std::shared_ptr<
 
 static ThavaType checkValueContext(ASTPtr& expr, ThavaType expected,
                                     const std::shared_ptr<Environment>& env) {
+    if (auto* input = dynamic_cast<InputNode*>(expr.get()); input && input->inferType) {
+        if (expected == ThavaType::DECIMAL) {
+            const auto span = input->span;
+            input->inferType = false;
+            expr = located(span, std::make_unique<DecimalParseNode>(std::move(expr)));
+        } else if (expected == ThavaType::INT || expected == ThavaType::FLOAT ||
+                   expected == ThavaType::DOUBLE || expected == ThavaType::BOOL) {
+            input->inputType = expected;
+            input->inferType = false;
+        }
+    }
     const auto actual = expr->getType(env);
     if (actual == ThavaType::UNION)
         diag::fail("Check the current union member with type(value) is <type> before using it here.", expr->span);
@@ -2951,14 +3210,15 @@ public:
 class LenNode : public ASTNode {
 public:
     ASTPtr arg;
+    bool bytesSize = false;
     LenNode(ASTPtr a) : arg(std::move(a)) {}
 
     std::string generateCode() override {
-        return "_thava_len(" + arg->generateCode() + ")";
+        return std::string(bytesSize ? "_thava_bytes_size(" : "_thava_len(") + arg->generateCode() + ")";
     }
 
     ThavaType getType(std::shared_ptr<Environment> env) override {
-        if (arg) arg->getType(env);
+        bytesSize = arg && arg->getType(env) == ThavaType::BYTES;
         return ThavaType::INT;
     }
 };
@@ -3406,12 +3666,18 @@ public:
 };
 
 // AST node for clib library (Foreign Function Interface / Dynamic Library Interop)
+inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environment> env,
+                                      const std::string& currentClassName,
+                                      const std::string& currentBaseClassName);
+
 class CLibMethodNode : public ASTNode {
 public:
     std::string method; // "load", "call", "call_str", "call_dbl", "free", "has"
     ASTPtr target;      // Handle instance if called as lib.call(...). Nullptr if called directly as clib.call(...)
     std::vector<ASTPtr> args;
     int line = 0;
+
+    std::unique_ptr<CCallNode> typedCall;
 
     CLibMethodNode(std::string m, ASTPtr t, std::vector<ASTPtr> a, int l = 0)
         : method(std::move(m)), target(std::move(t)), args(std::move(a)), line(l) {}
@@ -3507,7 +3773,20 @@ public:
         exit(1);
     }
 
-    ThavaType getType(std::shared_ptr<Environment>) override {
+    ThavaType getType(std::shared_ptr<Environment> env) override {
+        if (method == "call" && target && !g_cFunctionPointerTypes.empty()) {
+            const auto name = resolveTargetClass(target.get(), env, "", "");
+            const auto found = g_cFunctionPointerTypes.find(name);
+            if (found != g_cFunctionPointerTypes.end()) {
+                typedCall = std::make_unique<CCallNode>(std::move(target), found->second.signature,
+                                                        std::move(args), "<" + name + ">.call");
+                typedCall->span = span;
+            }
+        }
+        if (typedCall) {
+            unsignedBits = typedCall->unsignedBits;
+            return typedCall->getType(env);
+        }
         if (method == "call_str") return ThavaType::STRING;
         if (method == "call_dbl" || method == "peek_f") return ThavaType::DOUBLE;
         if (method == "has") return ThavaType::BOOL;
@@ -3713,6 +3992,7 @@ public:
 // AST node for explicit type cast / type annotation
 class CastNode : public ASTNode {
 public:
+    bool cCallbackBinding = false;
     ThavaType targetType;
     std::string customTarget; // "int64" / "int16" for integer widths
     ASTPtr expr;
@@ -3738,6 +4018,16 @@ public:
 
     ThavaType getType(std::shared_ptr<Environment> env) override {
         diag::Scope location(span);
+        if (targetType == ThavaType::CUSTOM && g_cFunctionPointerTypes.count(customTarget)) {
+            const auto type = expr->getType(env);
+            const auto* fn = dynamic_cast<const VarNode*>(expr.get());
+            cCallbackBinding = type == ThavaType::FUNC && fn && !env->count(fn->getName()) &&
+                g_funcReturnTypes.count(fn->getName());
+            if (type != ThavaType::INT && type != ThavaType::NONE && !cCallbackBinding)
+                diag::fail("Binding a C function pointer requires an address, none, or a locally defined Thava function.",
+                           expr->span);
+            return targetType;
+        }
         unsignedBits = unsignedWidth(customTarget);
         if (unsignedBits && expr->getType(env) != ThavaType::INT)
             diag::fail("Unsigned casts require an integer operand.", span);
@@ -4363,6 +4653,8 @@ public:
     ThavaType getType(std::shared_ptr<Environment>) override { return ThavaType::CUSTOM; }
 };
 
+inline const StructFieldInfo* cRecordField(const std::string& type, const std::string& field);
+
 inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environment> env,
                                       const std::string& currentClassName,
                                       const std::string& currentBaseClassName) {
@@ -4385,10 +4677,34 @@ inline std::string resolveTargetClass(ASTNode* target, std::shared_ptr<Environme
         return cls->className;
     }
     if (auto structure = dynamic_cast<StructInstantiateNode*>(target)) return structure->structName;
-    if (auto call = dynamic_cast<CCallNode*>(target)) return call->recordResult();
+    if (auto call = dynamic_cast<CCallNode*>(target)) {
+        const auto* signature = call->metadata();
+        if (signature && !signature->result.pointerName.empty()) return signature->result.pointerName;
+        return call->recordResult();
+    }
+    if (auto cast = dynamic_cast<CastNode*>(target);
+        cast && cast->targetType == ThavaType::CUSTOM && g_cFunctionPointerTypes.count(cast->customTarget))
+        return cast->customTarget;
+    if (auto method = dynamic_cast<CLibMethodNode*>(target)) {
+        method->getType(env);
+        if (method->typedCall)
+            return resolveTargetClass(method->typedCall.get(), env, currentClassName, currentBaseClassName);
+    }
+    if (auto branch = dynamic_cast<ConditionalExprNode*>(target)) {
+        const auto left = resolveTargetClass(branch->trueExpr.get(), env, currentClassName, currentBaseClassName);
+        const auto right = resolveTargetClass(branch->falseExpr.get(), env, currentClassName, currentBaseClassName);
+        return left == right ? left : "";
+    }
     if (auto call = dynamic_cast<CallNode*>(target); call && call->returnType == ThavaType::CUSTOM) {
         const auto imported = g_dlFunctions.find(call->name);
         if (imported != g_dlFunctions.end()) return imported->second.returnWidth;
+        const auto defined = g_funcReturnCustomTypes.find(call->name);
+        if (defined != g_funcReturnCustomTypes.end()) return defined->second;
+    }
+    if (auto* index = dynamic_cast<IndexNode*>(target)) {
+        if (const auto* field = index->resolveCArrayField(env, currentClassName, currentBaseClassName);
+            field && field->type == ThavaType::CUSTOM)
+            return field->customType;
     }
     if (auto mem = dynamic_cast<MemberAccessNode*>(target)) {
         std::string subTargetClass = resolveTargetClass(mem->target.get(), env, currentClassName, currentBaseClassName);
@@ -4445,6 +4761,27 @@ inline const StructFieldInfo* cRecordField(const std::string& type, const std::s
     return index == layout->second.fieldIndex.end() ? nullptr : &layout->second.fields[index->second];
 }
 
+const MemberAccessNode* IndexNode::cArrayAccess(std::vector<const IndexNode*>& indices) const {
+    const ASTNode* root = this;
+    while (const auto* index = dynamic_cast<const IndexNode*>(root)) {
+        indices.push_back(index);
+        root = index->base.get();
+    }
+    std::reverse(indices.begin(), indices.end());
+    return dynamic_cast<const MemberAccessNode*>(root);
+}
+
+const StructFieldInfo* IndexNode::resolveCArrayField(const std::shared_ptr<Environment>& env,
+                                                     const std::string& currentClassName,
+                                                     const std::string& currentBaseClassName) const {
+    std::vector<const IndexNode*> indices;
+    const auto* member = cArrayAccess(indices);
+    if (!member) return nullptr;
+    const auto owner = resolveTargetClass(member->target.get(), env, currentClassName, currentBaseClassName);
+    const auto* field = cRecordField(owner, member->memberName);
+    return field && field->arrayCount ? field : nullptr;
+}
+
 // Element type of a list/tuple literal or of a list variable, as known by the
 // type checker (defined further down, after the AST nodes it inspects).
 static ThavaType inferCollectionElemType(ASTNode* expr, std::shared_ptr<Environment> env);
@@ -4488,21 +4825,30 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
                 const auto maxArgs = layout->second.cUnion ? size_t{1} : layout->second.fields.size();
                 if (constructor->args.size() > maxArgs)
                     diag::fail("Too many fields for C record <" + constructor->structName + ">.", expr->span);
-                for (size_t i = 0; i < constructor->args.size(); ++i) {
+                const size_t firstField = layout->second.hasFlexibleArray() && !constructor->args.empty() ? 1 : 0;
+                if (firstField) {
+                    auto* capacity = constructor->args.front().get();
+                    checkExpr(capacity, env, currentClassName, currentBaseClassName);
+                    if (capacity->getType(env) != ThavaType::INT)
+                        diag::fail("Flexible C array capacity must be an integer.", capacity->span);
+                }
+                for (size_t i = firstField; i < constructor->args.size(); ++i) {
                     auto* arg = constructor->args[i].get();
                     checkExpr(arg, env, currentClassName, currentBaseClassName);
                     const auto actual = arg->getType(env);
-                    const auto& field = layout->second.fields[i];
+                    const auto& field = layout->second.fields[i - firstField];
                     const auto expected = field.type;
                     if (field.arrayCount)
                         diag::fail("C array fields are initialized by the C API or default to zero.", arg->span);
-                    if (expected == ThavaType::CUSTOM &&
+                    const bool nativeNull = actual == ThavaType::NONE &&
+                        (field.cRecordPointer || expected == ThavaType::STRING);
+                    if (!nativeNull && expected == ThavaType::CUSTOM &&
                         resolveTargetClass(arg, env, currentClassName, currentBaseClassName) != field.customType)
                         diag::fail("Expected C record <" + field.customType + ">.", arg->span);
                     const bool real = expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE;
-                    if (actual != expected && !(real && (actual == ThavaType::INT || actual == ThavaType::FLOAT ||
+                    if (!nativeNull && actual != expected && !(real && (actual == ThavaType::INT || actual == ThavaType::FLOAT ||
                                                          actual == ThavaType::DOUBLE)))
-                        diag::fail("Invalid initializer for C record field '" + layout->second.fields[i].name + "'.",
+                        diag::fail("Invalid initializer for C record field '" + field.name + "'.",
                                    arg->span);
                 }
                 return;
@@ -4510,18 +4856,80 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         }
         if (auto* call = dynamic_cast<CCallNode*>(expr)) {
             const auto* info = call->metadata();
+            if (call->pointerSource)
+                checkExpr(call->pointerSource.get(), env, currentClassName, currentBaseClassName);
             if (!info) diag::fail("No C metadata declaration for " + call->displayName + ".", expr->span);
-            if (call->args.size() != info->params.size())
+            if (!info->acceptsArgumentCount(call->args.size()))
                 diag::fail("Wrong argument count for " + call->displayName + ".", expr->span);
+            call->forwardCallbackPointer.assign(call->args.size(), false);
             for (size_t i = 0; i < call->args.size(); ++i) {
                 auto* arg = call->args[i].get();
+                if (info->temporary && i == 0) {
+                    const auto* factory = dynamic_cast<const CCallNode*>(arg);
+                    if (factory && !factory->pointerSource && factory->args.empty() &&
+                        factory->funcName == info->temporary->factory)
+                        continue;
+                }
                 checkExpr(arg, env, currentClassName, currentBaseClassName);
-                const auto& record = info->params[i].recordName;
+                const auto actual = arg->getType(env);
+                if (i >= info->params.size()) {
+                    if (actual != ThavaType::INT && actual != ThavaType::BOOL &&
+                        actual != ThavaType::FLOAT && actual != ThavaType::DOUBLE &&
+                        actual != ThavaType::STRING && actual != ThavaType::NONE)
+                        diag::fail("Invalid variadic C argument " + std::to_string(i + 1) + " for " +
+                                   call->displayName + ". Expected an integer, boolean, real, string, or none.", arg->span);
+                    continue;
+                }
+                const auto& param = info->params[i];
+                if ((!info->cppCaptureRtti.empty() || !info->cppObserveRtti.empty()) &&
+                    i == 0 && actual == ThavaType::NONE)
+                    diag::fail("This C++ import requires a named Thava callback.", arg->span);
+                if (param.cppArrayExtent) {
+                    if (auto* list = dynamic_cast<CollectionNode*>(arg)) {
+                        for (const auto& element : list->getElements()) {
+                            if (element->getType(env) != ThavaType::INT)
+                                diag::fail("A C++ std::array<int, N> requires integer list elements.", element->span);
+                        }
+                    }
+                }
+                if (!param.callback.empty()) {
+                    if (actual == ThavaType::NONE) continue;
+                    if (actual == ThavaType::CUSTOM && !param.pointerName.empty() &&
+                        resolveTargetClass(arg, env, currentClassName, currentBaseClassName) == param.pointerName) {
+                        call->forwardCallbackPointer[i] = true;
+                        continue;
+                    }
+                    const auto* fn = dynamic_cast<VarNode*>(arg);
+                    if (!fn || actual != ThavaType::FUNC || env->count(fn->getName()) ||
+                        !g_funcReturnTypes.count(fn->getName()))
+                        diag::fail("Expected a named Thava function or none for C callback in " +
+                                   call->displayName + ".", arg->span);
+                    continue;
+                }
+                if (param.byReference) {
+                    if (actual == ThavaType::NONE) continue;
+                    if (actual == ThavaType::INT) {
+                        const auto* variable = dynamic_cast<const VarNode*>(arg);
+                        const auto* cast = dynamic_cast<const CastNode*>(arg);
+                        const auto* foreignCall = dynamic_cast<const CCallNode*>(arg);
+                        const auto* foreignSignature = foreignCall ? foreignCall->metadata() : nullptr;
+                        if ((variable && env->getCustomType(variable->getName()) == "int64") ||
+                            (cast && cast->customTarget == "int64") ||
+                            (foreignSignature && foreignSignature->result.isPointerHandle()))
+                            continue;
+                    }
+                    if (!param.readOnly) rejectConstTargetWrite(*env, arg);
+                }
+                if (!param.pointerName.empty() &&
+                    resolveTargetClass(arg, env, currentClassName, currentBaseClassName) != param.pointerName)
+                    diag::fail("Expected C function pointer <" + param.pointerName + "> in " +
+                               call->displayName + ".", arg->span);
+                const auto& record = param.recordName;
                 if (!record.empty() && resolveTargetClass(arg, env, currentClassName, currentBaseClassName) != record)
                     diag::fail("Invalid argument " + std::to_string(i + 1) + " for " + call->displayName +
                                ". Expected C record <" + record + ">.", arg->span);
-                const auto actual = arg->getType(env);
-                const auto expected = info->params[i].type;
+                if (param.isPointerHandle() && actual == ThavaType::NONE) continue;
+                const auto expected = param.type;
                 const bool actualReal = actual == ThavaType::FLOAT || actual == ThavaType::DOUBLE;
                 if (actual != expected &&
                     !((expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE) &&
@@ -4563,7 +4971,14 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     }
     if (unionOfExpression(expr, env) && expr->getType(env) == ThavaType::UNION && !allowUnion)
         diag::fail("Check the current union member with type(value) is <type> before using it here.", expr->span);
+    if (auto* bytes = dynamic_cast<BytesCallNode*>(expr)) {
+        bytes->getType(env);
+        for (const auto& arg : bytes->args)
+            checkExpr(arg.get(), env, currentClassName, currentBaseClassName);
+        return;
+    }
     if (auto* len = dynamic_cast<LenNode*>(expr)) {
+        len->getType(env);
         checkExpr(len->arg.get(), env, currentClassName, currentBaseClassName);
         return;
     }
@@ -4579,7 +4994,10 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     }
     if (auto interpolation = dynamic_cast<InterpolatedStringNode*>(expr)) {
         for (auto& part : interpolation->parts) {
-            const bool unwrap = part->getType(env) == ThavaType::UNION;
+            const auto type = part->getType(env);
+            if (type == ThavaType::BYTES)
+                diag::fail("Call .to_utf8() to interpolate a byte buffer as text.", part->span);
+            const bool unwrap = type == ThavaType::UNION;
             checkExpr(part.get(), env, currentClassName, currentBaseClassName, unwrap);
             if (unwrap) {
                 const auto span = part->span;
@@ -4606,6 +5024,18 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         return;
     }
 
+    if (auto* variable = dynamic_cast<CVarNode*>(expr); variable && variable->storedValue) {
+        auto* value = variable->storedValue.get();
+        checkExpr(value, env, currentClassName, currentBaseClassName);
+        const auto actual = value->getType(env);
+        const auto expected = variable->metadata()->type.type;
+        const bool real = expected == ThavaType::FLOAT || expected == ThavaType::DOUBLE;
+        if (actual != expected && !(real && (actual == ThavaType::INT || actual == ThavaType::FLOAT ||
+                                             actual == ThavaType::DOUBLE)))
+            diag::fail("Incompatible value for imported C++ variable " + variable->displayName + ".", value->span);
+        return;
+    }
+
     if (auto mem = dynamic_cast<MemberAccessNode*>(expr)) {
         checkExpr(mem->target.get(), env, currentClassName, currentBaseClassName);
         std::string targetClass = resolveTargetClass(mem->target.get(), env, currentClassName, currentBaseClassName);
@@ -4623,13 +5053,17 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         std::string targetClass = resolveTargetClass(ma->target.get(), env, currentClassName, currentBaseClassName);
         if (const auto* field = cRecordField(targetClass, ma->memberName)) {
             if (field->arrayCount) diag::fail("C array fields are read-only.", expr->span);
-            if (field->type == ThavaType::CUSTOM &&
+            const auto actual = ma->expr->getType(env);
+            const bool nativeNull = actual == ThavaType::NONE &&
+                (field->cRecordPointer || field->type == ThavaType::STRING);
+            if (!nativeNull && field->type == ThavaType::CUSTOM &&
                 (ma->op != "=" || resolveTargetClass(ma->expr.get(), env, currentClassName, currentBaseClassName) != field->customType))
                 diag::fail("Expected C record <" + field->customType + ">.", ma->expr->span);
             if (field->bitWidth && ma->op != "=") diag::fail("Use '=' to assign a C bit field.", expr->span);
-            const auto actual = ma->expr->getType(env);
+            if ((nativeNull || field->type == ThavaType::STRING) && ma->op != "=")
+                diag::fail("Use '=' to assign a C pointer field.", ma->span);
             const bool real = field->type == ThavaType::FLOAT || field->type == ThavaType::DOUBLE;
-            if (actual != field->type && !(real && (actual == ThavaType::INT ||
+            if (!nativeNull && actual != field->type && !(real && (actual == ThavaType::INT ||
                     actual == ThavaType::FLOAT || actual == ThavaType::DOUBLE)))
                 diag::fail("Incompatible value for C record field '" + field->name + "'.", ma->expr->span);
         }
@@ -4670,18 +5104,27 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
     }
     else if (auto c = dynamic_cast<CastNode*>(expr)) {
         checkExpr(c->expr.get(), env, currentClassName, currentBaseClassName);
+        const auto source = c->expr->getType(env);
+        if (c->targetType == ThavaType::CUSTOM && g_cFunctionPointerTypes.count(c->customTarget))
+            c->getType(env);
+        if (source != c->targetType && (source == ThavaType::BYTES || c->targetType == ThavaType::BYTES))
+            diag::fail("Use bytes.from_utf8() or .to_utf8() to convert between text and bytes.", c->span);
     }
     else if (auto idx = dynamic_cast<IndexNode*>(expr)) {
-        if (auto* member = dynamic_cast<MemberAccessNode*>(idx->base.get())) {
-            const auto target = resolveTargetClass(member->target.get(), env, currentClassName, currentBaseClassName);
-            if (const auto* field = cRecordField(target, member->memberName); field && field->arrayCount) {
-                checkExpr(member->target.get(), env, currentClassName, currentBaseClassName);
-                checkExpr(idx->indexExpr.get(), env, currentClassName, currentBaseClassName);
-                if (idx->indexExpr->getType(env) != ThavaType::INT)
-                    diag::fail("C array index must be an integer.", idx->indexExpr->span);
-                idx->cArrayField = field;
-                return;
+        if (const auto* field = idx->resolveCArrayField(env, currentClassName, currentBaseClassName)) {
+            std::vector<const IndexNode*> indices;
+            const auto* member = idx->cArrayAccess(indices);
+            if (indices.size() != field->arrayRank())
+                diag::fail("C array field requires " + std::to_string(field->arrayRank()) + " indices.", idx->span);
+            checkExpr(member->target.get(), env, currentClassName, currentBaseClassName);
+            for (const auto* axis : indices) {
+                checkExpr(axis->indexExpr.get(), env, currentClassName, currentBaseClassName);
+                if (axis->indexExpr->getType(env) != ThavaType::INT)
+                    diag::fail("C array index must be an integer.", axis->indexExpr->span);
             }
+            idx->cArrayField = field;
+            idx->getType(env);
+            return;
         }
         checkExpr(idx->base.get(), env, currentClassName, currentBaseClassName, idx->unionPayload);
         checkExpr(idx->indexExpr.get(), env, currentClassName, currentBaseClassName);
@@ -4722,6 +5165,14 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
             diag::fail(message, call->span);
         }
         for (auto& a : call->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
+        if (const auto params = g_funcParamCustomTypes.find(call->name); params != g_funcParamCustomTypes.end()) {
+            for (size_t i = 0; i < std::min(params->second.size(), call->args.size()); ++i) {
+                const auto& expected = params->second[i];
+                if (g_cFunctionPointerTypes.count(expected) &&
+                    resolveTargetClass(call->args[i].get(), env, currentClassName, currentBaseClassName) != expected)
+                    diag::fail("Expected C function pointer <" + expected + ">.", call->args[i]->span);
+            }
+        }
         // Remember the element type of every list argument, so the callee's
         // `param[i]` is unboxed as int/double/string and not as raw bits.
         for (size_t i = 0; i < call->args.size(); ++i)
@@ -4737,6 +5188,11 @@ inline void checkExpr(ASTNode* expr, std::shared_ptr<Environment> env,
         for (auto& a : timeM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
     }
     else if (auto clibM = dynamic_cast<CLibMethodNode*>(expr)) {
+        clibM->getType(env);
+        if (clibM->typedCall) {
+            checkExpr(clibM->typedCall.get(), env, currentClassName, currentBaseClassName);
+            return;
+        }
         if (clibM->target) checkExpr(clibM->target.get(), env, currentClassName, currentBaseClassName);
         for (auto& a : clibM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
     }
@@ -4874,7 +5330,7 @@ class Parser {
         return t == TokenType::TYPE_INT || t == TokenType::TYPE_INT64 || t == TokenType::TYPE_INT16 || t == TokenType::TYPE_UINT ||
                t == TokenType::TYPE_FL ||
                t == TokenType::TYPE_DBL || t == TokenType::TYPE_FLR || t == TokenType::TYPE_BL ||
-               t == TokenType::TYPE_STR || t == TokenType::TYPE_LST ||
+               t == TokenType::TYPE_STR || t == TokenType::TYPE_BYTES || t == TokenType::TYPE_LST ||
                t == TokenType::TYPE_TPLE || t == TokenType::TYPE_MULTYPE ||
                t == TokenType::TYPE_DICT || t == TokenType::TYPE_VOID ||
                t == TokenType::TYPE_FUNC || t == TokenType::TYPE_CUSTOM;
@@ -4931,6 +5387,7 @@ class Parser {
         if (match(TokenType::TYPE_FLR)) return ThavaType::DECIMAL;
         if (match(TokenType::TYPE_BL)) return ThavaType::BOOL;
         if (match(TokenType::TYPE_STR)) return ThavaType::STRING;
+        if (match(TokenType::TYPE_BYTES)) return ThavaType::BYTES;
         if (match(TokenType::TYPE_LST)) return ThavaType::LIST;
         if (match(TokenType::TYPE_TPLE)) return ThavaType::TUPLE;
         if (match(TokenType::TYPE_MULTYPE)) return ThavaType::MULTYPE;
@@ -4974,17 +5431,24 @@ class Parser {
             const int exprLine = line;
             pos = begin;
             size_t depth = 1;
-            bool quoted = false;
+            std::string_view delimiter;
             for (; pos < text.size(); ++pos) {
                 const char ch = text[pos];
                 if (ch == '\n') ++line;
-                if (quoted && ch == '\\' && pos + 1 < text.size()) {
-                    ++pos;
+                if (!delimiter.empty()) {
+                    if (ch == '\\' && pos + 1 < text.size()) {
+                        if (text[pos + 1] == '\n') ++line;
+                        ++pos;
+                    } else if (ch == '"' && text.compare(pos, delimiter.size(), delimiter) == 0) {
+                        pos += delimiter.size() - 1;
+                        delimiter = {};
+                    }
                 } else if (ch == '"') {
-                    quoted = !quoted;
-                } else if (!quoted && ch == '{') {
+                    delimiter = stringDelimiter(text, pos);
+                    pos += delimiter.size() - 1;
+                } else if (ch == '{') {
                     ++depth;
-                } else if (!quoted && ch == '}' && --depth == 0) {
+                } else if (ch == '}' && --depth == 0) {
                     break;
                 }
             }
@@ -5058,6 +5522,24 @@ class Parser {
     }
 
     ASTPtr primaryImpl() {
+        if (check(TokenType::IDENTIFIER) && peek().lexeme == "bytes" &&
+            peekAt(1).type == TokenType::DOT && peekAt(3).type == TokenType::LPAREN) {
+            const auto member = peekAt(2).lexeme;
+            if (member == "from_utf8" || member == "read" || member == "write") {
+                const auto location = advance().span;
+                advance(); // dot
+                advance(); // function name
+                advance(); // opening parenthesis
+                std::vector<ASTPtr> args;
+                if (!check(TokenType::RPAREN)) {
+                    do { args.push_back(expression()); } while (match(TokenType::COMMA));
+                }
+                if (!match(TokenType::RPAREN)) diag::fail("Expected ')' after bytes operation.", peek().span);
+                const auto op = member == "from_utf8" ? BytesOperation::Encode :
+                    member == "read" ? BytesOperation::Read : BytesOperation::Write;
+                return located(location, std::make_unique<BytesCallNode>(op, std::move(args)));
+            }
+        }
         if (check(TokenType::IDENTIFIER) && peek().lexeme == "type" &&
             peekAt(1).type == TokenType::LPAREN && !g_funcReturnTypes.count("type")) {
             advance();
@@ -5112,6 +5594,9 @@ class Parser {
         if (match(TokenType::FLOAT_LIT)) return std::make_unique<LiteralNode>(tokens[current-1].lexeme, ThavaType::DOUBLE);
         if (match(TokenType::BOOL_LIT)) return std::make_unique<LiteralNode>(tokens[current-1].lexeme, ThavaType::BOOL);
         if (match(TokenType::STR_LIT)) return parseStringLiteral(tokens[current - 1]);
+        if (match(TokenType::BYTES_LIT)) {
+            return located(previous().span, std::make_unique<BytesLiteralNode>(previous().lexeme));
+        }
         if (match(TokenType::NONE_LIT)) return std::make_unique<LiteralNode>("none", ThavaType::NONE);
         
         if (check(TokenType::IDENTIFIER) && peekAt(1).type == TokenType::DOT &&
@@ -5136,7 +5621,7 @@ class Parser {
                 for (const auto& file : g_cMetadataFiles) {
                     const auto key = cAttachImportKey(file.path, member.lexeme);
                     const bool found = isCall ? g_cMetadataFunctions.count(key) :
-                        g_cMetadataConstants.count(key) || g_cMetadataColors.count(key);
+                        g_cMetadataConstants.count(key) || g_cMetadataColors.count(key) || g_cMetadataVariables.count(key);
                     if (!found) continue;
                     if (!resolved.empty()) diag::fail("Ambiguous C metadata member '" + label +
                                                        "'. Use its attachment namespace.", member.span);
@@ -5159,7 +5644,8 @@ class Parser {
                     const auto found = g_cMetadataFunctions.find(cItem);
                     if (found == g_cMetadataFunctions.end())
                         diag::fail("No C metadata declaration for " + label + ".", previous().span);
-                    if (found->second.params.size() != args.size())
+                    if (!found->second.acceptsArgumentCount(args.size()) &&
+                        !(args.empty() && found->second.temporaryFactory))
                         diag::fail("Wrong argument count for " + label + ".", previous().span);
                 }
                 return std::make_unique<CCallNode>(cItem, std::move(args), label);
@@ -5173,6 +5659,8 @@ class Parser {
                                 std::to_string((rgba >> shift) & 255), ThavaType::INT)));
                         return std::make_unique<StructInstantiateNode>("Color", std::move(channels), member.line);
                     }
+                    if (g_cMetadataVariables.count(cItem))
+                        return located(member.span, std::make_unique<CVarNode>(cItem, label));
                     const auto value = g_cMetadataConstants.find(cItem);
                     if (value == g_cMetadataConstants.end())
                         diag::fail("No C metadata constant for " + label + ".", previous().span);
@@ -5270,6 +5758,15 @@ class Parser {
                 return std::make_unique<InputCaseNode>(std::move(prompt), mode);
             }
 
+            if (g_cFunctionPointerTypes.count(name) && peekAt(1).type == TokenType::LPAREN) {
+                advance();
+                advance();
+                auto address = expression();
+                if (!match(TokenType::RPAREN))
+                    diag::fail("A C function pointer binding needs one address.", previous().span.end());
+                return std::make_unique<CastNode>(ThavaType::CUSTOM, std::move(address), name);
+            }
+
             // Struct instantiation: StructName(args...)
             if (g_structs.count(name) && peekAt(1).type == TokenType::LPAREN) {
                 int ctorLine = peek().line;
@@ -5361,8 +5858,9 @@ class Parser {
                 diag::fail("Expected ')' after the key.press() arguments", peek().span);
             return std::make_unique<KeyPressNode>(std::move(filter), std::move(prompt));
         }
-        if (match(TokenType::KEY_INPUT)) {
-            if (!match(TokenType::LPAREN)) { std::cerr << "Parser Error: Missing '(' after key.input at line " << peek().line << "\n"; exit(1); }
+        if (check(TokenType::KEY_INPUT)) {
+            const auto input = advance();
+            if (!match(TokenType::LPAREN)) diag::fail("Missing '(' after key.input.", peek().span);
 
             ThavaType inputType = ThavaType::UNKNOWN;
             if (match(TokenType::TYPE_INT)) inputType = ThavaType::INT;
@@ -5373,17 +5871,18 @@ class Parser {
             else if (match(TokenType::TYPE_FLR)) inputType = ThavaType::DECIMAL;
             else if (match(TokenType::TYPE_BL)) inputType = ThavaType::BOOL;
             else if (match(TokenType::TYPE_STR)) inputType = ThavaType::STRING;
-            else { std::cerr << "Parser Error: key.input requires type specification <type> at line " << peek().line << "\n"; exit(1); }
 
-            match(TokenType::COMMA); // docs use key.input(<int>, "prompt")
-            if (!check(TokenType::STR_LIT)) { std::cerr << "Parser Error: key.input requires prompt string at line " << peek().line << "\n"; exit(1); }
+            if (inputType != ThavaType::UNKNOWN) match(TokenType::COMMA);
+            if (!check(TokenType::STR_LIT)) diag::fail("Expected a prompt string for key.input.", peek().span);
             auto prompt = parseStringLiteral(advance());
 
-            if (!match(TokenType::RPAREN)) { diag::fail("Missing ')' after key.input", previous().span.end()); }
+            if (!match(TokenType::RPAREN)) diag::fail("Missing ')' after key.input.", previous().span.end());
 
+            auto read = located(input.span, std::make_unique<InputNode>(
+                inputType == ThavaType::DECIMAL ? ThavaType::STRING : inputType, std::move(prompt)));
             if (inputType == ThavaType::DECIMAL)
-                return std::make_unique<DecimalParseNode>(std::make_unique<InputNode>(ThavaType::STRING, std::move(prompt)));
-            return std::make_unique<InputNode>(inputType, std::move(prompt));
+                return located(input.span, std::make_unique<DecimalParseNode>(std::move(read)));
+            return read;
         }
 
         if (match(TokenType::LPAREN)) {
@@ -5550,8 +6049,20 @@ class Parser {
                         if (!match(TokenType::RPAREN)) {
                             diag::fail("Missing ')' after ." + memberName + "()", previous().span.end());
                         }
-                        g_hasCLib = true;
-                        expr = located(expressionSpan, std::make_unique<CLibMethodNode>(memberName, std::move(expr), std::move(args), memberLine));
+                        const auto* factory = dynamic_cast<const CCallNode*>(expr.get());
+                        const auto* signature = factory ? factory->metadata() : nullptr;
+                        if (memberName == "call" && signature && signature->result.opaqueFunctionPointer)
+                            diag::fail("This C function pointer has no supported call signature.", expressionSpan);
+                        if (memberName == "call" && signature && signature->result.pointee) {
+                            const auto display = factory->displayName + "().call";
+                            auto pointee = signature->result.pointee;
+                            expr = located(expressionSpan, std::make_unique<CCallNode>(
+                                std::move(expr), std::move(pointee), std::move(args), display));
+                        } else {
+                            g_hasCLib = true;
+                            expr = located(expressionSpan, std::make_unique<CLibMethodNode>(
+                                memberName, std::move(expr), std::move(args), memberLine));
+                        }
                     }
                     else if (memberName == "to_int" || memberName == "to_str" || memberName == "to_float" || memberName == "to_double") {
                         if (!match(TokenType::RPAREN)) {
@@ -5570,6 +6081,16 @@ class Parser {
                             exit(1);
                         }
                         expr = located(expressionSpan, std::make_unique<StrMethodNode>(std::move(expr), memberName));
+                    }
+                    else if (memberName == "slice" || memberName == "to_utf8") {
+                        std::vector<ASTPtr> args;
+                        args.push_back(std::move(expr));
+                        if (!check(TokenType::RPAREN)) {
+                            do { args.push_back(expression()); } while (match(TokenType::COMMA));
+                        }
+                        if (!match(TokenType::RPAREN)) diag::fail("Expected ')' after bytes method.", peek().span);
+                        const auto op = memberName == "slice" ? BytesOperation::Slice : BytesOperation::Decode;
+                        expr = located(expressionSpan, std::make_unique<BytesCallNode>(op, std::move(args)));
                     }
                     else if (memberName == "len" || memberName == "size") {
                         if (!match(TokenType::RPAREN)) {
@@ -5824,13 +6345,21 @@ class Parser {
 
     ASTPtr comparison() {
         ASTPtr expr = relational();
-        while (check(TokenType::EQ) || check(TokenType::NOT_EQ) || check(TokenType::IN)) {
-            if (check(TokenType::IN)) {
-                const auto op = advance();
-                expr = located(op.span, std::make_unique<InNode>(std::move(expr), relational()));
-            } else {
-                Token op = advance();
+        for (;;) {
+            const auto op = peek();
+            const bool negatedMembership = op.type == TokenType::NOT && op.lexeme == "not" &&
+                                           peekAt(1).type == TokenType::IN;
+            if (op.type == TokenType::IN || negatedMembership) {
+                advance();
+                const auto inToken = negatedMembership ? advance() : op;
+                expr = located(inToken.span, std::make_unique<InNode>(std::move(expr), relational()));
+                if (negatedMembership)
+                    expr = located(op.span, std::make_unique<UnaryNotNode>(std::move(expr)));
+            } else if (op.type == TokenType::EQ || op.type == TokenType::NOT_EQ) {
+                advance();
                 expr = located(op.span, std::make_unique<BinaryOpNode>(std::move(expr), op.lexeme, relational()));
+            } else {
+                break;
             }
         }
         return expr;
@@ -5951,6 +6480,35 @@ class Parser {
                 look += 2;
             }
             if (look > 1 && isAssignOp(peekAt(look).type)) {
+                if (look == 3 && check(TokenType::IDENTIFIER) && !g_cMetadataVariables.empty()) {
+                    const auto& qualifier = peek().lexeme;
+                    const auto& name = peekAt(2).lexeme;
+                    const auto module = g_attachmentNamespaces.find(qualifier);
+                    const bool legacyC = qualifier == "c" && !g_cNameIsVariable;
+                    std::string key;
+                    if (legacyC) {
+                        for (const auto& file : g_cMetadataFiles) {
+                            const auto candidate = cAttachImportKey(file.path, name);
+                            if (!g_cMetadataVariables.count(candidate)) continue;
+                            if (!key.empty()) diag::fail("Ambiguous imported C variable 'c." + name + "'.", peekAt(2).span);
+                            key = candidate;
+                        }
+                    } else if (module != g_attachmentNamespaces.end() && module->second.kind == AttachmentKind::CMetadata) {
+                        key = cAttachImportKey(module->second.path, name);
+                    }
+                    if (const auto item = g_cMetadataVariables.find(key); item != g_cMetadataVariables.end()) {
+                        const auto label = qualifier + "." + name;
+                        const auto location = peekAt(2).span;
+                        if (!item->second.writable)
+                            diag::fail("Imported C variable '" + label + "' is read-only.", location);
+                        if (peekAt(3).lexeme != "=")
+                            diag::fail("Use '=' to assign an imported C++ variable.", peekAt(3).span);
+                        current += 4;
+                        auto target = std::make_unique<CVarNode>(item->first, label);
+                        target->storedValue = expression();
+                        return located(location, std::make_unique<ExpressionStatementNode>(located(location, std::move(target))));
+                    }
+                }
                 if (peek().type == TokenType::IDENTIFIER && g_enums.count(peek().lexeme)) {
                     std::cerr << "Parser Error: Cannot assign value to enum member '" << peek().lexeme << "' at line " << peek().line << "\n";
                     exit(1);
@@ -6013,24 +6571,31 @@ class Parser {
         advance(); 
         if (!match(TokenType::LPAREN)) { std::cerr << "Parser Error: Missing '(' in cons.out at line " << peek().line << "\n"; exit(1); }
 
-        const bool endingOnly = check(TokenType::IDENTIFIER) && peek().lexeme == "end" &&
-                                peekAt(1).type == TokenType::ASSIGN;
-        ASTPtr expr = endingOnly || check(TokenType::RPAREN)
-            ? std::make_unique<LiteralNode>("", ThavaType::STRING) : expression();
-        ASTPtr ending;
-        if (endingOnly || match(TokenType::COMMA)) {
-            if (!check(TokenType::IDENTIFIER) || peek().lexeme != "end")
-                diag::fail("Expected 'end=' in cons.out.", peek().span);
-            advance();
-            if (!match(TokenType::ASSIGN))
-                diag::fail("Expected '=' after 'end' in cons.out.", peek().span);
-            ending = expression();
+        std::vector<ASTPtr> values;
+        ConsOutNode::Options options;
+        while (!check(TokenType::RPAREN)) {
+            if (check(TokenType::IDENTIFIER) && peekAt(1).type == TokenType::ASSIGN) {
+                const auto name = advance();
+                if (name.lexeme != "sep" && name.lexeme != "end")
+                    diag::fail("Unknown cons.out option '" + name.lexeme + "'. Use sep= or end=.", name.span);
+                for (const auto& option : options)
+                    if (option.first == name.lexeme)
+                        diag::fail("Duplicate cons.out option '" + name.lexeme + "'.", name.span);
+                advance(); // '='
+                options.emplace_back(name.lexeme, expression());
+            } else {
+                if (!options.empty())
+                    diag::fail("Put positional cons.out values before sep= and end=.", peek().span);
+                values.push_back(expression());
+            }
+            if (!match(TokenType::COMMA)) break;
         }
-
-        if (!match(TokenType::RPAREN))
-            diag::fail("Missing closing ')' in cons.out", previous().span.end());
-
-        return std::make_unique<ConsOutNode>(std::move(expr), std::move(ending));
+        if (!match(TokenType::RPAREN)) {
+            if (isAtEnd() || check(TokenType::RBRACE) || peek().line > previous().line)
+                diag::fail("Missing closing ')' in cons.out", previous().span.end());
+            diag::fail("Expected ',' or ')' in cons.out.", peek().span);
+        }
+        return std::make_unique<ConsOutNode>(std::move(values), std::move(options));
     }
 
     ASTPtr ifStatement() {
@@ -6891,7 +7456,9 @@ class Parser {
         }
         g_funcReturnTypes[name] = returnType;
         if (returnType == ThavaType::INT) g_funcReturnWidths[name] = customReturnType;
+        if (returnType == ThavaType::CUSTOM) g_funcReturnCustomTypes[name] = customReturnType;
         g_funcParamTypes[name] = pTypes;
+        g_funcParamCustomTypes[name] = paramCustomTypes;
         g_funcMinArgs[name] = minArgs;
         g_funcDefaultArgTokens[name] = defaultArgTokens;
 
@@ -6999,7 +7566,9 @@ class Parser {
 
         g_funcReturnTypes[name] = returnType;
         if (returnType == ThavaType::INT) g_funcReturnWidths[name] = customReturnType;
+        if (returnType == ThavaType::CUSTOM) g_funcReturnCustomTypes[name] = customReturnType;
         g_funcParamTypes[name] = pTypes;
+        g_funcParamCustomTypes[name] = paramCustomTypes;
         g_funcMinArgs[name] = minArgs;
         g_funcDefaultArgTokens[name] = defaultArgTokens;
 
@@ -7189,26 +7758,26 @@ static void noteMethodListParamElemType(const std::string& key, size_t idx, Thav
     slot[idx] = mergeListElemType(slot[idx], et);
 }
 
-static bool unionReturnTerminates(const ASTNode* node);
+static bool returnTerminates(const ASTNode* node);
 
-static bool unionReturnTerminates(const std::vector<ASTPtr>& body) {
+static bool returnTerminates(const std::vector<ASTPtr>& body) {
     for (const auto& statement : body)
-        if (unionReturnTerminates(statement.get())) return true;
+        if (returnTerminates(statement.get())) return true;
     return false;
 }
 
-static bool unionReturnTerminates(const ASTNode* node) {
+static bool returnTerminates(const ASTNode* node) {
     if (dynamic_cast<const ReturnNode*>(node) || dynamic_cast<const ThrowNode*>(node) ||
         dynamic_cast<const ExitNode*>(node)) return true;
     if (auto* branch = dynamic_cast<const IfNode*>(node))
-        return unionReturnTerminates(branch->thenBranch.get()) &&
-               unionReturnTerminates(branch->elseBranch.get());
+        return returnTerminates(branch->thenBranch.get()) &&
+               returnTerminates(branch->elseBranch.get());
     if (auto* block = dynamic_cast<const BlockNode*>(node))
-        return unionReturnTerminates(block->statements);
+        return returnTerminates(block->statements);
     if (auto* handler = dynamic_cast<const TryExceptNode*>(node)) {
-        if (!unionReturnTerminates(handler->tryBody)) return false;
+        if (!returnTerminates(handler->tryBody)) return false;
         for (const auto& clause : handler->exceptClauses)
-            if (!unionReturnTerminates(clause.body)) return false;
+            if (!returnTerminates(clause.body)) return false;
         return true;
     }
     return false;
@@ -7259,10 +7828,13 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
                       << "' has already been declared in the same scope!\n";
             exit(1);
         }
+        if (g_cFunctionPointerTypes.count(varDecl->customTypeName) && !varDecl->initExpr)
+            diag::fail("Initialize the C function pointer with a matching value or explicit binding.", varDecl->span);
         if (varDecl->initExpr) {
             const auto actualRecord = resolveTargetClass(varDecl->initExpr.get(), env, currentClassName, currentBaseClassName);
-            if (varDecl->varType == ThavaType::CUSTOM && !actualRecord.empty() &&
-                (g_cRecordLayouts.count(actualRecord) || g_cRecordLayouts.count(varDecl->customTypeName)) &&
+            if (varDecl->varType == ThavaType::CUSTOM &&
+                (g_cFunctionPointerTypes.count(varDecl->customTypeName) ||
+                 (!actualRecord.empty() && (isCAttachNominal(actualRecord) || isCAttachNominal(varDecl->customTypeName)))) &&
                 actualRecord != varDecl->customTypeName)
                 diag::fail("Cannot initialize <" + varDecl->customTypeName + "> with <" + actualRecord + ">.",
                            varDecl->initExpr->span);
@@ -7322,7 +7894,8 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
             if (elemT != ThavaType::UNKNOWN) env->defineListElem(assign->name, elemT);
         }
         ThavaType varType = env->get(assign->name);
-        if (varType == ThavaType::INT && unsignedWidth(env->getCustomType(assign->name)) && assign->op != "=") {
+        if ((varType == ThavaType::BYTES || (varType == ThavaType::INT &&
+             unsignedWidth(env->getCustomType(assign->name)))) && assign->op != "=") {
             const auto span = assign->expr->span;
             assign->expr = located(span, std::make_unique<BinaryOpNode>(
                 std::make_unique<VarNode>(assign->name), assign->op.substr(0, assign->op.size() - 1),
@@ -7332,7 +7905,10 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         if (varType == ThavaType::CUSTOM) {
             const auto expected = env->getCustomType(assign->name);
             const auto actual = resolveTargetClass(assign->expr.get(), env, currentClassName, currentBaseClassName);
-            if (!actual.empty() && (g_cRecordLayouts.count(expected) || g_cRecordLayouts.count(actual)) &&
+            const bool namedPointer = g_cFunctionPointerTypes.count(expected);
+            if (namedPointer && assign->op != "=")
+                diag::fail("Use '=' to assign a C function pointer.", assign->span);
+            if ((namedPointer || (!actual.empty() && (isCAttachNominal(expected) || isCAttachNominal(actual)))) &&
                 expected != actual)
                 diag::fail("Cannot assign <" + actual + "> to <" + expected + ">.", assign->expr->span);
         }
@@ -7387,6 +7963,8 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         rejectVariableWrite(env, idxAssign->varName, currentFuncName);
         if (env->unionOf(idxAssign->varName))
             diag::fail("A union value cannot be indexed.", node->span);
+        if (env->get(idxAssign->varName) == ThavaType::BYTES)
+            diag::fail("Byte buffers are immutable. Build a new buffer with .slice() and '+'.", node->span);
         idxAssign->indexExpr->getType(env);
         idxAssign->valExpr->getType(env);
         checkExpr(idxAssign->indexExpr.get(), env, currentClassName, currentBaseClassName);
@@ -7455,8 +8033,13 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         checkTypes(whileNode->body.get(), env, currentFuncRetType, currentFuncName, currentClassName, currentBaseClassName);
     }
     else if (auto funcDecl = dynamic_cast<FunctionDeclNode*>(node)) {
-        if (g_unionReturns.count(funcDecl->name) && !unionReturnTerminates(funcDecl->body))
+        if (g_unionReturns.count(funcDecl->name) && !returnTerminates(funcDecl->body))
             diag::fail("Every reachable end of a union-returning function needs a return value.", node->span);
+        if (funcDecl->returnType == ThavaType::CUSTOM && isCAttachNominal(funcDecl->customReturnType) &&
+            !returnTerminates(funcDecl->body))
+            diag::fail(g_cFunctionPointerTypes.count(funcDecl->customReturnType)
+                ? "Every reachable end of a C function pointer-returning function needs a return value."
+                : "Every reachable end of a C record-returning function needs a return value.", node->span);
         // A function sees its own parameters/locals plus the program's globals.
         auto funcEnv = std::make_shared<Environment>(g_programEnv);
         funcEnv->functionName = funcDecl->name;
@@ -7510,6 +8093,13 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         if (ret->expr) {
             if (currentFuncRetType == ThavaType::DECIMAL) coerceDecimal(ret->expr, env);
             ThavaType retType = checkValueContext(ret->expr, currentFuncRetType, env);
+            if (currentClassName.empty() && currentFuncRetType == ThavaType::CUSTOM) {
+                const auto declared = g_funcReturnCustomTypes.find(currentFuncName);
+                if (declared != g_funcReturnCustomTypes.end() && isCAttachNominal(declared->second) &&
+                    resolveTargetClass(ret->expr.get(), env, "", "") != declared->second)
+                    diag::fail(std::string(g_cFunctionPointerTypes.count(declared->second) ? "Expected C function pointer <" : "Expected C record <") +
+                               declared->second + "> as the return value.", ret->expr->span);
+            }
             if (currentFuncRetType == ThavaType::VOID) {
                 std::cerr << "[Static Type Error]: Function '" << currentFuncName
                           << "' is a void function and cannot return a value!\n";
@@ -7626,12 +8216,15 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         }
     }
     else if (auto consOut = dynamic_cast<ConsOutNode*>(node)) {
-        consOut->getExpr()->getType(env);
-        checkExpr(consOut->getExpr(), env, currentClassName, currentBaseClassName);
-        if (auto* ending = consOut->getEnding()) {
-            checkExpr(ending, env, currentClassName, currentBaseClassName);
-            if (ending->getType(env) != ThavaType::STRING)
-                diag::fail("cons.out end must be a <str>.", ending->span);
+        for (const auto& value : consOut->values) {
+            if (value->getType(env) == ThavaType::BYTES)
+                diag::fail("Call .to_utf8() to print a byte buffer as text.", value->span);
+            checkExpr(value.get(), env, currentClassName, currentBaseClassName);
+        }
+        for (const auto& [option, value] : consOut->options) {
+            checkExpr(value.get(), env, currentClassName, currentBaseClassName);
+            if (value->getType(env) != ThavaType::STRING)
+                diag::fail("cons.out " + option + " must be a <str>.", value->span);
         }
     }
     else if (auto exprStmt = dynamic_cast<ExpressionStatementNode*>(node)) {
@@ -7683,9 +8276,7 @@ void checkTypes(ASTNode* node, std::shared_ptr<Environment> env,
         for (auto& a : timeM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
     }
     else if (auto clibM = dynamic_cast<CLibMethodNode*>(node)) {
-        clibM->getType(env);
-        if (clibM->target) checkExpr(clibM->target.get(), env, currentClassName, currentBaseClassName);
-        for (auto& a : clibM->args) checkExpr(a.get(), env, currentClassName, currentBaseClassName);
+        checkExpr(clibM, env, currentClassName, currentBaseClassName);
     }
     else if (auto tryExcept = dynamic_cast<TryExceptNode*>(node)) {
         env->narrowed.clear();
@@ -7806,7 +8397,6 @@ static bool hasMultypeExports(const std::vector<ASTPtr>& ast) {
 #include "native_codegen.hpp"
 #include "ast_optimizer.hpp"
 #include "arm64_encoder.hpp"
-#include "elf_arm64_emitter.hpp"
 #include "arm64_runtime.hpp"
 #include "arm64_codegen.hpp" 
 
@@ -8001,20 +8591,27 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--lib" || arg == "--shared" || arg == "--dll") {
             isLibFlag = true;
         } else if (arg == "-O0" || arg == "--O0") {
+            g_optSize = false;
             g_optLevel = 0;
         } else if (arg == "-O1" || arg == "--O1") {
+            g_optSize = false;
             g_optLevel = 1;
         } else if (arg == "-O2" || arg == "--O2") {
+            g_optSize = false;
             g_optLevel = 2;
         } else if (arg == "-O3" || arg == "--O3") {
+            g_optSize = false;
             g_optLevel = 3;
+        } else if (arg == "-Os" || arg == "--Os") {
+            g_optSize = true;
+            g_optLevel = 2;
         } else if (arg == "--cxx" && i + 1 < argc) {
             g_explicitCxx = argv[++i];
         } else if (!arg.empty() && arg[0] != '-') { if (inputFile.empty()) inputFile = arg; inputFiles.push_back(arg); }
     }
 
     if (inputFile.empty()) {
-        std::cout << "Usage: thavac <source.thv> [-o <output_binary>] [--backend native|elf|pe|arm64|cpp|cpp-i686|native-i686|elf-i686|pe-i686] [--arch x86_64|arm64|i686] [--lib [--secure]] [-O0|-O1|-O2|-O3]\n"
+        std::cout << "Usage: thavac <source.thv> [-o <output_binary>] [--backend native|elf|pe|arm64|cpp|cpp-i686|native-i686|elf-i686|pe-i686] [--arch x86_64|arm64|i686] [--lib [--secure]] [-O0|-O1|-O2|-O3|-Os]\n"
                   << "       thavac <source.thv> --target win-i686|linux-i686 [--native|--cpp] [-o <output_binary>]\n"
                   << "       thavac --info <file.thdl|.so> (view metadata of dynamic library)\n";
         return 1;
@@ -8079,14 +8676,18 @@ int main(int argc, char* argv[]) {
     g_cMetadataFiles.clear();
     g_cMetadataFunctions.clear();
     g_cMetadataConstants.clear();
+    g_cMetadataVariables.clear();
     g_cMetadataColors.clear();
     g_cRecordLayouts.clear();
+    g_cFunctionPointerTypes.clear();
     g_isCFunc.clear();
     g_classNames.clear();
     g_enums.clear();
     g_structs.clear();
     g_funcReturnTypes.clear();
+    g_funcReturnCustomTypes.clear();
     g_funcParamTypes.clear();
+    g_funcParamCustomTypes.clear();
     g_funcMinArgs.clear();
     g_funcDefaultArgTokens.clear();
     g_dlFunctions.clear();
@@ -8210,7 +8811,8 @@ int main(int argc, char* argv[]) {
 
     // 3.5. Optimization Pipeline (AST transformations for -O1, -O2, -O3)
     if (g_optLevel > 0) {
-        std::cout << "[Thava Optimizer] Activating optimization level: -O" << g_optLevel;
+        std::cout << "[Thava Optimizer] Activating optimization level: "
+                  << (g_optSize ? "-Os" : "-O" + std::to_string(g_optLevel));
         if (g_optLevel == 1) std::cout << " (Constant Folding, Dead Branch Pruning, Native Peephole)\n";
         else if (g_optLevel == 2) std::cout << " (Local Constant Propagation, Constant Folding, Dead Branch Pruning)\n";
         else if (g_optLevel >= 3) std::cout << " (Automatic Leaf Inlining, Local Constant Propagation, Constant Folding)\n";
@@ -8506,6 +9108,7 @@ inline std::string _thava_decimal_negate(const std::string& text) {
               << "inline std::string _thava_to_string(short v) { return std::to_string((int)v); }\n"
               << "inline std::string _thava_to_string(double v) { std::string s = std::to_string(v); if (s.find('.') != std::string::npos) { while (s.back() == '0') s.pop_back(); if (s.back() == '.') s.pop_back(); } return s; }\n"
               << "inline std::string _thava_to_string(float v) { return _thava_to_string((double)v); }\n"
+              << bytesCppRuntime
               << "template<class T> const T& _thava_console_value(const T& v) { return v; }\n"
               << "inline unsigned _thava_console_value(unsigned char v) { return v; }\n"
               << "inline unsigned long long _thava_unsigned_div(unsigned long long left, unsigned long long right, bool remainder) {\n"
@@ -10135,7 +10738,7 @@ static std::string _thava_key_press(const std::vector<ThavaValue>& keys, const s
     tempFile << cppOutput.str();
     tempFile.close();
 
-    std::string optFlag = "-O" + std::to_string(g_optLevel == 0 ? 0 : g_optLevel);
+    std::string optFlag = g_optSize ? "-Os" : "-O" + std::to_string(g_optLevel);
     std::string compileCmd;
     DetectedCompiler comp;
 
@@ -10174,7 +10777,7 @@ static std::string _thava_key_press(const std::vector<ThavaValue>& keys, const s
         std::cout << "[Thava Compiler] Using detected C++ compiler: " << comp.displayName << " (" << optFlag << ")...\n";
 
         if (comp.type == HostCXXType::MSVC) {
-            std::string msvcOpt = (g_optLevel == 0) ? "/Od" : "/O2";
+            std::string msvcOpt = g_optSize ? "/O1" : (g_optLevel == 0 ? "/Od" : "/O2");
             compileCmd = comp.command + " /nologo /std:c++17 /EHsc /utf-8 " + msvcOpt;
             if (g_isLibraryMode) compileCmd += " /LD";
             if (isI686Mode && !isElfMode) compileCmd += " /arch:IA32";

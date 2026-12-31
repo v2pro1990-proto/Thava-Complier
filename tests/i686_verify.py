@@ -226,13 +226,18 @@ with tempfile.TemporaryDirectory() as tmp:
             ("i686_os_spawn.thv", ["true 0 true [] true"], None),
             ("file_arm64.thv", ["[alpha][17]", "18", "4 [2.5][true]"], None),
             ("i686_file_scope.thv", ["42 return|continue|break"], None),
-            ("membership_rand.thv", ["true false true false true false true -4 true only"], None),
+            ("membership_rand.thv", ["not in branch", "true false true false",
+                                     "true false true false true false true -4 true only"], None),
             ("weighted_arm64.thv", ["pick 7 fallback"], None),
             ("i686_collections.thv", [
                 "[5, 21, 11] 3 11 37 9 true false",
                 "2 8 99 true false b|c 13",
                 "đẹp 2 4 một||hai|",
             ], None),
+            ("key_input_context.thv", [
+                "Score: 42 -12 5000000000 -3.25 2.5 9007199254740993.99 true chào -7 8",
+                "19 20 42", "007",
+            ], "42\n-12\n5000000000\n-3.25\n2.5\n9007199254740993.99\ntrue\nchào\n-7\n8\n19\n20\n21\n007\n"),
             ("i686_scalars.thv", [
                 "3.75 4.5 -4 true -4.5",
                 "hôm nay trời mát êêêßß true",
