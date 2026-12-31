@@ -1,6 +1,6 @@
 # Thava Programming Language
 
-[![CI status for codex/optimizer](https://github.com/v2pro1990-proto/Thava-Complier/actions/workflows/ci.yml/badge.svg?branch=codex%2Foptimizer&event=push)](https://github.com/v2pro1990-proto/Thava-Complier/actions/workflows/ci.yml?query=branch%3Acodex%2Foptimizer%20event%3Apush)
+[![CI status for main](https://github.com/v2pro1990-proto/Thava-Complier/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/v2pro1990-proto/Thava-Complier/actions/workflows/ci.yml?query=branch%3Amain%20event%3Apush)
 [![Operating systems: Windows and Linux](https://img.shields.io/badge/OS-Windows%20%7C%20Linux-2563eb)](#quick-start)
 [![Targets: x86-64, ARM64, and i686](https://img.shields.io/badge/Targets-x86--64%20%7C%20ARM64%20%7C%20i686-2563eb)](#cli-reference)
 [![Compiler requires C++17](https://img.shields.io/badge/Compiler-C%2B%2B17-64748b)](#building-the-compiler)
@@ -9,6 +9,9 @@
 A systems programming language with direct PE and ELF machine code generation for x86-64, ARM64, and i686, a C++17 transpiler, and embedded-metadata dynamic libraries (`.thdl`). Native builds require no external assembler or linker.
 
 ---
+
+> [!NOTE]
+> The `main` branch is reserved for stable versions of Thava. For the latest updates or to contribute, visit the active development branch, [`codex/optimizer`](https://github.com/v2pro1990-proto/Thava-Complier/tree/codex/optimizer).
 
 ## Table of Contents
 
@@ -82,8 +85,6 @@ Thava is designed to bridge the gap between high-level expressive syntax and low
 ## Compilation Benchmarks
 
 This smoke benchmark measures end-to-end compile time for the checked-in [Hello World example](examples/01_hello_world.thv), including compiler startup and writing the executable. It excludes running the generated program.
-
-On a Windows 10 x64 machine (build 19045, Intel Celeron N4020) using Thava commit [`978740f`](https://github.com/v2pro1990-proto/Thava-Complier/commit/978740f) with `--target win-x64 --native -O3`, the median of seven runs after one warm-up was **155 ms**. The resulting executable was **107,008 bytes**. Both figures describe this sample and build configuration.
 
 Run from the repository root with a Windows x64 build of `thavac.exe`.
 
