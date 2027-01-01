@@ -84,13 +84,42 @@ inline ThavaBytes _thava_bytes_read(const std::string& path) {
     return value;
 }
 
-inline long long _thava_bytes_write(const std::string& path, const ThavaBytes& value) {
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+inline ThavaBytes _thava_bytes_read_at(const std::string& path, long long offset, long long length) {
+    if (offset < 0 || offset > INT32_MAX || length < 0 || length > INT32_MAX)
+        throw ThavaException("RuntimeError", "Invalid byte index or slice bounds");
+    std::ifstream file(path, std::ios::binary);
+    if (!file.seekg(offset)) throw ThavaException("RuntimeError", "Binary file operation failed");
+    ThavaBytes value(static_cast<size_t>(length));
+    if (length) file.read(reinterpret_cast<char*>(value.data()), length);
+    if (file.bad() || (!file && !file.eof()))
+        throw ThavaException("RuntimeError", "Binary file operation failed");
+    value.resize(static_cast<size_t>(file.gcount()));
+    return value;
+}
+
+inline long long _thava_bytes_store(const std::string& path, const ThavaBytes& value, std::ios::openmode mode) {
+    std::ofstream file(path, std::ios::binary | mode);
     if (!file) throw ThavaException("RuntimeError", "Binary file operation failed");
     if (!value.empty())
         file.write(reinterpret_cast<const char*>(value.data()), static_cast<std::streamsize>(value.size()));
     file.close();
     if (!file) throw ThavaException("RuntimeError", "Binary file operation failed");
     return static_cast<long long>(value.size());
+}
+
+inline long long _thava_bytes_write(const std::string& path, const ThavaBytes& value) {
+    return _thava_bytes_store(path, value, std::ios::trunc);
+}
+
+inline long long _thava_bytes_append(const std::string& path, const ThavaBytes& value) {
+    return _thava_bytes_store(path, value, std::ios::app);
+}
+
+inline bool _thava_bytes_replace(const std::string& source, const std::string& destination) {
+#ifdef _WIN32
+    return MoveFileExA(source.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return std::rename(source.c_str(), destination.c_str()) == 0;
+#endif
 }
 )THAVA";

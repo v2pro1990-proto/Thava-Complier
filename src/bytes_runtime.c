@@ -7,13 +7,13 @@ typedef unsigned char Byte;
 
 #if defined(__x86_64__)
 #define ABI __attribute__((ms_abi))
-enum { rd = 0, wr = 1, cl = 3, op = 257 };
+enum { rd = 0, wr = 1, cl = 3, op = 257, seek = 8, rename_file = 82 };
 #elif defined(__i386__)
 #define ABI
-enum { rd = 3, wr = 4, cl = 6, op = 5 };
+enum { rd = 3, wr = 4, cl = 6, op = 5, seek = 19, rename_file = 38 };
 #else
 #define ABI
-enum { rd = 63, wr = 64, cl = 57, op = 56 };
+enum { rd = 63, wr = 64, cl = 57, op = 56, seek = 62, rename_file = 38 };
 #endif
 
 typedef struct { U64 size; Byte data[]; } Bytes;
@@ -21,12 +21,18 @@ typedef void *(ABI *Allocate)(Size, Ptr);
 typedef void *(ABI *Open)(const char *, const char *);
 typedef Size (ABI *Transfer)(void *, Size, Size, void *);
 typedef int (ABI *FileStatus)(void *);
+typedef int (ABI *Seek)(void *, int, int);
+#if defined(__i386__)
+typedef int (__attribute__((stdcall)) *ReplacePath)(const char *, const char *, unsigned);
+#else
+typedef int (ABI *ReplacePath)(const char *, const char *, unsigned);
+#endif
 typedef struct {
     U64 operation, first, second, third, allocate, image, result;
-    U64 open, read, write, error, close;
+    U64 open, read, write, error, close, seek, replace;
 } Request;
 
-enum { SizeOf, Index, Join, Slice, Encode, Decode, Read, Write };
+enum { SizeOf, Index, Join, Slice, Encode, Decode, Read, Write, ReadAt, Append, Replace };
 enum { Success, InvalidArgument, OutOfMemory, InvalidText, IoError };
 enum { max_size = 0x7fffffff };
 
@@ -48,9 +54,8 @@ static long syscall3(long number, long a, long b, long c) {
     return result;
 }
 
-static long sys_open(const char *path, int writing) {
-    // O_WRONLY | O_CREAT | O_TRUNC, with owner-only permissions for a new file.
-    const long flags = writing ? 577 : 0;
+static long sys_open(const char *path, long flags) {
+    // Files created by this helper start with owner-only permissions.
     long fd;
     do {
 #if defined(__i386__)
@@ -128,10 +133,15 @@ static long file_transfer(const Request *r, Ptr handle, Byte *data, Size size, i
     return count;
 }
 
-static int files(Request *r, int writing) {
+static int files(Request *r) {
+    const int append = r->operation == Append;
+    const int writing = append || r->operation == Write;
+    const int bounded = r->operation == ReadAt;
+    if (bounded && (r->second > max_size || r->third > max_size)) return InvalidArgument;
     const char *path = (const char *)(Ptr)r->first;
-    const Ptr handle = r->open ? (Ptr)((Open)(Ptr)r->open)(path, writing ? "wb" : "rb")
-                               : (Ptr)sys_open(path, writing);
+    const char *mode = append ? "ab" : writing ? "wb" : "rb";
+    const long flags = append ? 1089 : writing ? 577 : 0;
+    const Ptr handle = r->open ? (Ptr)((Open)(Ptr)r->open)(path, mode) : (Ptr)sys_open(path, flags);
     if (r->open ? !handle : (long)handle < 0) return IoError;
     int status = Success;
 
@@ -143,6 +153,25 @@ static int files(Request *r, int writing) {
             pos += (Size)count;
         }
         r->result = value->size;
+    } else if (bounded) {
+        const long moved = r->open ? ((Seek)(Ptr)r->seek)((void *)handle, (int)r->second, 0)
+                                   : syscall3(seek, (long)handle, (long)r->second, 0);
+        if (moved < 0) status = IoError;
+        else {
+            Bytes *value = new_bytes(r, r->third);
+            if (!value) status = OutOfMemory;
+            else {
+                Size used = 0;
+                while (used < r->third) {
+                    const long count = file_transfer(r, handle, value->data + used, (Size)r->third - used, 0);
+                    if (count < 0) { status = IoError; break; }
+                    if (!count) break;
+                    used += (Size)count;
+                }
+                value->size = used;
+                r->result = (Ptr)value;
+            }
+        }
     } else {
         Byte chunk[1024];
         Bytes *value = 0;
@@ -179,9 +208,29 @@ static int files(Request *r, int writing) {
     return status == Success && closed ? IoError : status;
 }
 
+static int replace_file(Request *r) {
+    if (r->open) {
+        r->result = ((ReplacePath)(Ptr)r->replace)((const char *)(Ptr)r->first,
+                                                (const char *)(Ptr)r->second, 1) != 0;
+    } else {
+#if defined(__aarch64__)
+        register long x0 __asm__("x0") = -100;
+        register long x1 __asm__("x1") = (long)r->first;
+        register long x2 __asm__("x2") = -100;
+        register long x3 __asm__("x3") = (long)r->second;
+        register long x8 __asm__("x8") = rename_file;
+        __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
+        r->result = x0 == 0;
+#else
+        r->result = syscall3(rename_file, (long)r->first, (long)r->second, 0) == 0;
+#endif
+    }
+    return Success;
+}
+
 int ABI thava_bytes_execute(Request *r) {
-    if (r->operation == Read || r->operation == Write)
-        return files(r, r->operation == Write);
+    if (r->operation == Replace) return replace_file(r);
+    if (r->operation >= Read && r->operation <= Append) return files(r);
     const Bytes *left = (const Bytes *)(Ptr)r->first;
     const Bytes *right = (const Bytes *)(Ptr)r->second;
     const I64 start = (I64)r->second, end = (I64)r->third;

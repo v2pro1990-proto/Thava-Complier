@@ -2995,6 +2995,16 @@ public:
                     enc.load_iat_func(RAX, names[i]);
                     enc.mov_mr_rbp(frame + 56 + 8 * i, RAX);
                 }
+                if (op == BytesOperation::ReadAt) {
+                    pe.addImport("msvcrt.dll", "fseek");
+                    enc.load_iat_func(RAX, "fseek");
+                    enc.mov_mr_rbp(frame + 96, RAX);
+                }
+                if (op == BytesOperation::Replace) {
+                    pe.addImport("kernel32.dll", "MoveFileExA");
+                    enc.load_iat_func(RAX, "MoveFileExA");
+                    enc.mov_mr_rbp(frame + 104, RAX);
+                }
             }
         }
         enc.lea_rm_rbp(RCX, frame);

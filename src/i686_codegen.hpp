@@ -1862,6 +1862,8 @@ class Codegen {
         if (windows && bytesFileOperation(op)) {
             const char* names[] = {"fopen", "fread", "fwrite", "ferror", "fclose"};
             for (int i = 0; i < 5; ++i) loadOsImport("msvcrt.dll", names[i], 56 + 8 * i);
+            if (op == BytesOperation::ReadAt) loadOsImport("msvcrt.dll", "fseek", 96);
+            if (op == BytesOperation::Replace) loadOsImport("kernel32.dll", "MoveFileExA", 104);
         }
         enc.push(ESP);
         enc.call(*bytesEntry);

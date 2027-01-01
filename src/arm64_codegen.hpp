@@ -1280,6 +1280,14 @@ public:
                     enc.adr(X0, runtime.importFunction("msvcrt.dll", names[i]));
                     enc.str_imm(X0, SP, 56 + 8 * i);
                 }
+                if (op == BytesOperation::ReadAt) {
+                    enc.adr(X0, runtime.importFunction("msvcrt.dll", "fseek"));
+                    enc.str_imm(X0, SP, 96);
+                }
+                if (op == BytesOperation::Replace) {
+                    enc.adr(X0, runtime.importFunction("kernel32.dll", "MoveFileExA"));
+                    enc.str_imm(X0, SP, 104);
+                }
             }
         }
         enc.add_rri(X0, SP, 0);

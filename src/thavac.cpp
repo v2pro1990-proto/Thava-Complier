@@ -1803,16 +1803,18 @@ public:
     ThavaType getType(std::shared_ptr<Environment>) override { return type; }
 };
 
-enum class BytesOperation : unsigned { Size, Index, Join, Slice, Encode, Decode, Read, Write };
+enum class BytesOperation : unsigned { Size, Index, Join, Slice, Encode, Decode, Read, Write, ReadAt, Append, Replace };
 
 inline constexpr const char* bytesErrors[] = {
     nullptr, "Invalid byte index or slice bounds", "Unable to allocate bytes buffer",
     "Bytes cannot be represented as a UTF-8 string", "Binary file operation failed"
 };
-inline constexpr int bytesRequestSize = 96;
+inline constexpr int bytesRequestSize = 112;
 
 static bool bytesFileOperation(BytesOperation op) {
-    return op == BytesOperation::Read || op == BytesOperation::Write;
+    return op == BytesOperation::Read || op == BytesOperation::Write ||
+           op == BytesOperation::ReadAt || op == BytesOperation::Append ||
+           op == BytesOperation::Replace;
 }
 
 class BytesLiteralNode : public ASTNode {
@@ -1848,7 +1850,10 @@ public:
         const char* name = operation == BytesOperation::Slice ? "_thava_bytes_slice" :
             operation == BytesOperation::Encode ? "_thava_bytes_from_utf8" :
             operation == BytesOperation::Decode ? "_thava_bytes_to_utf8" :
-            operation == BytesOperation::Read ? "_thava_bytes_read" : "_thava_bytes_write";
+            operation == BytesOperation::Read ? "_thava_bytes_read" :
+            operation == BytesOperation::ReadAt ? "_thava_bytes_read_at" :
+            operation == BytesOperation::Append ? "_thava_bytes_append" :
+            operation == BytesOperation::Replace ? "_thava_bytes_replace" : "_thava_bytes_write";
         std::string code = std::string(name) + "(";
         for (size_t i = 0; i < args.size(); ++i) {
             if (i) code += ", ";
@@ -1858,18 +1863,23 @@ public:
     }
 
     ThavaType resultType() const {
-        if (operation == BytesOperation::Write) return ThavaType::INT;
+        if (operation == BytesOperation::Write || operation == BytesOperation::Append)
+            return ThavaType::INT;
+        if (operation == BytesOperation::Replace) return ThavaType::BOOL;
         return operation == BytesOperation::Decode ? ThavaType::STRING : ThavaType::BYTES;
     }
 
     ThavaType getType(std::shared_ptr<Environment> env) override {
-        const size_t expected = operation == BytesOperation::Slice ? 3 :
-                                operation == BytesOperation::Write ? 2 : 1;
+        const bool hasBounds = operation == BytesOperation::Slice || operation == BytesOperation::ReadAt;
+        const bool hasSourceAndTarget = operation == BytesOperation::Write ||
+            operation == BytesOperation::Append || operation == BytesOperation::Replace;
+        const size_t expected = hasBounds ? 3 : hasSourceAndTarget ? 2 : 1;
         if (args.size() != expected) diag::fail("Wrong number of arguments for bytes operation.", span);
         for (size_t i = 0; i < args.size(); ++i) {
-            const auto type = operation == BytesOperation::Slice && i ? ThavaType::INT :
-                ((operation == BytesOperation::Encode || bytesFileOperation(operation)) && !i)
-                ? ThavaType::STRING : ThavaType::BYTES;
+            const bool path = operation == BytesOperation::Replace ||
+                (!i && (operation == BytesOperation::Encode || bytesFileOperation(operation)));
+            const auto type = path ? ThavaType::STRING :
+                hasBounds && i ? ThavaType::INT : ThavaType::BYTES;
             if (args[i]->getType(env) != type)
                 diag::fail("Expected <" + typeToString(type) + "> for bytes operation.", args[i]->span);
         }
@@ -5525,7 +5535,8 @@ class Parser {
         if (check(TokenType::IDENTIFIER) && peek().lexeme == "bytes" &&
             peekAt(1).type == TokenType::DOT && peekAt(3).type == TokenType::LPAREN) {
             const auto member = peekAt(2).lexeme;
-            if (member == "from_utf8" || member == "read" || member == "write") {
+            if (member == "from_utf8" || member == "read" || member == "write" ||
+                member == "read_at" || member == "append" || member == "replace_file") {
                 const auto location = advance().span;
                 advance(); // dot
                 advance(); // function name
@@ -5536,7 +5547,10 @@ class Parser {
                 }
                 if (!match(TokenType::RPAREN)) diag::fail("Expected ')' after bytes operation.", peek().span);
                 const auto op = member == "from_utf8" ? BytesOperation::Encode :
-                    member == "read" ? BytesOperation::Read : BytesOperation::Write;
+                    member == "read" ? BytesOperation::Read :
+                    member == "read_at" ? BytesOperation::ReadAt :
+                    member == "append" ? BytesOperation::Append :
+                    member == "replace_file" ? BytesOperation::Replace : BytesOperation::Write;
                 return located(location, std::make_unique<BytesCallNode>(op, std::move(args)));
             }
         }
